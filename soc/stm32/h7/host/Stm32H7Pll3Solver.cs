@@ -524,7 +524,7 @@ public static class Stm32H7Pll3Solver
         return true;
     }
 
-    private static bool TryFindBestPanelDivider(
+    internal static bool TryFindBestPanelDivider(
         ulong vco,
         Stm32H7PixelClockConstraint c,
         out uint bestR,

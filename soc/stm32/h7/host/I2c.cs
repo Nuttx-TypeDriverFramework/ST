@@ -19,7 +19,7 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
     private static readonly CStruct I2cDriverConfigSchema = new(
         new CType("stm32h7_i2c_driver_config_t", I2cHeader),
         [
-            new CField("instance", new CIdent("I2C3_BASE", HalHeader, 0x40005C00UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("instance_number", new CInt(3, CIntKind.U32)),
             new CField("timingr", new CInt(0, CIntKind.Hex32)),
             new CField("speed_hz", new CInt(400_000, CIntKind.U32)),
@@ -130,8 +130,8 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,

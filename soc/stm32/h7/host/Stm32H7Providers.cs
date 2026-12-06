@@ -50,12 +50,12 @@ public static class Stm32H7Providers
     internal static readonly CStruct DmaRouteSchema = new(
         DmaRouteType,
         [
-            new CField("controller_base", new CIdent("DMA1_BASE", HalHeader, 0x40020000UL, CIntKind.UIntPtr)),
-            new CField("stream_base", new CIdent("DMA1_Stream0_BASE", HalHeader, 0x40020010UL, CIntKind.UIntPtr)),
+            new CField("controller_base", new CInt(0UL, CIntKind.UIntPtr)),
+            new CField("stream_base", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("stream_number", new CInt(0, CIntKind.U32)),
             new CField("master_id", new CInt(PartSelection.Dma1MasterId, CIntKind.U32)),
             new CField("request", new CInt(0, CIntKind.U32)),
-            new CField("priority", new CIdent("DMA_PRIORITY_LOW", HalHeader, 0UL, CIntKind.U32)),
+            new CField("priority", new CInt(0UL, CIntKind.Hex32)),
             new CField("irqn", new CInt(0, CIntKind.I32)),
             new CField("irq_priority", new CInt(8, CIntKind.U8)),
             new CField("is_bdma", new CBool(false))
@@ -64,9 +64,9 @@ public static class Stm32H7Providers
     private static readonly CStruct RccSchema = new(
         new CType("stm32h7_rcc_config_t", RccHeader),
         [
-            new CField("bus_group", new CIdent("STM32H7_LL_BUS_APB2_GRP1", VariantHeader, 7UL, CIntKind.U32)),
-            new CField("ll_bus_periph", new CIdent("LL_APB2_GRP1_PERIPH_USART1", LlBusHeader, 16UL, CIntKind.U32)),
-            new CField("hal_periph_clk", new CIdent("RCC_PERIPHCLK_USART1", HalHeader, 1UL, CIntKind.U64))
+            new CField("bus_group", new CInt(0UL, CIntKind.U32)),
+            new CField("ll_bus_periph", new CInt(0UL, CIntKind.Hex32)),
+            new CField("hal_periph_clk", new CInt(0UL, CIntKind.Hex64))
         ]);
 
     private static readonly CStruct GpioSchema = new(
@@ -210,7 +210,7 @@ public static class Stm32H7Providers
                 new CField("stream_number", new CInt((ulong)stream.Number, CIntKind.U32)),
                 new CField("master_id", new CInt(stream.Controller.MasterId, CIntKind.U32)),
                 new CField("request", new CIdent(requestMacro, HalHeader, (ulong)Math.Max(0, requestNumber), CIntKind.U32)),
-                new CField("priority", new CIdent(prioMacro, HalHeader, prioVal, CIntKind.U32)),
+                new CField("priority", new CIdent(prioMacro, HalHeader, prioVal, CIntKind.Hex32)),
                 new CField("irqn", new CIdent(irqnMacro, HalHeader, unchecked((ulong)(long)stream.InterruptNumber), CIntKind.I32)),
                 new CField("irq_priority", new CInt(irqPriority, CIntKind.U8)),
                 new CField("is_bdma", new CBool(isBdma))

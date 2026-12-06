@@ -17,7 +17,7 @@ public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer
     private static readonly CStruct EthDriverConfigSchema = new(
         new CType("stm32h7_eth_driver_config_t", EthHeader),
         [
-            new CField("instance", new CIdent("ETH_BASE", HalHeader, 0x40028000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("dma_master_id", new CInt(PartSelection.EthDmaMasterId, CIntKind.U32)),
             new CField("rmii", new CBool(true))
         ]);
@@ -271,7 +271,7 @@ public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer
             Stm32H7Providers.Rcc.ConfigType,
             [
                 new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                new CField("ll_bus_periph", new CIdent(periphMacro, LlBusHeader, periphVal, CIntKind.U32)),
+                new CField("ll_bus_periph", new CIdent(periphMacro, LlBusHeader, periphVal, CIntKind.Hex32)),
                 new CField("hal_periph_clk", new CInt(0UL, CIntKind.U64))
             ]);
         return new ResourceUse(Stm32H7Providers.Rcc, clkCfg, claims);

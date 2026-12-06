@@ -25,7 +25,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
     private static readonly CStruct UartDriverConfigSchema = new(
         new CType("stm32h7_uart_driver_config_t", UartHeader),
         [
-            new CField("instance", new CIdent("USART1_BASE", HalHeader, 0x40011000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("enable_fifo", new CBool(true))
         ]);
 
@@ -127,10 +127,10 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 new CField("register_base", new CIdent(Instance.InstanceMacro + "_BASE", HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
                 new CField("baudrate", new CInt(Line.Baudrate, CIntKind.U32)),
                 new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64)),
+                new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64)),
                 new CField("tx_port_index", new CInt(Tx.PortIndex, CIntKind.U32)),
-                new CField("tx_pin_mask", new CIdent("GPIO_PIN_" + Tx.Line, HalHeader, 1UL << (int)Tx.Line, CIntKind.U32)),
+                new CField("tx_pin_mask", new CIdent("GPIO_PIN_" + Tx.Line, HalHeader, 1UL << (int)Tx.Line, CIntKind.Hex32)),
                 new CField("tx_pin_id", new CInt(Tx.PinId, CIntKind.U32)),
                 new CField("tx_mode", new CIdent(modeMacro, HalHeader, modeVal, CIntKind.U8)),
                 new CField("tx_pull", new CIdent(pullMacro, HalHeader, pullVal, CIntKind.U8)),
@@ -149,8 +149,8 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,
@@ -249,7 +249,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 if (src != fwClock.Lpuart1Mux)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"UART '{Name}' ({inst}) selects kernel clock '{src}', which conflicts with firmware LPUART1 mux '{fwClock.Lpuart1Mux}' compiled from the main board.");
+                        $"UART '{Name}' ({inst}) selects kernel clock '{src}', which conflicts with firmware LPUART1 mux '{fwClock.Lpuart1Mux}' compiled from the main board (set Clock.Lpuart1Source explicitly on the main board if derived boards require '{src}').");
                 }
                 break;
 
@@ -257,7 +257,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 if (src != fwClock.Usart16910Mux)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"UART '{Name}' ({inst}) selects kernel clock '{src}', which conflicts with firmware Usart16910 mux '{fwClock.Usart16910Mux}' compiled from the main board.");
+                        $"UART '{Name}' ({inst}) selects kernel clock '{src}', which conflicts with firmware Usart16910 mux '{fwClock.Usart16910Mux}' compiled from the main board (set Clock.Usart16910Source explicitly on the main board if derived boards require '{src}').");
                 }
                 break;
 
@@ -265,7 +265,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 if (src != fwClock.Usart234578Mux)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"UART '{Name}' ({inst}) selects kernel clock '{src}', which conflicts with firmware Usart234578 mux '{fwClock.Usart234578Mux}' compiled from the main board.");
+                        $"UART '{Name}' ({inst}) selects kernel clock '{src}', which conflicts with firmware Usart234578 mux '{fwClock.Usart234578Mux}' compiled from the main board (set Clock.Usart234578Source explicitly on the main board if derived boards require '{src}').");
                 }
                 break;
         }

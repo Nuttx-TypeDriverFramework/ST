@@ -18,7 +18,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
     private static readonly CStruct SdmmcDriverConfigSchema = new(
         new CType("stm32h7_sdmmc_driver_config_t", SdmmcHeader),
         [
-            new CField("instance", new CIdent("SDMMC2_BASE", HalHeader, 0x48022400UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("instance_number", new CInt(2, CIntKind.U32)),
             new CField("idma_master_id", new CInt(PartSelection.Sdmmc2IdmaMasterId, CIntKind.U8)),
             new CField("bus_width", MapBusWidth(SdmmcBusWidth.Width4Bit)),
@@ -110,8 +110,8 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,

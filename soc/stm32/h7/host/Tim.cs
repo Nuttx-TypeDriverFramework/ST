@@ -29,7 +29,7 @@ public sealed record Tim : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
     private static readonly CStruct TimDriverConfigSchema = new(
         new CType("stm32h7_tim_driver_config_t", TimHeader),
         [
-            new CField("instance", new CIdent("TIM3_BASE", HalHeader, 0x40000400UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("initial_period_ns", new CInt(50_000UL, CIntKind.U64)),
             new CField("instance_number", new CInt(3, CIntKind.U32)),
             new CField("initial_psc", new CInt(0, CIntKind.U32)),
@@ -162,7 +162,7 @@ public sealed record Tim : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
                     new CField("hal_periph_clk", new CInt(0UL, CIntKind.U64))
                 ]);
 

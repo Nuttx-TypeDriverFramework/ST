@@ -286,8 +286,8 @@ public abstract record FmcSdramBase : DeviceNode, IBindableDeviceNode, IMemoryWi
             Stm32H7Providers.Rcc.ConfigType,
             [
                 new CField("bus_group", new CIdent(inst.BusGroupMacro, VariantHeader, inst.BusGroupVal, CIntKind.U32)),
-                new CField("ll_bus_periph", new CIdent(inst.BusPeriphMacro, LlBusHeader, inst.BusPeriphVal, CIntKind.U32)),
-                new CField("hal_periph_clk", new CIdent(inst.PeriphClkMacro, HalHeader, inst.PeriphClkVal, CIntKind.U64))
+                new CField("ll_bus_periph", new CIdent(inst.BusPeriphMacro, LlBusHeader, inst.BusPeriphVal, CIntKind.Hex32)),
+                new CField("hal_periph_clk", new CIdent(inst.PeriphClkMacro, HalHeader, inst.PeriphClkVal, CIntKind.Hex64))
             ]);
         return new ResourceUse(
             Stm32H7Providers.Rcc,

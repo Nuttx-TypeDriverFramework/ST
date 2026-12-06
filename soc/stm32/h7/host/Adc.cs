@@ -376,8 +376,8 @@ internal static class Stm32H7AdcHelpers
             Stm32H7Providers.Rcc.ConfigType,
             [
                 new CField("bus_group", new CIdent(adc.BusGroupMacro, VariantHeader, adc.BusGroupVal, CIntKind.U32)),
-                new CField("ll_bus_periph", new CIdent(adc.BusPeriphMacro, LlBusHeader, adc.BusPeriphVal, CIntKind.U32)),
-                new CField("hal_periph_clk", new CIdent(adc.PeriphClkMacro, HalHeader, adc.PeriphClkVal, CIntKind.U64))
+                new CField("ll_bus_periph", new CIdent(adc.BusPeriphMacro, LlBusHeader, adc.BusPeriphVal, CIntKind.Hex32)),
+                new CField("hal_periph_clk", new CIdent(adc.PeriphClkMacro, HalHeader, adc.PeriphClkVal, CIntKind.Hex64))
             ]);
 
         return new ResourceUse(
@@ -656,10 +656,10 @@ public sealed record Adc : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
     private static readonly CStruct AdcDriverConfigSchema = new(
         new CType("stm32h7_adc_driver_config_t", Stm32H7AdcHelpers.AdcHeader),
         [
-            new CField("instance", new CIdent("ADC3_BASE", Stm32H7AdcHelpers.HalHeader, 0x58026000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("instance_number", new CInt(3, CIntKind.U32)),
             new CField("vref_uv", new CInt(3_300_000u, CIntKind.U32)),
-            new CField("irqn", new CIdent("ADC3_IRQn", Stm32H7AdcHelpers.HalHeader, 127UL, CIntKind.I32)),
+            new CField("irqn", new CInt(0UL, CIntKind.I32)),
             new CField("irq_priority", new CInt(10, CIntKind.U8)),
             new CField("resolution_bits", new CInt(12, CIntKind.U8)),
             new CField("transport_mode", FamilyDmaCaps.MapTransportMode(TransportMode.Poll)),
@@ -1120,15 +1120,15 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
     private static readonly CStruct AdcStreamDriverConfigSchema = new(
         new CType("stm32h7_adc_stream_driver_config_t", Stm32H7AdcHelpers.AdcHeader),
         [
-            new CField("instance", new CIdent("ADC1_BASE", Stm32H7AdcHelpers.HalHeader, 0x40022000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("trigger_tim", new CRefNode(null!)),
             new CField("ring_buf", new CRefStorage(new StorageRequest("proto_adc_stream_ring", AdcStreamFamily.DefaultRingBytes, ChipCacheGeometry.MinDmaAlignBytes))),
             new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, Stm32H7AdcHelpers.SixteenChannelSchemaArray)),
             new CField("instance_number", new CInt(1, CIntKind.U32)),
-            new CField("extsel", new CIdent("ADC_EXTERNALTRIG_T6_TRGO", Stm32H7AdcHelpers.HalHeader, 0x000005A0UL, CIntKind.U32)),
+            new CField("extsel", new CInt(0UL, CIntKind.Hex32)),
             new CField("ring_bytes", new CInt(AdcStreamFamily.DefaultRingBytes, CIntKind.U32)),
             new CField("channel_count", new CInt(1, CIntKind.U32)),
-            new CField("irqn", new CIdent("ADC_IRQn", Stm32H7AdcHelpers.HalHeader, 18UL, CIntKind.I32)),
+            new CField("irqn", new CInt(0UL, CIntKind.I32)),
             new CField("irq_priority", new CInt(10, CIntKind.U8)),
             new CField("resolution_bits", new CInt(16, CIntKind.U8)),
             new CField("is_adc3_v90", new CBool(false))
@@ -1265,7 +1265,7 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
                     new CField("ring_buf", (!UsesDynamicDmaRing && RingStorage is { } rs) ? new CRefStorage(rs) : CNull.Value),
                     new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items)),
                     new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
-                    new CField("extsel", new CIdent(extselMacro, Stm32H7AdcHelpers.HalHeader, extselVal, CIntKind.U32)),
+                    new CField("extsel", new CIdent(extselMacro, Stm32H7AdcHelpers.HalHeader, extselVal, CIntKind.Hex32)),
                     new CField("ring_bytes", new CInt(EffectiveRingBytes, CIntKind.U32)),
                     new CField("channel_count", new CInt((ulong)count, CIntKind.U32)),
                     new CField("irqn", new CIdent(Instance.IrqMacro, Stm32H7AdcHelpers.HalHeader, unchecked((ulong)(long)Instance.InterruptNumber), CIntKind.I32)),

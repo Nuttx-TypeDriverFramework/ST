@@ -26,15 +26,15 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
     private static readonly CStruct FdcanDriverConfigSchema = new(
         new CType("stm32h7_fdcan_driver_config_t", FdcanHeader),
         [
-            new CField("instance", new CIdent("FDCAN1_BASE", HalHeader, 0x4000A000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("rx_ring_buf", new CRefStorage(new StorageRequest("proto_can_rx_ring", CanFamily.DefaultRxRingBytes, CanFamily.FrameAlign))),
             new CField("std_filter_shadow", new CRefStorage(new StorageRequest("proto_can_std_filters", DefaultStdFilters * StdFilterWordBytes, FilterShadowAlign))),
             new CField("ext_filter_shadow", new CRefStorage(new StorageRequest("proto_can_ext_filters", DefaultExtFilters * ExtFilterWordBytes, FilterShadowAlign))),
             new CField("instance_number", new CInt(1u, CIntKind.U32)),
             new CField("rx_ring_frames", new CInt(CanFamily.DefaultSwRxRingFrames, CIntKind.U32)),
-            new CField("frame_format", new CIdent("FDCAN_FRAME_FD_BRS", HalHeader, 0x00000300UL, CIntKind.U32)),
-            new CField("tx_fifo_queue_mode", new CIdent("FDCAN_TX_FIFO_OPERATION", HalHeader, 0x00000000UL, CIntKind.U32)),
-            new CField("elmt_size_code", new CIdent("FDCAN_DATA_BYTES_64", HalHeader, 0x12UL, CIntKind.U32)),
+            new CField("frame_format", new CInt(0UL, CIntKind.Hex32)),
+            new CField("tx_fifo_queue_mode", new CInt(0UL, CIntKind.Hex32)),
+            new CField("elmt_size_code", new CInt(0UL, CIntKind.U32)),
             new CField("msg_ram_offset", new CInt(0u, CIntKind.U16)),
             new CField("msg_ram_words", new CInt(928u, CIntKind.U16)),
             new CField("nominal_prescaler", new CInt(1u, CIntKind.U16)),
@@ -241,8 +241,8 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,
@@ -291,14 +291,14 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
                 : new Stm32H7FdcanBitTimingSolution(1, 127, 32, 32, NominalBps, 0.0, 800, 1, 11, 4, 4, DataBps, 0.0, 750, false, 0, 0);
 
             CIdent frameFormatIdent = !FdEnabled
-                ? new CIdent("FDCAN_FRAME_CLASSIC", HalHeader, 0x00000000UL, CIntKind.U32)
+                ? new CIdent("FDCAN_FRAME_CLASSIC", HalHeader, 0x00000000UL, CIntKind.Hex32)
                 : BrsEnabled
-                    ? new CIdent("FDCAN_FRAME_FD_BRS", HalHeader, 0x00000300UL, CIntKind.U32)
-                    : new CIdent("FDCAN_FRAME_FD_NO_BRS", HalHeader, 0x00000100UL, CIntKind.U32);
+                    ? new CIdent("FDCAN_FRAME_FD_BRS", HalHeader, 0x00000300UL, CIntKind.Hex32)
+                    : new CIdent("FDCAN_FRAME_FD_NO_BRS", HalHeader, 0x00000100UL, CIntKind.Hex32);
 
             CIdent txModeIdent = TxMode == CanTxMode.PriorityQueue
-                ? new CIdent("FDCAN_TX_QUEUE_OPERATION", HalHeader, 0x40000000UL, CIntKind.U32)
-                : new CIdent("FDCAN_TX_FIFO_OPERATION", HalHeader, 0x00000000UL, CIntKind.U32);
+                ? new CIdent("FDCAN_TX_QUEUE_OPERATION", HalHeader, 0x40000000UL, CIntKind.Hex32)
+                : new CIdent("FDCAN_TX_FIFO_OPERATION", HalHeader, 0x00000000UL, CIntKind.Hex32);
 
             CIdent elmtSizeIdent = MapDataFieldSize(MaxPayloadBytes);
 

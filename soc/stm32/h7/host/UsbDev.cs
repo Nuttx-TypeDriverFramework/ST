@@ -54,7 +54,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
     private static readonly CStruct UsbDeviceDriverConfigSchema = new(
         new CType("stm32h7_usb_device_driver_config_t", UsbDeviceHeader),
         [
-            new CField("instance", new CIdent("USB1_OTG_HS_PERIPH_BASE", HalHeader, 0x40040000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("tx_fifo_words", new CArray(U16Type,
             [
                 new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16),
@@ -63,8 +63,8 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
             ])),
             new CField("tx_fifo_count", new CInt(9u, CIntKind.U32)),
             new CField("rx_fifo_words", new CInt(224u, CIntKind.U16)),
-            new CField("phy_itface", new CIdent("USB_OTG_EMBEDDED_PHY", LlUsbHeader, 2UL, CIntKind.U8)),
-            new CField("speed", new CIdent("USBD_FS_SPEED", LlUsbHeader, 2UL, CIntKind.U8)),
+            new CField("phy_itface", new CInt(0UL, CIntKind.U8)),
+            new CField("speed", new CInt(0UL, CIntKind.U8)),
             new CField("dev_endpoints", new CInt(9u, CIntKind.U8)),
             new CField("vbus_sensing_enable", new CBool(false)),
             new CField("dma_enable", new CBool(false))
@@ -147,7 +147,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
                     Stm32H7Providers.Rcc.ConfigType,
                     [
                         new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                        new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
+                        new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
                         new CField("hal_periph_clk", new CInt(0UL, CIntKind.U64))
                     ]);
                 yield return new ResourceUse(
@@ -164,7 +164,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
                     Stm32H7Providers.Rcc.ConfigType,
                     [
                         new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                        new CField("ll_bus_periph", new CIdent(Instance.UlpiBusPeriphMacro, LlBusHeader, Instance.UlpiBusPeriphVal, CIntKind.U32)),
+                        new CField("ll_bus_periph", new CIdent(Instance.UlpiBusPeriphMacro, LlBusHeader, Instance.UlpiBusPeriphVal, CIntKind.Hex32)),
                         new CField("hal_periph_clk", new CInt(0UL, CIntKind.U64))
                     ]);
                 yield return new ResourceUse(
@@ -182,8 +182,8 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
                     Stm32H7Providers.Rcc.ConfigType,
                     [
                         new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                        new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                        new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                        new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                        new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                     ]);
                 yield return new ResourceUse(
                     Stm32H7Providers.Rcc,

@@ -22,8 +22,8 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     private static readonly CStruct OspiFlashDriverConfigSchema = new(
         new CType("stm32h7_ospi_flash_driver_config_t", OspiFlashHeader),
         [
-            new CField("reg_base", new CIdent("OCTOSPI1_R_BASE", HalHeader, 0x52005000UL, CIntKind.UIntPtr)),
-            new CField("xip_base", new CIdent("OCTOSPI1_BASE", HalHeader, 0x90000000UL, CIntKind.UIntPtr)),
+            new CField("reg_base", new CInt(0UL, CIntKind.UIntPtr)),
+            new CField("xip_base", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("total_bytes", new CInt(64u * 1024u * 1024u, CIntKind.U32)),
             new CField("erase_size", new CInt(4096u, CIntKind.U32)),
             new CField("block_erase_size", new CInt(65536u, CIntKind.U32)),
@@ -31,7 +31,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
             new CField("expected_jedec_id", new CInt(0x00000000UL, CIntKind.Hex32)),
             new CField("clock_prescaler", new CInt(2u, CIntKind.U32)),
             new CField("io_port", new CInt(1u, CIntKind.U8)),
-            new CField("mpu_region", new CIdent("MPU_REGION_NUMBER12", HalHeader, 12UL, CIntKind.U8)),
+            new CField("mpu_region", new CInt(0UL, CIntKind.U8)),
             new CField("device_size_pow2", new CInt(26u, CIntKind.U8)),
             new CField("quad_read_cmd", new CInt(0x6Cu, CIntKind.U8)),
             new CField("quad_read_dummy", new CInt(8u, CIntKind.U8)),
@@ -39,7 +39,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
             new CField("sector_erase_cmd", new CInt(0x21u, CIntKind.U8)),
             new CField("block_erase_cmd", new CInt(0xDCu, CIntKind.U8)),
             new CField("transport_mode", MapTransportIdent(TransportMode.Irq)),
-            new CField("irqn", new CIdent("OCTOSPI1_IRQn", HalHeader, 92UL, CIntKind.I32)),
+            new CField("irqn", new CInt(0UL, CIntKind.I32)),
             new CField("sample_shift_half", new CBool(true)),
             new CField("allow_xip_execute", new CBool(true)),
             new CField("volatile_qe_write", new CBool(true))
@@ -231,8 +231,8 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,
@@ -247,7 +247,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.IoMgrBusPeriphMacro, LlBusHeader, Instance.IoMgrBusPeriphVal, CIntKind.U32)),
+                    new CField("ll_bus_periph", new CIdent(Instance.IoMgrBusPeriphMacro, LlBusHeader, Instance.IoMgrBusPeriphVal, CIntKind.Hex32)),
                     new CField("hal_periph_clk", new CInt(0UL, CIntKind.U64))
                 ]);
             yield return new ResourceUse(

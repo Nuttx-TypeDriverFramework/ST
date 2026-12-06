@@ -1,3 +1,4 @@
+using System.Globalization;
 using CSConfig.Hardware;
 using ST.STM32.STM32H7.Host;
 
@@ -201,6 +202,146 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         }
 
         ctx.ThrowIfErrors();
+    }
+
+    internal void ValidateDerivedDevices(
+        IReadOnlyList<IDeviceNode> mainDevices,
+        IReadOnlyList<IDeviceNode> derivedDevices,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(mainDevices);
+        ArgumentNullException.ThrowIfNull(derivedDevices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        bool zeroDiv = HasZeroDivider();
+        var (usart16910Mux, usart234578Mux, lpuart1Mux) = ResolveEffectiveMuxes(mainDevices, enforceConsistency: false);
+        var fwClock = new Stm32H7FirmwareClockContext(
+            this,
+            zeroDiv,
+            usart16910Mux,
+            usart234578Mux,
+            lpuart1Mux,
+            mainDevices);
+
+        foreach (var consumer in derivedDevices.OfType<IStm32H7ClockConsumer>())
+        {
+            consumer.ValidateFirmwareClock(fwClock, ctx);
+        }
+
+        if (zeroDiv)
+            return;
+
+        var derivedPixelConsumers = derivedDevices
+            .OfType<IStm32H7Pll3PixelClockConsumer>()
+            .ToArray();
+        if (derivedPixelConsumers.Length == 0)
+            return;
+
+        var defaultSrc = Source ?? new SourceRef("board.cs", nameof(BoardDefinition.Clock));
+
+        // Lock mainboard's fixed PLL3 VCO3 and PLL3R (never mutate mainboard g_stm32h7_clock_config).
+        ulong lockedVco3;
+        uint mainPll3R;
+
+        var mainPixelConsumers = mainDevices
+            .OfType<IStm32H7Pll3PixelClockConsumer>()
+            .ToArray();
+        if (mainPixelConsumers.Length > 0)
+        {
+            var mainConstraints = mainPixelConsumers
+                .Select(c => c.PixelClockConstraint)
+                .ToArray();
+            if (!TrySolvePll3ForPixelClocks(mainConstraints, out var mainSol, out _))
+            {
+                // Mainboard PLL3 error already reported in Step A; avoid cascading derived diagnostics.
+                return;
+            }
+            lockedVco3 = mainSol.VcoHz;
+            mainPll3R = mainSol.Pll3R;
+        }
+        else if (Pll3M != 0u && Pll3N != 0u && PllSourceHz > 0u && PllSourceHz % Pll3M == 0u)
+        {
+            uint refIn = PllSourceHz / Pll3M;
+            bool mediumVco = refIn < Stm32H7Pll3Solver.WideRefInThresholdHz;
+            ulong vcoMin = mediumVco ? Stm32H7Pll3Solver.MediumVcoMinHz : Stm32H7Pll3Solver.WideVcoMinHz;
+            ulong vcoMax = mediumVco ? Stm32H7Pll3Solver.MediumVcoMaxHz : MaxPll3WideVcoHz;
+            ulong vco = (ulong)refIn * Pll3N;
+            if (Pll3M is < Stm32H7Pll3Solver.MinPll3M or > Stm32H7Pll3Solver.MaxPll3M ||
+                Pll3N is < Stm32H7Pll3Solver.MinPll3N or > Stm32H7Pll3Solver.MaxPll3N ||
+                Pll3R > Stm32H7Pll3Solver.MaxPll3Div ||
+                refIn is < Stm32H7Pll3Solver.MinRefInHz or > Stm32H7Pll3Solver.MaxRefInHz ||
+                vco < vcoMin || vco > vcoMax)
+            {
+                ctx.Error(defaultSrc, "OSCFG_CLOCK_CONFLICT",
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"Mainboard Clock PLL3 (M={Pll3M}, N={Pll3N}, R={Pll3R}, VCO3={vco} Hz) is outside valid STM32H7 PLL3 bounds for derived LTDC panel(s)."));
+                return;
+            }
+            lockedVco3 = vco;
+            mainPll3R = Pll3R;
+        }
+        else
+        {
+            ctx.Error(defaultSrc, "OSCFG_CLOCK_CONFLICT",
+                "Derived board declares LTDC display device(s), but the mainboard has no LTDC and does not explicitly configure Pll3M/Pll3N on Clock. " +
+                "Set explicit Pll3M and Pll3N on the mainboard Clock so derived boards share a fixed VCO3.");
+            return;
+        }
+
+        bool usbLocksPll3 = UsbSource == UsbClockSource.Pll3Q;
+        bool manualRLocked = Pll3R != 0u;
+        bool enforceUniformR = usbLocksPll3 || manualRLocked;
+
+        foreach (var derivedConsumer in derivedPixelConsumers)
+        {
+            var c = derivedConsumer.PixelClockConstraint;
+            if (c.PclkMinHz == 0u || c.PclkTypHz == 0u || c.PclkMaxHz == 0u ||
+                c.PclkMinHz > c.PclkTypHz || c.PclkTypHz > c.PclkMaxHz)
+            {
+                continue;
+            }
+
+            SourceRef devSrc = (derivedConsumer as IDeviceNode)?.Source ?? defaultSrc;
+
+            if (enforceUniformR)
+            {
+                if (mainPll3R == 0u)
+                {
+                    ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
+                        string.Create(CultureInfo.InvariantCulture,
+                            $"UsbSource=Pll3Q locks PLL3Q for USB 48 MHz and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), but mainboard has no LTDC and leaves Pll3R=0 so derived LTDC panel '{c.Label}' cannot enable PLL3R at runtime. Set explicit Pll3R on mainboard Clock or use UsbSource=Hsi48 / UsbSource=Pll1Q."));
+                    continue;
+                }
+
+                ulong actual64 = lockedVco3 / mainPll3R;
+                if (actual64 >= c.PclkMinHz && actual64 <= c.PclkMaxHz)
+                {
+                    derivedConsumer.ApplySolvedPll3(mainPll3R, (uint)actual64);
+                }
+                else if (usbLocksPll3)
+                {
+                    ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
+                        string.Create(CultureInfo.InvariantCulture,
+                            $"UsbSource=Pll3Q locks PLL3Q for USB 48 MHz and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), so derived LTDC panel '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz must match mainboard PLL3R={mainPll3R} ({actual64} Hz from VCO3={lockedVco3} Hz). Use UsbSource=Hsi48 or UsbSource=Pll1Q, or select a panel compatible with PLL3R={mainPll3R}."));
+                }
+                else
+                {
+                    ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
+                        string.Create(CultureInfo.InvariantCulture,
+                            $"Mainboard Clock explicitly pins manual Pll3R={mainPll3R} ({actual64} Hz from VCO3={lockedVco3} Hz) and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), which cannot satisfy derived LTDC panel '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz. Leave Pll3R=0 for per-board divider selection or adjust Pll3M/Pll3N/Pll3R."));
+                }
+            }
+            else if (Stm32H7Pll3Solver.TryFindBestPanelDivider(lockedVco3, c, out uint r, out uint actualHz, out _))
+            {
+                derivedConsumer.ApplySolvedPll3(r, actualHz);
+            }
+            else
+            {
+                ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"Derived LTDC panel '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz has no integer PLL3R divider in 1..128 for mainboard's fixed PLL3 VCO3 ({lockedVco3} Hz). Explicitly specify shared Pll3M and Pll3N on the mainboard Clock to cover all panels."));
+            }
+        }
     }
 
     private CStruct BuildClockStruct(uint muxFlags, Stm32H7Pll3Solution? pll3Override)

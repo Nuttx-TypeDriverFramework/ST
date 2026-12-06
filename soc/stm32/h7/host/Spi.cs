@@ -19,7 +19,7 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
     private static readonly CStruct SpiDriverConfigSchema = new(
         new CType("stm32h7_spi_driver_config_t", SpiHeader),
         [
-            new CField("instance", new CIdent("SPI4_BASE", HalHeader, 0x40013400UL, CIntKind.UIntPtr))
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr))
         ]);
 
     public static DriverRef DriverRef { get; } = new(
@@ -98,8 +98,8 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,

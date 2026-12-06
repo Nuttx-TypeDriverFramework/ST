@@ -18,7 +18,7 @@ public sealed record Dma2d : Gfx2dNodeBase
     private static readonly CStruct Dma2dDriverConfigSchema = new(
         new CType("stm32h7_dma2d_driver_config_t", Dma2dHeader),
         [
-            new CField("instance", new CIdent("DMA2D_BASE", HalHeader, 0x52001000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("dma_master_id", new CInt(PartSelection.Dma2dMasterId, CIntKind.U32)),
             new CField("dead_time_cycles", new CInt(0UL, CIntKind.U8))
         ]);
@@ -77,7 +77,7 @@ public sealed record Dma2d : Gfx2dNodeBase
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
                     new CField("hal_periph_clk", new CInt(0UL, CIntKind.U64))
                 ]);
             yield return new ResourceUse(

@@ -99,7 +99,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
     private static readonly CStruct LtdcDriverConfigSchema = new(
         new CType("stm32h7_ltdc_driver_config_t", LtdcHeader),
         [
-            new CField("instance", new CIdent("LTDC_BASE", HalHeader, 0x50001000UL, CIntKind.UIntPtr)),
+            new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("dma_master_id", new CInt(PartSelection.LtdcMasterId, CIntKind.U32)),
             new CField("pixel_clock_hz", new CInt(51_200_000UL, CIntKind.U32)),
             new CField("default_format", DisplayFamily.MapPixelFormat(DisplayPixelFormat.Rgb888)),
@@ -230,8 +230,8 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
                 Stm32H7Providers.Rcc.ConfigType,
                 [
                     new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,

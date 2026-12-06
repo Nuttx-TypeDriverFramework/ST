@@ -55,7 +55,6 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public IReadOnlyList<string> SocCompileDefinitions => socCompileDefinitions ??=
         [NuttxPart.Length >= 9 ? NuttxPart[..9] + "xx" : NuttxPart + "xx"];
     public string? LinkerEntrySymbol => "start";
-    public string LinkerFlashEndSymbol => "_eronly";
 
     public IReadOnlyDictionary<string, string> Identity => identity ??= BuildIdentity();
 
@@ -96,6 +95,21 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public void CompileBoardDevices(IPlatform platform, ValidationContext ctx)
     {
         Fdcan.CompileSharedMessageRam(platform, ctx);
+    }
+
+    public void ValidateDerivedDevices(
+        IPlatform mainPlatform,
+        IReadOnlyList<IDeviceNode> derivedDevices,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(mainPlatform);
+        ArgumentNullException.ThrowIfNull(derivedDevices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (mainPlatform.Clock is Stm32H7ClockPlan clkPlan)
+        {
+            clkPlan.ValidateDerivedDevices(mainPlatform.Devices, derivedDevices, ctx);
+        }
     }
 
     public IReadOnlyList<CObjectDecl> BuildFirmwareObjects(
