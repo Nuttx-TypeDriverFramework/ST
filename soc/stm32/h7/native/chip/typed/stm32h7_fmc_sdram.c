@@ -23,7 +23,11 @@
 #define STM32H7_SDRAM_BANK2_BASE     UINT32_C(0xD0000000)
 #define STM32H7_SDRAM_MIN_BYTES      (UINT32_C(1) << 20)   /* 1 MB */
 #define STM32H7_SDRAM_MAX_BYTES      (UINT32_C(256) << 20) /* 256 MB */
-#define STM32H7_SDRAM_MAX_SDCLK      UINT64_C(137500000)   /* 137.5 MHz DS13313 VOS0 */
+#ifdef STM32H723xx
+#  define STM32H7_SDRAM_MAX_SDCLK    UINT64_C(137500000)   /* 137.5 MHz DS13313 VOS0 */
+#else
+#  define STM32H7_SDRAM_MAX_SDCLK    UINT64_C(100000000)   /* 100 MHz DS12110 VOS0 */
+#endif
 #define STM32H7_SDRAM_CMD_TIMEOUT    UINT32_C(0xFFFF)
 
 /* JEDEC Mode Register: Burst Length=1, Sequential, Write Burst=Single (0x0200) */
@@ -482,8 +486,9 @@ static os_result stm32h7_fmc_sdram_probe(
   if (sdclk_hz == 0u || sdclk_hz > STM32H7_SDRAM_MAX_SDCLK)
     {
       syslog(LOG_ERR,
-             "stm32h7_fmc_sdram: bank%u SDCLK %lu Hz exceeds 137.5 MHz limit\n",
-             (unsigned int)cfg->bank, (unsigned long)sdclk_hz);
+             "stm32h7_fmc_sdram: bank%u SDCLK %lu Hz exceeds %lu Hz limit\n",
+             (unsigned int)cfg->bank, (unsigned long)sdclk_hz,
+             (unsigned long)STM32H7_SDRAM_MAX_SDCLK);
       return SDRAM_RES_DET(OS_CONFIG_CONFLICT, 22u);
     }
 

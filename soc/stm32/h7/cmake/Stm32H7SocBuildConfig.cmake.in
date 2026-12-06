@@ -1,7 +1,0 @@
-include(CMakeFindDependencyMacro)
-find_dependency(NuttxSDK 1 CONFIG REQUIRED)
-set(_module_root "@CMAKE_CURRENT_SOURCE_DIR@")
-set(_module_package_config "${CMAKE_CURRENT_LIST_FILE}")
-include("${CMAKE_CURRENT_LIST_DIR}/Stm32H7SocRegister.cmake")
-unset(_module_root)
-unset(_module_package_config)

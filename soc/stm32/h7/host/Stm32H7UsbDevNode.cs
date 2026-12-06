@@ -385,7 +385,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             return;
 
         uint fwUsbHz = plan.UsbKernelHz(Instance);
-        if (!H723ClockPlan.IsUsbHzInRange(fwUsbHz))
+        if (!Stm32H7ClockPlan.IsUsbHzInRange(fwUsbHz))
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"USB '{Name}' ({Instance.Name}) Embedded FS PHY requires a firmware 48 MHz +/- 0.25% USB clock (UsbSource = Hsi48, Pll3Q, or Pll1Q), got {fwUsbHz} Hz.");
@@ -411,7 +411,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             return;
 
         uint fwUsbHz = fwClock.Plan.UsbKerHz;
-        if (!H723ClockPlan.IsUsbHzInRange(fwUsbHz))
+        if (!Stm32H7ClockPlan.IsUsbHzInRange(fwUsbHz))
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
                 $"Firmware.AlsoSupport includes STM32H7_USB_DEVICE (FS capable), which requires a firmware 48 MHz +/- 0.25% USB clock (UsbSource = Hsi48, Pll3Q, or Pll1Q), got {fwUsbHz} Hz.");
@@ -573,7 +573,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 {
                     Clock.Plan.Validate();
                     uint usbHz = Clock.Plan.UsbKernelHz(Instance);
-                    if (!H723ClockPlan.IsUsbHzInRange(usbHz))
+                    if (!Stm32H7ClockPlan.IsUsbHzInRange(usbHz))
                     {
                         ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                             $"USB device '{Name}' ({Instance.Name}) Embedded FS PHY requires 48 MHz +/- 0.25% USB clock (configure UsbSource = Hsi48, Pll3Q, or Pll1Q), got {usbHz} Hz.");

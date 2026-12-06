@@ -189,17 +189,25 @@ static void stm32h7_configure_mpu(void)
       MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
       MPU_ACCESS_NOT_SHAREABLE },
 
-    /* R6: D2 SRAM1/2 (32 KB on H723) - Normal WBWA, S=0, XN=1 */
+    /* R6: D2 SRAM1/2 (32 KB on H723; 256 KB on H743) - Normal WBWA, S=0, XN=1 */
     { MPU_REGION_NUMBER6, 0x30000000u,
 #ifdef STM32H723xx
       MPU_REGION_SIZE_32KB,
 #else
-      MPU_REGION_SIZE_512KB,
+      MPU_REGION_SIZE_256KB,
 #endif
       0x00u,
       MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_DISABLE,
       MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
       MPU_ACCESS_NOT_SHAREABLE },
+
+#ifndef STM32H723xx
+    /* R14: D2 SRAM3 (32 KB on H743 @ 0x30040000, 1:1 with D2_SRAM3 window) - Normal WBWA, S=0, XN=1 */
+    { MPU_REGION_NUMBER14, 0x30040000u, MPU_REGION_SIZE_32KB, 0x00u,
+      MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_DISABLE,
+      MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
+      MPU_ACCESS_NOT_SHAREABLE },
+#endif
 
     /* R7: D3 SRAM4 (16 KB on H723) - Normal WBWA, S=0, XN=1 */
     { MPU_REGION_NUMBER7, 0x38000000u,
@@ -576,9 +584,13 @@ static __attribute__((used, no_instrument_function)) void stm32h7_boot_c(void)
   HAL_MPU_Disable();
   mpu_early_reset();
 
-  /* Enable D2 SRAM1/2 & D3 SRAM4 clocks */
+  /* Enable D2 SRAM1/2(/3) & D3 SRAM4 clocks */
   LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_D2SRAM1 |
-                           LL_AHB2_GRP1_PERIPH_D2SRAM2);
+                           LL_AHB2_GRP1_PERIPH_D2SRAM2
+#ifdef LL_AHB2_GRP1_PERIPH_D2SRAM3
+                           | LL_AHB2_GRP1_PERIPH_D2SRAM3
+#endif
+                           );
   LL_AHB4_GRP1_EnableClock(LL_AHB4_GRP1_PERIPH_SRAM4);
 
   clear_range(_sbss, _ebss);
@@ -1094,6 +1106,7 @@ uint32_t stm32h7_periph_clock_hz(uint64_t hal_periph_clk)
         }
     }
 
+#ifdef RCC_PERIPHCLK_OSPI
   if (hal_periph_clk == RCC_PERIPHCLK_OSPI)
     {
       switch (__HAL_RCC_GET_OSPI_SOURCE())
@@ -1110,6 +1123,33 @@ uint32_t stm32h7_periph_clock_hz(uint64_t hal_periph_clk)
             return 0u;
         }
     }
+#endif
+
+#ifdef RCC_PERIPHCLK_QSPI
+  if (hal_periph_clk == RCC_PERIPHCLK_QSPI)
+    {
+      switch (__HAL_RCC_GET_QSPI_SOURCE())
+        {
+          case RCC_QSPICLKSOURCE_D1HCLK:
+            return HAL_RCC_GetHCLKFreq();
+          case RCC_QSPICLKSOURCE_PLL:
+            return hal_pll1_q_hz();
+          case RCC_QSPICLKSOURCE_PLL2:
+            return hal_pll2_r_hz();
+          case RCC_QSPICLKSOURCE_CLKP:
+            return hal_clkp_hz();
+          default:
+            return 0u;
+        }
+    }
+#endif
+
+#ifdef RCC_PERIPHCLK_LTDC
+  if (hal_periph_clk == RCC_PERIPHCLK_LTDC)
+    {
+      return hal_pll3_r_hz();
+    }
+#endif
 
   if (hal_periph_clk == RCC_PERIPHCLK_I2C123)
     {

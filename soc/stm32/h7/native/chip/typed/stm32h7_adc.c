@@ -1940,6 +1940,7 @@ static os_result adc_stream_open(os_adc_stream_backend *hw,
       uintptr_t alloc_dma = 0u;
 
       rc = os_dma_alloc(stream->dma_master_id,
+                        OS_DMA_ALLOC_FAST,
                         (size_t)cfg->ring_bytes,
                         STM32H7_DCACHE_LINE_BYTES,
                         &alloc_cpu,
@@ -2205,38 +2206,6 @@ static os_result adc_stream_close(os_adc_stream_backend *hw,
   return OS_RESULT_OK;
 }
 
-static void adc_stream_invalidate_ring(os_adc_stream_backend *hw,
-                                       uint32_t start_sample,
-                                       uint32_t sample_count)
-{
-  stm32h7_adc_stream_hw *stream =
-      OS_CONTAINER_OF(hw, stm32h7_adc_stream_hw, backend);
-  uintptr_t base;
-  uintptr_t aligned_base;
-  size_t len;
-  size_t aligned_len;
-
-  if (stream->cfg == NULL || stream->active_ring_buf == NULL ||
-      sample_count == 0u || start_sample >= stream->ring_samples)
-    {
-      return;
-    }
-
-  if (sample_count > stream->ring_samples - start_sample)
-    {
-      sample_count = stream->ring_samples - start_sample;
-    }
-
-  base = (uintptr_t)&stream->active_ring_buf[start_sample];
-  len  = (size_t)sample_count * sizeof(uint16_t);
-
-  aligned_base = base & ~(uintptr_t)(STM32H7_DCACHE_LINE_BYTES - 1u);
-  aligned_len  = ((base + len - aligned_base) +
-                  (STM32H7_DCACHE_LINE_BYTES - 1u)) &
-                 ~(size_t)(STM32H7_DCACHE_LINE_BYTES - 1u);
-  g_stm32h7_cache_ops.invalidate(aligned_base, aligned_len);
-}
-
 static os_result adc_stream_get_calibrated(os_adc_stream_backend *hw,
                                            bool *out_calibrated)
 {
@@ -2262,7 +2231,6 @@ static const os_adc_stream_backend_ops g_stm32h7_adc_stream_ops =
   .open            = adc_stream_open,
   .start           = adc_stream_start,
   .close           = adc_stream_close,
-  .invalidate_ring = adc_stream_invalidate_ring,
   .get_calibrated  = adc_stream_get_calibrated,
   .shutdown        = adc_stream_shutdown
 };

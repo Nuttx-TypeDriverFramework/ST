@@ -26,7 +26,6 @@
 #include <nuttx/typed/types.h>
 #include <arch/chip/stm32h7_cache.h>
 #include <arch/chip/stm32h7_eth.h>
-#include <arch/chip/stm32h7_irq.h>
 #include <arch/chip/stm32h7_variant.h>
 
 #include <stdbool.h>
@@ -162,29 +161,6 @@ static void derive_laa_mac_from_uid(uint8_t out_mac[6])
     {
       out_mac[5] = 0x01u;
     }
-}
-
-static const struct stm32h7_irq_config *find_irq_config(
-    const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          return (const struct stm32h7_irq_config *)dev->resources[i].config;
-        }
-    }
-
-  return NULL;
 }
 
 #ifdef CONFIG_NET_MCASTGROUP
@@ -329,6 +305,7 @@ static os_result stm32h7_eth_ifup(os_eth_backend *hw)
                    (size_t)st->rx_desc_count * STM32H7_ETH_BUF_SIZE;
 
   rc = os_dma_alloc((uint8_t)st->cfg->dma_master_id,
+                    OS_DMA_ALLOC_FAST,
                     total_bytes,
                     STM32H7_DCACHE_LINE_BYTES,
                     &st->dma_slab_cpu,
@@ -958,11 +935,7 @@ static os_result stm32h7_eth_shutdown(os_eth_backend *hw)
 
   if (st->irq_attached)
     {
-      const struct stm32h7_irq_config *irq_cfg = find_irq_config(st->dev);
-      if (irq_cfg != NULL)
-        {
-          stm32h7_irq_detach(irq_cfg->irqn);
-        }
+      (void)os_device_irq_detach(st->dev, 0u);
       st->irq_attached = false;
     }
 
@@ -1076,11 +1049,7 @@ static os_result stm32h7_eth_probe(
   st->eth_dev = os_eth_backend_register(dev, &st->backend);
   if (st->eth_dev == NULL)
     {
-      const struct stm32h7_irq_config *irq_cfg = find_irq_config(dev);
-      if (irq_cfg != NULL)
-        {
-          stm32h7_irq_detach(irq_cfg->irqn);
-        }
+      (void)os_device_irq_detach(dev, 0u);
       memset(st, 0, sizeof(*st));
       return ETH_RES(OS_CONFIG_CONFLICT);
     }

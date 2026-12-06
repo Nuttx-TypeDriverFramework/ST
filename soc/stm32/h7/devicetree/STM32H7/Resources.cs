@@ -388,8 +388,51 @@ public sealed class LPTIMPeripheral : Peripheral
 }
 public sealed class LTDCPeripheral : Peripheral
 {
-    internal LTDCPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal LTDCPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        int irq = 0,
+        string irqMacro = "",
+        int erIrq = 0,
+        string erIrqMacro = "",
+        uint dmaMasterId = 0,
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0,
+        string periphClkMacro = "",
+        ulong periphClkVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        InterruptNumber = irq;
+        IrqMacro = irqMacro;
+        ErrorInterruptNumber = erIrq;
+        ErrorIrqMacro = erIrqMacro;
+        DmaMasterId = dmaMasterId;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+        PeriphClkMacro = periphClkMacro;
+        PeriphClkVal = periphClkVal;
+    }
+
+    public uint RegisterBase { get; }
+    public int InterruptNumber { get; }
+    public string IrqMacro { get; }
+    public int ErrorInterruptNumber { get; }
+    public string ErrorIrqMacro { get; }
+    public uint DmaMasterId { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
+    public string PeriphClkMacro { get; }
+    public ulong PeriphClkVal { get; }
 }
 public sealed class MDIOSPeripheral : Peripheral
 {
@@ -1011,4 +1054,58 @@ public sealed partial class PartSelection
     public ChipPin PG9 => Pin(nameof(PG9));
     public ChipPin PH0 => Pin(nameof(PH0));
     public ChipPin PH1 => Pin(nameof(PH1));
+    public ChipPin PH2 => Pin(nameof(PH2));
+    public ChipPin PH3 => Pin(nameof(PH3));
+    public ChipPin PH4 => Pin(nameof(PH4));
+    public ChipPin PH5 => Pin(nameof(PH5));
+    public ChipPin PH6 => Pin(nameof(PH6));
+    public ChipPin PH7 => Pin(nameof(PH7));
+    public ChipPin PH8 => Pin(nameof(PH8));
+    public ChipPin PH9 => Pin(nameof(PH9));
+    public ChipPin PH10 => Pin(nameof(PH10));
+    public ChipPin PH11 => Pin(nameof(PH11));
+    public ChipPin PH12 => Pin(nameof(PH12));
+    public ChipPin PH13 => Pin(nameof(PH13));
+    public ChipPin PH14 => Pin(nameof(PH14));
+    public ChipPin PH15 => Pin(nameof(PH15));
+    public ChipPin PI0 => Pin(nameof(PI0));
+    public ChipPin PI1 => Pin(nameof(PI1));
+    public ChipPin PI2 => Pin(nameof(PI2));
+    public ChipPin PI3 => Pin(nameof(PI3));
+    public ChipPin PI4 => Pin(nameof(PI4));
+    public ChipPin PI5 => Pin(nameof(PI5));
+    public ChipPin PI6 => Pin(nameof(PI6));
+    public ChipPin PI7 => Pin(nameof(PI7));
+    public ChipPin PI8 => Pin(nameof(PI8));
+    public ChipPin PI9 => Pin(nameof(PI9));
+    public ChipPin PI10 => Pin(nameof(PI10));
+    public ChipPin PI11 => Pin(nameof(PI11));
+    public ChipPin PI12 => Pin(nameof(PI12));
+    public ChipPin PI13 => Pin(nameof(PI13));
+    public ChipPin PI14 => Pin(nameof(PI14));
+    public ChipPin PI15 => Pin(nameof(PI15));
+    public ChipPin PJ0 => Pin(nameof(PJ0));
+    public ChipPin PJ1 => Pin(nameof(PJ1));
+    public ChipPin PJ2 => Pin(nameof(PJ2));
+    public ChipPin PJ3 => Pin(nameof(PJ3));
+    public ChipPin PJ4 => Pin(nameof(PJ4));
+    public ChipPin PJ5 => Pin(nameof(PJ5));
+    public ChipPin PJ6 => Pin(nameof(PJ6));
+    public ChipPin PJ7 => Pin(nameof(PJ7));
+    public ChipPin PJ8 => Pin(nameof(PJ8));
+    public ChipPin PJ9 => Pin(nameof(PJ9));
+    public ChipPin PJ10 => Pin(nameof(PJ10));
+    public ChipPin PJ11 => Pin(nameof(PJ11));
+    public ChipPin PJ12 => Pin(nameof(PJ12));
+    public ChipPin PJ13 => Pin(nameof(PJ13));
+    public ChipPin PJ14 => Pin(nameof(PJ14));
+    public ChipPin PJ15 => Pin(nameof(PJ15));
+    public ChipPin PK0 => Pin(nameof(PK0));
+    public ChipPin PK1 => Pin(nameof(PK1));
+    public ChipPin PK2 => Pin(nameof(PK2));
+    public ChipPin PK3 => Pin(nameof(PK3));
+    public ChipPin PK4 => Pin(nameof(PK4));
+    public ChipPin PK5 => Pin(nameof(PK5));
+    public ChipPin PK6 => Pin(nameof(PK6));
+    public ChipPin PK7 => Pin(nameof(PK7));
 }

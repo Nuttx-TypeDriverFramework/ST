@@ -349,12 +349,12 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
 
         if (FastModePlus)
         {
-            if (!H723PinAfData.IsFmPlusCapablePin(Scl))
+            if (!Part.IsFmPlusCapablePin(Scl))
             {
                 ctx.Error(Source, "OSCFG_PIN_CONFLICT",
                     $"I2C bus '{Name}' Fast-mode Plus ({SpeedHz} Hz) requires an FT_f pin for SCL, but '{Scl.Name}' is not FM+ capable.");
             }
-            if (!H723PinAfData.IsFmPlusCapablePin(Sda))
+            if (!Part.IsFmPlusCapablePin(Sda))
             {
                 ctx.Error(Source, "OSCFG_PIN_CONFLICT",
                     $"I2C bus '{Name}' Fast-mode Plus ({SpeedHz} Hz) requires an FT_f pin for SDA, but '{Sda.Name}' is not FM+ capable.");

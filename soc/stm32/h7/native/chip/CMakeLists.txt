@@ -15,6 +15,7 @@ set(_stm32h7_hal "${CMAKE_CURRENT_LIST_DIR}/../../hal/STM32H7xx_HAL_Driver")
 
 set(_stm32h7_own_sources
   "${CMAKE_CURRENT_LIST_DIR}/stm32h7_start.c"
+  "${CMAKE_CURRENT_LIST_DIR}/stm32h7_clock_common.c"
   "${CMAKE_CURRENT_LIST_DIR}/stm32h7_cache.c"
   "${CMAKE_CURRENT_LIST_DIR}/stm32_allocateheap.c")
 
@@ -145,6 +146,13 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_OSPI_FLASH)
     "${_stm32h7_hal}/Src/stm32h7xx_hal_mdma.c")
 endif()
 
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_LTDC)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_ltdc.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_ltdc.c")
+endif()
+
 set(_stm32h7_sources ${_stm32h7_own_sources} ${_stm32h7_vendor_sources})
 
 target_sources(arch PRIVATE
@@ -160,10 +168,6 @@ set(_stm32h7_hal_includes
 
 target_include_directories(arch PRIVATE ${_stm32h7_hal_includes})
 target_compile_definitions(arch PRIVATE USE_HAL_DRIVER)
-if(NUTTX_HARDWARE_CMSIS_PART_DEFINE)
-  target_compile_definitions(arch PRIVATE
-    "${NUTTX_HARDWARE_CMSIS_PART_DEFINE}")
-endif()
 
 set_source_files_properties(${_stm32h7_own_sources} TARGET_DIRECTORY arch PROPERTIES
   COMPILE_OPTIONS
@@ -180,5 +184,3 @@ foreach(_variant_dir IN LISTS _stm32h7_variants)
     include("${_variant_dir}/CMakeLists.txt")
   endif()
 endforeach()
-
-add_library(Stm32H7::Native ALIAS arch)

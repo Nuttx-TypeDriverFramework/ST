@@ -1,16 +1,4 @@
 {
-  "formatVersion": 1,
-  "target": "NuttxModule::Stm32H7Soc",
-  "kind": "SOC",
-  "version": "1.0.0",
-  "sdkAbi": 1,
-  "sourceDir": "native/chip",
-  "nativeTarget": "Stm32H7::Native",
-  "depends": [],
-  "hostProject": "host/Stm32H7Host.csproj",
-  "deviceTreeRoot": "devicetree",
-  "socSourceRoot": "native/chip",
-  "socIncludeRoot": "native/include",
-  "archId": "arm",
-  "chipId": "stm32h7"
+  "id": "ST.stm32h7",
+  "kind": "soc"
 }

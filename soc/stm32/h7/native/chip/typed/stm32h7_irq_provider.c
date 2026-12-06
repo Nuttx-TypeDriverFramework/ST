@@ -36,10 +36,33 @@ static int stm32h7_irq_trampoline(int nuttx_irq, void *context, void *arg)
   return 0;
 }
 
+void stm32h7_irq_detach(IRQn_Type irqn)
+{
+  if ((int32_t)irqn < 0 ||
+      (uint32_t)irqn >= (uint32_t)(NR_IRQS - ARMV7M_IRQ_EXTINT))
+    {
+      return;
+    }
+
+  HAL_NVIC_DisableIRQ(irqn);
+  (void)irq_detach(ARMV7M_IRQ_NUMBER((uint32_t)irqn));
+}
+
 static os_result nvic_attach(const struct stm32h7_irq_config *hw,
                              os_irq_listener *listener)
 {
-  if (!irq_cfg_valid(hw) || listener == NULL || listener->on_irq == NULL)
+  if (!irq_cfg_valid(hw))
+    {
+      return IRQ_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  if (listener == NULL)
+    {
+      stm32h7_irq_detach(hw->irqn);
+      return OS_RESULT_OK;
+    }
+
+  if (listener->on_irq == NULL)
     {
       return IRQ_RESULT(OS_INVALID_ARGUMENT);
     }
@@ -52,18 +75,6 @@ static os_result nvic_attach(const struct stm32h7_irq_config *hw,
     }
 
   return OS_RESULT_OK;
-}
-
-void stm32h7_irq_detach(IRQn_Type irqn)
-{
-  if ((int32_t)irqn < 0 ||
-      (uint32_t)irqn >= (uint32_t)(NR_IRQS - ARMV7M_IRQ_EXTINT))
-    {
-      return;
-    }
-
-  HAL_NVIC_DisableIRQ(irqn);
-  (void)irq_detach(ARMV7M_IRQ_NUMBER((uint32_t)irqn));
 }
 
 static os_result nvic_enable(const struct stm32h7_irq_config *hw)

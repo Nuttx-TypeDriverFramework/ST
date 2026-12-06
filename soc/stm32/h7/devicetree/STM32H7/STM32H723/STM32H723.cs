@@ -14,6 +14,9 @@ internal sealed class Stm32H723DeviceTree : Stm32H7DeviceTree
     protected override uint LookupAlternateFunction(ChipPin pin, string signal) =>
         H723PinAfData.Lookup(pin, signal);
 
+    protected override bool IsFmPlusCapablePin(ChipPin pin) =>
+        H723PinAfData.IsFmPlusCapablePin(pin);
+
     protected override void Variant(ResourceLayer layer)
     {
         layer.Add(Device.ADC3, "ADC3", H723Cmsis(2528));
@@ -124,6 +127,13 @@ internal sealed class Stm32H723DeviceTree : Stm32H7DeviceTree
                 H723HalRoutes.Eth.MacBusPeriphMacro, H723HalRoutes.Eth.MacBusPeriphVal,
                 H723HalRoutes.Eth.TxBusPeriphMacro, H723HalRoutes.Eth.TxBusPeriphVal,
                 H723HalRoutes.Eth.RxBusPeriphMacro, H723HalRoutes.Eth.RxBusPeriphVal),
+            Device.LTDC => new LTDCPeripheral(chip, name, instanceMacro, source,
+                H723HalRoutes.Ltdc.RegisterBase, H723HalRoutes.Ltdc.Irq, H723HalRoutes.Ltdc.IrqMacro,
+                H723HalRoutes.Ltdc.ErIrq, H723HalRoutes.Ltdc.ErIrqMacro,
+                H723HalRoutes.Ltdc.DmaMasterId,
+                H723HalRoutes.Ltdc.BusGroupMacro, H723HalRoutes.Ltdc.BusGroupVal,
+                H723HalRoutes.Ltdc.BusPeriphMacro, H723HalRoutes.Ltdc.BusPeriphVal,
+                H723HalRoutes.Ltdc.PeriphClkMacro, H723HalRoutes.Ltdc.PeriphClkVal),
             Device.LPUART1 => new UartPeripheral(chip, name, instanceMacro, source,
                 0, H723HalRoutes.Lpuart1Base, H723HalRoutes.Lpuart1Irq, null, null),
             _ => base.Create(chip, device, mapping)

@@ -20,7 +20,7 @@ public sealed record FmcSdramTiming(
     byte RpDelay,
     byte RcdDelay);
 
-public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor, IStm32H7ClockConsumer
+public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor, IExternalRamBandwidthProvider, IStm32H7ClockConsumer
 {
     public const uint MaxSdclkHz = 137_500_000u;
     public const ulong MinSizeBytes = 1UL * 1024UL * 1024UL;
@@ -137,6 +137,11 @@ public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor,
         !string.IsNullOrWhiteSpace(WindowName)
             ? WindowName.Trim()
             : (Bank == FmcSdramBank.Bank1 ? "FMC_SDRAM1" : "FMC_SDRAM2");
+
+    public uint EffectiveMaxSdclkHz => Clock.Plan.MaxFmcSdclkHz;
+
+    public uint RamBusWidthBits => BusWidth;
+    public ulong RamClockHz => SdclkHz;
 
     public uint SdclkHz
     {
@@ -603,10 +608,10 @@ public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor,
                         ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                             $"FMC SDRAM '{Name}' computed SDCLK is 0 Hz.");
                     }
-                    else if (sdclkHz > MaxSdclkHz)
+                    else if (sdclkHz > EffectiveMaxSdclkHz)
                     {
                         ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                            $"FMC SDRAM '{Name}' SDCLK ({sdclkHz} Hz = {fmcKerHz} Hz / {SdClockDivider}) exceeds STM32H723 maximum ({MaxSdclkHz} Hz).");
+                            $"FMC SDRAM '{Name}' SDCLK ({sdclkHz} Hz = {fmcKerHz} Hz / {SdClockDivider}) exceeds {Part.Part} maximum ({EffectiveMaxSdclkHz} Hz).");
                     }
                 }
             }
@@ -828,6 +833,84 @@ public static class Stm32H7FmcSdram
             instance: instance,
             bank: bank,
             busWidth: 16,
+            address: address,
+            bankAddress: bankAddress,
+            data: data,
+            byteMasks: byteMasks,
+            sdclk: sdclk,
+            sdcke: sdcke,
+            sdne: sdne,
+            sdnras: sdnras,
+            sdncas: sdncas,
+            sdnwe: sdnwe,
+            columnBits: columnBits,
+            rowBits: rowBits,
+            internalBanks: internalBanks,
+            timing: timing,
+            sdClockDivider: sdClockDivider,
+            casLatency: casLatency,
+            readBurst: readBurst,
+            readPipeDelay: readPipeDelay,
+            refreshPeriodMs: refreshPeriodMs,
+            refreshCount: refreshCount,
+            autoRefreshNum: autoRefreshNum,
+            cachePolicy: cachePolicy,
+            writeProtection: writeProtection,
+            allowExecute: allowExecute,
+            windowName: windowName,
+            sharedBusPins: false,
+            source: source,
+            callerFile: callerFile,
+            callerMember: callerMember);
+    }
+
+    public static Stm32H7FmcSdramNode Create32Bit(
+        string name,
+        PartSelection part,
+        Stm32H7ClockPlanAdapter clockPlan,
+        FMCPeripheral instance,
+        FmcSdramBank bank,
+        IReadOnlyList<ChipPin> address,
+        IReadOnlyList<ChipPin> bankAddress,
+        IReadOnlyList<ChipPin> data,
+        IReadOnlyList<ChipPin> byteMasks,
+        ChipPin sdclk,
+        ChipPin sdcke,
+        ChipPin sdne,
+        ChipPin sdnras,
+        ChipPin sdncas,
+        ChipPin sdnwe,
+        byte columnBits,
+        byte rowBits,
+        byte internalBanks,
+        FmcSdramTiming timing,
+        byte sdClockDivider = 2,
+        byte casLatency = 2,
+        bool readBurst = true,
+        byte readPipeDelay = 0,
+        uint refreshPeriodMs = 64,
+        ushort? refreshCount = null,
+        byte autoRefreshNum = 8,
+        CachePolicy cachePolicy = CachePolicy.WriteBack,
+        bool writeProtection = false,
+        bool allowExecute = false,
+        string? windowName = null,
+        SourceRef? source = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(sdclk);
+        ArgumentNullException.ThrowIfNull(sdnras);
+        ArgumentNullException.ThrowIfNull(sdncas);
+        ArgumentNullException.ThrowIfNull(sdnwe);
+
+        return new Stm32H7FmcSdramNode(
+            name: name,
+            part: part,
+            clockPlan: clockPlan,
+            instance: instance,
+            bank: bank,
+            busWidth: 32,
             address: address,
             bankAddress: bankAddress,
             data: data,

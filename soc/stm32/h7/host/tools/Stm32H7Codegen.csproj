@@ -6,6 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="bin/**/*.cs;obj/**/*.cs" />
+    <Compile Remove="bin/**/*.cs;obj/**/*.cs;*Checks.cs" />
   </ItemGroup>
 </Project>

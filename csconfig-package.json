@@ -1,13 +1,9 @@
 {
-  "formatVersion": 1,
-  "kind": "modules",
   "id": "ST",
+  "kind": "modules",
   "version": "1.0.0",
   "displayName": "STMicroelectronics",
   "modules": [
-    {
-      "id": "stm32h7",
-      "manifest": "soc/stm32/h7/module.json"
-    }
+    "soc/stm32/h7"
   ]
 }

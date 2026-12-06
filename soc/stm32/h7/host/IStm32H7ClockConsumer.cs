@@ -36,6 +36,17 @@ public sealed class Stm32H7FirmwareClockContext
 }
 
 /// <summary>
+/// Implemented by STM32H7 LTDC display nodes so <see cref="Stm32H7ClockPlanAdapter"/>
+/// can automatically joint-solve a single shared PLL3 VCO3 across mainboard and derived boards.
+/// </summary>
+public interface IStm32H7Pll3PixelClockConsumer
+{
+    Stm32H7PixelClockConstraint PixelClockConstraint { get; }
+
+    void ApplySolvedPll3(uint pll3rDiv, uint actualPixelClockHz) { }
+}
+
+/// <summary>
 /// Implemented by STM32H7 peripheral device nodes that consume firmware-compiled RCC clocks,
 /// inverting per-peripheral clock checks out of <see cref="Stm32H7ClockPlanAdapter"/>.
 /// </summary>

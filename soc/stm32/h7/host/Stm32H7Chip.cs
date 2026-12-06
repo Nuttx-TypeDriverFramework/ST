@@ -21,6 +21,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public const uint Sdmmc2IdmaMasterId = 7u;
     public const uint EthDmaMasterId = 8u;
     public const uint Usb1OtgHsDmaMasterId = 9u;
+    public const uint LtdcMasterId = 10u;
 
     private const ulong CpuOnlyMask = 0UL;
     private const ulong Dma1Mask = 1UL << (int)Dma1MasterId;
@@ -31,15 +32,16 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     private const ulong Sdmmc2IdmaMask = 1UL << (int)Sdmmc2IdmaMasterId;
     private const ulong EthDmaMask = 1UL << (int)EthDmaMasterId;
     private const ulong Usb1OtgHsDmaMask = 1UL << (int)Usb1OtgHsDmaMasterId;
+    private const ulong LtdcMask = 1UL << (int)LtdcMasterId;
 
-    private const ulong FlashMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | Usb1OtgHsDmaMask;
-    private const ulong AxiSramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | EthDmaMask | Usb1OtgHsDmaMask;
-    private const ulong D2SramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc2IdmaMask | EthDmaMask | Usb1OtgHsDmaMask;
+    private const ulong FlashMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | Usb1OtgHsDmaMask | LtdcMask;
+    private const ulong AxiSramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | EthDmaMask | Usb1OtgHsDmaMask | LtdcMask;
+    private const ulong D2SramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc2IdmaMask | EthDmaMask | Usb1OtgHsDmaMask | LtdcMask;
     private const ulong D3SramMastersMask = BdmaMask | MdmaMask;
 
     public static ulong FmcMastersMask => AxiSramMastersMask;
     public static ulong SdramHeapMastersMask =>
-        Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | Usb1OtgHsDmaMask;
+        Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | Usb1OtgHsDmaMask | LtdcMask;
 
     private IReadOnlyDictionary<string, string>? identity;
     private IReadOnlyList<MemoryWindow>? memoryWindows;
@@ -48,15 +50,32 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
 
     public IReadOnlyDictionary<string, string> Identity => identity ??= BuildIdentity();
 
-    public IReadOnlyList<MemoryWindow> MemoryWindows => memoryWindows ??=
-    [
-        new("FLASH",    FlashBase,    FlashBase,    checked((ulong)FlashBytes), FlashMastersMask,   MemoryAccess.ReadExecute,      CachePolicy.WriteThrough, CacheLineBytes),
-        new("ITCM",     0x00000000UL, 0x00000000UL, 64UL * 1024UL,              CpuOnlyMask,        MemoryAccess.ReadWriteExecute, CachePolicy.None,         0u),
-        new("DTCM",     0x20000000UL, 0x20000000UL, 128UL * 1024UL,             CpuOnlyMask,        MemoryAccess.ReadWrite,        CachePolicy.None,         0u),
-        new("AXI_SRAM", AxiSramBase,  AxiSramBase,  AxiSramBytes,               AxiSramMastersMask, MemoryAccess.ReadWrite,        CachePolicy.WriteBack,    CacheLineBytes),
-        new("D2_SRAM",  0x30000000UL, 0x30000000UL, 32UL * 1024UL,              D2SramMastersMask,  MemoryAccess.ReadWrite,        CachePolicy.WriteBack,    CacheLineBytes),
-        new("D3_SRAM4", 0x38000000UL, 0x38000000UL, 16UL * 1024UL,              D3SramMastersMask,  MemoryAccess.ReadWrite,        CachePolicy.WriteBack,    CacheLineBytes),
-    ];
+    public IReadOnlyList<MemoryWindow> MemoryWindows => memoryWindows ??= BuildMemoryWindows();
+
+    private IReadOnlyList<MemoryWindow> BuildMemoryWindows()
+    {
+        var list = new List<MemoryWindow>(7)
+        {
+            new("FLASH",    FlashBase,    FlashBase,    checked((ulong)FlashBytes), FlashMastersMask,   MemoryAccess.ReadExecute,      CachePolicy.WriteThrough, CacheLineBytes),
+            new("ITCM",     0x00000000UL, 0x00000000UL, 64UL * 1024UL,              CpuOnlyMask,        MemoryAccess.ReadWriteExecute, CachePolicy.None,         0u),
+            new("DTCM",     0x20000000UL, 0x20000000UL, 128UL * 1024UL,             CpuOnlyMask,        MemoryAccess.ReadWrite,        CachePolicy.None,         0u),
+            new("AXI_SRAM", AxiSramBase,  AxiSramBase,  AxiSramBytes,               AxiSramMastersMask, MemoryAccess.ReadWrite,        CachePolicy.WriteBack,    CacheLineBytes),
+        };
+
+        if (D2Sram3Bytes > 0u)
+        {
+            // STM32H743/H750: 1:1 split matching MPU R6 (D2_SRAM12 256 KB @ 0x30000000) and R14 (D2_SRAM3 32 KB @ 0x30040000)
+            list.Add(new("D2_SRAM12", 0x30000000UL, 0x30000000UL, D2Sram12Bytes, D2SramMastersMask, MemoryAccess.ReadWrite, CachePolicy.WriteBack, CacheLineBytes));
+            list.Add(new("D2_SRAM3",  0x30040000UL, 0x30040000UL, D2Sram3Bytes,  D2SramMastersMask, MemoryAccess.ReadWrite, CachePolicy.WriteBack, CacheLineBytes));
+        }
+        else
+        {
+            list.Add(new("D2_SRAM",   0x30000000UL, 0x30000000UL, D2Sram12Bytes, D2SramMastersMask, MemoryAccess.ReadWrite, CachePolicy.WriteBack, CacheLineBytes));
+        }
+
+        list.Add(new("D3_SRAM4", 0x38000000UL, 0x38000000UL, D3Sram4Bytes, D3SramMastersMask, MemoryAccess.ReadWrite, CachePolicy.WriteBack, CacheLineBytes));
+        return list;
+    }
 
     public IReadOnlyList<IProviderNode> Providers => Stm32H7Providers.All;
 
@@ -84,9 +103,12 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
                 mainPlatform.Devices,
                 firmwareDevices,
                 mainPlatform.Firmware.AlsoSupport);
+            if (clkAdapter.BuildFirmwareObjectAndApply(firmwareDevices) is { } clkObj)
+            {
+                objects.Add(clkObj);
+            }
         }
-
-        if (mainPlatform.Clock.BuildFirmwareObject(mainPlatform.Devices) is { } clkObj)
+        else if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)
         {
             objects.Add(clkObj);
         }

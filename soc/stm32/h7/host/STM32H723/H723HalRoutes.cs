@@ -68,6 +68,12 @@ internal static class H723HalRoutes
     internal static readonly (uint RegisterBase, int Irq, string BusGroupMacro, ulong BusGroupVal, string BusPeriphMacro, ulong BusPeriphVal, string PeriphClkMacro, ulong PeriphClkVal) Fmc =
         (0x52004000u, 48, "STM32H7_LL_BUS_AHB3_GRP1", 3UL, "LL_AHB3_GRP1_PERIPH_FMC", 0x00001000UL, "RCC_PERIPHCLK_FMC", 0x01000000UL);
 
+    // LTDC (D1 APB3 @ 0x50001000, LTDC_IRQn = 88, LTDC_ER_IRQn = 89, RCC_APB3ENR_LTDCEN = 0x08, MasterId = 10)
+    internal static readonly (uint RegisterBase, int Irq, string IrqMacro, int ErIrq, string ErIrqMacro, uint DmaMasterId, string BusGroupMacro, ulong BusGroupVal, string BusPeriphMacro, ulong BusPeriphVal, string PeriphClkMacro, ulong PeriphClkVal) Ltdc =
+        (0x50001000u, 88, "LTDC_IRQn", 89, "LTDC_ER_IRQn", PartSelection.LtdcMasterId,
+         "STM32H7_LL_BUS_APB3_GRP1", 8UL, "LL_APB3_GRP1_PERIPH_LTDC", 0x00000008UL,
+         "RCC_PERIPHCLK_LTDC", 0x20000000UL);
+
     // OCTOSPI1/2 (D1 AHB3: OCTOSPI1_R_BASE=0x52005000, XIP=0x90000000, IRQ=92; OCTOSPI2_R_BASE=0x5200A000, XIP=0x70000000, IRQ=150)
     // RCC_AHB3ENR: OSPI1EN = 1<<14 (0x00004000), OSPI2EN = 1<<19 (0x00080000), IOMNGREN = 1<<21 (0x00200000); RCC_PERIPHCLK_OSPI = 0x02000000.
     internal static readonly IReadOnlyDictionary<string, (uint Id, uint RegisterBase, string RegisterBaseMacro, uint XipBase, string XipBaseMacro, int Irq, string IrqMacro, string BusGroupMacro, ulong BusGroupVal, string BusPeriphMacro, ulong BusPeriphVal, string IoMgrBusPeriphMacro, ulong IoMgrBusPeriphVal, string PeriphClkMacro, ulong PeriphClkVal)> Octospis =

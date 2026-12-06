@@ -6,4 +6,4 @@ bin/
 obj/
 __pycache__/
 *.pyc
-*_wpftmp.csproj
+*_User_Manual.chm

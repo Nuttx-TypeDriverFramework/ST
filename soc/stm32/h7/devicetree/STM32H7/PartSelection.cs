@@ -16,59 +16,7 @@ public enum I2c1235ClockSource { D2Pclk1 = 0, Pll3R = 1, Hsi = 2, Csi = 3 }
 public enum I2c4ClockSource { D3Pclk1 = 0, Pll3R = 1, Hsi = 2, Csi = 3 }
 public enum AdcClockSource { None = 0, Pll2P = 1, Pll3R = 2, Clkp = 3 }
 public enum FdcanClockSource { None = 0, Hse = 1, Pll1Q = 2, Pll2Q = 3 }
-
-public abstract class Stm32H7ClockPlan
-{
-    public abstract uint HseCrystalHz { get; init; }
-    public abstract uint CpuHz { get; }
-    public abstract uint HclkHz { get; }
-    public abstract uint Apb1Divider { get; init; }
-    public abstract uint Apb2Divider { get; init; }
-    public abstract uint Apb3Divider { get; init; }
-    public abstract uint Apb4Divider { get; init; }
-    public virtual uint SdmmcKerHz => 0u;
-    public virtual uint UsbKerHz => 0u;
-    public virtual bool UsbCrsSync => false;
-    public virtual FmcClockSource FmcSource { get; init; } = FmcClockSource.D1Hclk;
-    public virtual uint FmcKerHz => HclkHz;
-    public virtual OspiClockSource OspiSource { get; init; } = OspiClockSource.D1Hclk;
-    public virtual uint OspiKerHz => HclkHz;
-    public virtual I2c1235ClockSource I2c1235Source { get; init; } = I2c1235ClockSource.D2Pclk1;
-    public virtual I2c4ClockSource I2c4Source { get; init; } = I2c4ClockSource.D3Pclk1;
-    public virtual uint I2c1235KerHz => 0u;
-    public virtual uint I2c4KerHz => 0u;
-    public virtual AdcClockSource AdcSource { get; init; } = AdcClockSource.None;
-    public virtual uint AdcKerHz => 0u;
-    public virtual FdcanClockSource FdcanSource { get; init; } = FdcanClockSource.None;
-    public virtual uint FdcanKerHz => 0u;
-    public virtual uint Pll2PHz => 0u;
-    public virtual uint Pll2QHz => 0u;
-    public virtual uint TimApb1KernelHz => 0u;
-    public virtual uint TimApb2KernelHz => 0u;
-
-    public abstract void Validate();
-    public abstract uint UartKernelHz(UartPeripheral instance, UartClockSource source);
-    public virtual uint SpiKernelHz(SPIPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported SPI kernel clock for {instance.Name}");
-    public virtual uint SdmmcKernelHz(SDMMCPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported SDMMC kernel clock for {instance.Name}");
-    public virtual uint UsbKernelHz(USBPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported USB kernel clock for {instance.Name}");
-    public virtual uint FmcKernelHz(FMCPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported FMC kernel clock for {instance.Name}");
-    public virtual uint OspiKernelHz(OCTOSPIPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported OCTOSPI kernel clock for {instance.Name}");
-    public virtual uint I2cKernelHz(I2CPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported I2C kernel clock for {instance.Name}");
-    public virtual uint TimKernelHz(TIMPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported TIM kernel clock for {instance.Name}");
-    public virtual uint AdcKernelHz(ADCPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported ADC kernel clock for {instance.Name}");
-    public virtual uint FdcanKernelHz(FDCANPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported FDCAN kernel clock for {instance.Name}");
-    public abstract IReadOnlyDictionary<string, string> HalFields(
-        IEnumerable<(UartPeripheral Instance, UartClockSource Source)> selection);
-}
+public enum QspiClockSource { D1Hclk = 0, Pll1Q = 1, Pll2R = 2, Clkp = 3 }
 
 public sealed partial class PartSelection
 {
@@ -81,7 +29,9 @@ public sealed partial class PartSelection
         int extIrqCount, uint cacheLineBytes, uint axiSramBytes, bool supportsAxiSramWorkaround,
         Func<ChipPin, string, uint> lookupAlternateFunction,
         Func<PartSelection, Peripheral[]> createPeripherals, ChipPinData[] gpio,
-        uint flashBase = 0x08000000u, uint axiSramBase = 0x24000000u)
+        uint flashBase = 0x08000000u, uint axiSramBase = 0x24000000u,
+        uint d2Sram12Bytes = 32u * 1024u, uint d2Sram3Bytes = 0u, uint d3Sram4Bytes = 16u * 1024u,
+        Func<ChipPin, bool>? isFmPlusCapablePin = null)
     {
         Part = part;
         Package = package;
@@ -98,13 +48,19 @@ public sealed partial class PartSelection
         CacheLineBytes = cacheLineBytes;
         AxiSramBase = axiSramBase;
         AxiSramBytes = axiSramBytes;
+        D2Sram12Bytes = d2Sram12Bytes;
+        D2Sram3Bytes = d2Sram3Bytes;
+        D3Sram4Bytes = d3Sram4Bytes;
         SupportsAxiSramWorkaround = supportsAxiSramWorkaround;
         lookupAf = lookupAlternateFunction;
+        fmPlusLookup = isFmPlusCapablePin;
         pins = gpio.ToDictionary(pin => pin.Name.Split('(', '-')[0], pin => new ChipPin(this,
             pin.Name, pin.PhysicalPosition, Array.AsReadOnly(pin.Signals)), StringComparer.Ordinal);
         instances = createPeripherals(this).ToDictionary(p => p.Name, StringComparer.Ordinal);
         AvailableInstances = Array.AsReadOnly(instances.Keys.Order(StringComparer.Ordinal).ToArray());
     }
+
+    private readonly Func<ChipPin, bool>? fmPlusLookup;
 
     public string Part { get; }
     public string Package { get; }
@@ -119,12 +75,16 @@ public sealed partial class PartSelection
     public uint CacheLineBytes { get; }
     public uint AxiSramBase { get; }
     public uint AxiSramBytes { get; }
+    public uint D2Sram12Bytes { get; }
+    public uint D2Sram3Bytes { get; }
+    public uint D3Sram4Bytes { get; }
     public bool SupportsAxiSramWorkaround { get; }
     public string SourceXml { get; }
     public string SourceSha256 { get; }
     public IReadOnlyList<string> AvailableInstances { get; }
 
     internal uint LookupAlternateFunction(ChipPin pin, string signal) => lookupAf(pin, signal);
+    internal bool IsFmPlusCapablePin(ChipPin pin) => fmPlusLookup?.Invoke(pin) ?? false;
     internal Peripheral GpioPort(char bank) => Instance<Peripheral>("GPIO" + bank);
     private ChipPin Pin(string name) => pins.TryGetValue(name, out var pin) ? pin :
         throw new InvalidDataException($"OSCFG_REFERENCE: {Part} {Package}, board device tree chip.{name}: pin is not bonded ({SourceXml})");

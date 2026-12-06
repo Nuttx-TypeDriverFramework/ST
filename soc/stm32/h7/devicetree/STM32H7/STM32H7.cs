@@ -97,21 +97,37 @@ internal abstract class Stm32H7DeviceTree
 
     protected abstract void Variant(ResourceLayer layer);
     protected abstract uint LookupAlternateFunction(ChipPin pin, string signal);
+    protected virtual bool IsFmPlusCapablePin(ChipPin pin) => false;
 
     protected PartSelection Select(string part, string package, string xml, string sha256,
         string nuttxPart, int flashBytes, string core, string architecture, string isa,
         IReadOnlyList<string> errata, int extIrqCount, uint cacheLineBytes, uint axiSramBytes,
-        bool supportsAxiSramWorkaround, Action<ResourceLayer>? packageChanges = null)
+        bool supportsAxiSramWorkaround, Action<ResourceLayer>? packageChanges = null,
+        uint d2Sram12Bytes = 32u * 1024u, uint d2Sram3Bytes = 0u, uint d3Sram4Bytes = 16u * 1024u) =>
+        SelectWithBondout(part, package, xml, sha256, nuttxPart, flashBytes, core, architecture, isa, errata,
+            extIrqCount, cacheLineBytes, axiSramBytes, supportsAxiSramWorkaround,
+            VendorBondout.Read(xml, package, flashBytes, sha256), packageChanges,
+            d2Sram12Bytes, d2Sram3Bytes, d3Sram4Bytes);
+
+    protected PartSelection SelectWithBondout(string part, string package, string sourceDoc, string sourceSha256,
+        string nuttxPart, int flashBytes, string core, string architecture, string isa,
+        IReadOnlyList<string> errata, int extIrqCount, uint cacheLineBytes, uint axiSramBytes,
+        bool supportsAxiSramWorkaround, ChipPinData[] gpio, Action<ResourceLayer>? packageChanges = null,
+        uint d2Sram12Bytes = 32u * 1024u, uint d2Sram3Bytes = 0u, uint d3Sram4Bytes = 16u * 1024u)
     {
         var mappings = new Dictionary<Device, Mapping>();
         Family(new(mappings, "STM32H7"));
         Variant(new(mappings, GetType().Name));
         packageChanges?.Invoke(new(mappings, part));
-        return new(part, package, xml, sha256, nuttxPart, flashBytes, core, architecture, isa, errata,
+        return new(part, package, sourceDoc, sourceSha256, nuttxPart, flashBytes, core, architecture, isa, errata,
             extIrqCount, cacheLineBytes, axiSramBytes, supportsAxiSramWorkaround,
             LookupAlternateFunction,
             chip => mappings.Select(pair => Create(chip, pair.Key, pair.Value)).ToArray(),
-            VendorBondout.Read(xml, package, flashBytes, sha256));
+            gpio,
+            d2Sram12Bytes: d2Sram12Bytes,
+            d2Sram3Bytes: d2Sram3Bytes,
+            d3Sram4Bytes: d3Sram4Bytes,
+            isFmPlusCapablePin: IsFmPlusCapablePin);
     }
 
     protected virtual Peripheral Create(PartSelection chip, Device device, Mapping mapping)

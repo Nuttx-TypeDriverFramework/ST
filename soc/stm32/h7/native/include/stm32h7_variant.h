@@ -40,6 +40,8 @@ extern "C" {
 #define STM32H7_SDMMC2_IDMA_MASTER_ID 7u
 #define STM32H7_ETH_DMA_MASTER_ID     8u
 #define STM32H7_USB1_DMA_MASTER_ID    9u
+#define STM32H7_LTDC_MASTER_ID        10u
+#define STM32H7_DMA2D_MASTER_ID       11u
 #define STM32H7_DCACHE_LINE_BYTES     32u
 
 typedef enum stm32h7_ll_bus_group
@@ -126,6 +128,12 @@ typedef enum stm32h7_fdcan_clock_source
   STM32H7_FDCAN_CLK_PLL2Q = 3u
 } stm32h7_fdcan_clock_source;
 
+typedef enum stm32h7_supply_mode
+{
+  STM32H7_SUPPLY_LDO             = 0u,
+  STM32H7_SUPPLY_EXTERNAL_BYPASS = 1u
+} stm32h7_supply_mode;
+
 typedef struct stm32h7_clock_config_t
 {
   uint32_t hse_hz;
@@ -164,6 +172,7 @@ typedef struct stm32h7_clock_config_t
   uint32_t vos_scale;
   uint32_t mux_flags;
   bool     usb_crs_sync;
+  uint8_t  supply_mode;
 } stm32h7_clock_config_t;
 
 extern const stm32h7_clock_config_t g_stm32h7_clock_config;
