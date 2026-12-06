@@ -117,36 +117,31 @@ catch (InvalidDataException) { bypassRejected = true; }
 Check(bypassRejected, "ExternalBypass > 400 MHz must be rejected");
 
 // 5. FMC 32-bit Bank 2 SDRAM (IS42S32800J-7BLI @ 0xD0000000, 32 MB, 100 MHz SDCLK) + >100 MHz negative test
-var clkAdapter = Stm32H7Clock.From(clockPlan);
-var sdram = Stm32H7FmcSdram.Create32Bit(
-    name: "sdram0",
-    part: chip,
-    clockPlan: clkAdapter,
-    instance: chip.FMC,
-    bank: FmcSdramBank.Bank2,
-    address: [chip.PF0, chip.PF1, chip.PF2, chip.PF3, chip.PF4, chip.PF5, chip.PF12, chip.PF13, chip.PF14, chip.PF15, chip.PG0, chip.PG1],
-    bankAddress: [chip.PG4, chip.PG5],
-    data: [
+var sdram = new FmcSdram("sdram0", chip.FMC, FmcSdramBank.Bank2)
+{
+    Address = [chip.PF0, chip.PF1, chip.PF2, chip.PF3, chip.PF4, chip.PF5, chip.PF12, chip.PF13, chip.PF14, chip.PF15, chip.PG0, chip.PG1],
+    BankAddress = [chip.PG4, chip.PG5],
+    Data =
+    [
         chip.PD14, chip.PD15, chip.PD0, chip.PD1, chip.PE7, chip.PE8, chip.PE9, chip.PE10,
         chip.PE11, chip.PE12, chip.PE13, chip.PE14, chip.PE15, chip.PD8, chip.PD9, chip.PD10,
         chip.PH8, chip.PH9, chip.PH10, chip.PH11, chip.PH12, chip.PH13, chip.PH14, chip.PH15,
         chip.PI0, chip.PI1, chip.PI2, chip.PI3, chip.PI6, chip.PI7, chip.PI9, chip.PI10
     ],
-    byteMasks: [chip.PE0, chip.PE1, chip.PI4, chip.PI5],
-    sdclk: chip.PG8,
-    sdcke: chip.PH7,
-    sdne: chip.PH6,
-    sdnras: chip.PF11,
-    sdncas: chip.PG15,
-    sdnwe: chip.PC0,
-    columnBits: 9,
-    rowBits: 12,
-    internalBanks: 4,
-    timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-    sdClockDivider: 2,
-    casLatency: 2,
-    readBurst: true,
-    readPipeDelay: 1);
+    ByteMasks = [chip.PE0, chip.PE1, chip.PI4, chip.PI5],
+    Sdclk = chip.PG8,
+    Sdcke = chip.PH7,
+    Sdne = chip.PH6,
+    Sdnras = chip.PF11,
+    Sdncas = chip.PG15,
+    Sdnwe = chip.PC0,
+    ColumnBits = 9,
+    Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+    SdClockDivider = 2,
+    CasLatency = 2,
+    ReadBurst = true,
+    ReadPipeDelay = 1
+}.Bind(chip, clockPlan);
 var sdramCtx = new ValidationContext();
 sdram.Validate(sdramCtx);
 Check(!sdramCtx.HasErrors, "32-bit Bank2 SDRAM validation errors: " + string.Join("; ", sdramCtx.Diagnostics));
@@ -164,18 +159,14 @@ var badFmcClock = new H743ClockPlan
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2,
     FmcSource = FmcClockSource.D1Hclk, // 240 MHz / 2 = 120 MHz > 100 MHz!
 };
-var badSdram = Stm32H7FmcSdram.Create32Bit(
-    "sdram_over", chip, Stm32H7Clock.From(badFmcClock), chip.FMC, FmcSdramBank.Bank2,
-    address: sdram.AddressPins, bankAddress: sdram.BankAddressPins, data: sdram.DataPins, byteMasks: sdram.ByteMaskPins,
-    sdclk: chip.PG8, sdcke: chip.PH7, sdne: chip.PH6, sdnras: chip.PF11, sdncas: chip.PG15, sdnwe: chip.PC0,
-    columnBits: 9, rowBits: 12, internalBanks: 4, timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2));
+var badSdram = (sdram with { Name = "sdram_over" }).Bind(chip, badFmcClock);
 var badCtx = new ValidationContext();
 badSdram.Validate(badCtx);
 Check(badCtx.HasErrors && badCtx.Diagnostics.Any(d => d.Category == "OSCFG_CLOCK_CONFLICT"), "H743 120 MHz SDCLK must fail OSCFG_CLOCK_CONFLICT");
 
 // 6. Stm32H7Pll3Solver: Single panel WKS70WSV078-WCT (51.2 MHz, [40.8, 67.2] MHz) from 25 MHz HSE
 var wks70 = new Stm32H7PixelClockConstraint("WKS70WSV078-WCT", 40_800_000u, 51_200_000u, 67_200_000u);
-var solSingle = clkAdapter.SolvePll3ForPixelClocks([wks70]);
+var solSingle = clockPlan.SolvePll3ForPixelClocks([wks70]);
 Check(solSingle.Pll3M is >= 1 and <= 63 && solSingle.Pll3N is >= 4 and <= 512 && solSingle.Pll3R is >= 1 and <= 128, "Single panel PLL3 bounds");
 Check(solSingle.PanelDividers[0].ActualPclkHz is >= 40_800_000u and <= 67_200_000u, "Single panel PCLK out of bounds");
 Check(solSingle.MaxRelativeError < 0.01, $"Single panel relative error {solSingle.MaxRelativeError:P3} >= 1%");
@@ -184,7 +175,7 @@ Console.WriteLine($"Single WKS70 solve: M={solSingle.Pll3M} N={solSingle.Pll3N} 
 // 7. Stm32H7Pll3Solver: Multi-panel joint VCO3 solve (WKS70 51.2 MHz + 800x480 33.0 MHz + 480x272 9.0 MHz) + shared 48 MHz USB PLL3Q
 var p800 = new Stm32H7PixelClockConstraint("Panel800x480", 26_400_000u, 33_000_000u, 46_800_000u);
 var p480 = new Stm32H7PixelClockConstraint("Panel480x272", 5_000_000u, 9_000_000u, 12_000_000u);
-var solMulti = clkAdapter.SolvePll3ForPixelClocks([wks70, p800, p480]);
+var solMulti = clockPlan.SolvePll3ForPixelClocks([wks70, p800, p480]);
 Check(solMulti.PanelDividers.Count == 3, "Multi-panel must emit 3 dividers");
 Check(solMulti.MaxRelativeError < 0.02, $"Multi-panel max error {solMulti.MaxRelativeError:P3} too high");
 foreach (var d in solMulti.PanelDividers)
@@ -211,7 +202,7 @@ var manualClock = new H743ClockPlan
 };
 manualClock.Validate();
 Check(manualClock.LtdcKerHz == 720_000_000u / 14u, "Manual H743ClockPlan.LtdcKerHz mismatch");
-var solManual = Stm32H7Clock.From(manualClock).SolvePll3ForPixelClocks([wks70, p800, p480]);
+var solManual = manualClock.SolvePll3ForPixelClocks([wks70, p800, p480]);
 Check(solManual.Pll3M == 5 && solManual.Pll3N == 144 && solManual.Pll3R == 14, "Manual override must be preserved verbatim");
 Check(solManual.PanelDividers[1].Pll3R == 22 && solManual.PanelDividers[2].Pll3R == 80, "Derived board dividers on 720 MHz VCO3 must be 22 and 80");
 
@@ -222,7 +213,7 @@ bool okImpossible = Stm32H7Pll3Solver.TrySolve(25_000_000u, [impossible, tooHigh
 Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO3 must fail cleanly");
 
 // 10. Full STM32H743XIH6 LTDC Mainboard (32-bit SDRAM2 + TIM3/PWM PB0 + 28-pin RGB888 WKS70WSV078-WCT)
-//     + Gate 1 Derived Board (.WithPanel(RgbPanel.Panel480x272, reset: lcdRst))
+//     + Gate 1 Derived Board (with { Panel = RgbPanel.Panel480x272, ResetPin = lcdRst })
 {
     var mainBoard = new H743LtdcMainBoard();
     var derivedBoard = new H743LtdcDerived480Board();
@@ -343,20 +334,22 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
     var lcdPins = H743LtdcMainBoard.Lcd1Pins;
 
     // 12a. vfp == 0
-    var badVfpNode = Stm32H7Ltdc.Create(
-        "lcd_vfp0", chip, clockPlan, chip.LTDC,
-        panel: H743LtdcMainBoard.TestPanel1024x600 with { Vfp = 0 },
-        pins: lcdPins);
+    var badVfpNode = new Ltdc("lcd_vfp0", chip.LTDC)
+    {
+        Panel = H743LtdcMainBoard.TestPanel1024x600 with { Vfp = 0 },
+        Pins = lcdPins
+    }.Bind(chip, clockPlan);
     var vfpCtx = new ValidationContext();
     badVfpNode.Validate(vfpCtx);
     Check(vfpCtx.HasErrors && vfpCtx.Diagnostics.Any(d => d.Description.Contains("VFP", StringComparison.Ordinal)),
         "vfp == 0 must be rejected");
 
     // 12b. CFBP / CFBLL > 8191 (2800 * 3 = 8400 -> CFBP=8448 > 8191)
-    var badCfbNode = Stm32H7Ltdc.Create(
-        "lcd_wide", chip, clockPlan, chip.LTDC,
-        panel: H743LtdcMainBoard.TestPanel1024x600 with { Width = 2800 },
-        pins: lcdPins);
+    var badCfbNode = new Ltdc("lcd_wide", chip.LTDC)
+    {
+        Panel = H743LtdcMainBoard.TestPanel1024x600 with { Width = 2800 },
+        Pins = lcdPins
+    }.Bind(chip, clockPlan);
     var cfbCtx = new ValidationContext();
     badCfbNode.Validate(cfbCtx);
     Check(cfbCtx.HasErrors &&
@@ -365,13 +358,12 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         "CFBP/CFBLL > 8191 must be rejected");
 
     // 12c. Invalid AF14 pin (PA0 does not support LTDC_CLK)
-    var badPins = Stm32H7LtdcPins.Rgb888(
-        red: lcdPins.Red, green: lcdPins.Green, blue: lcdPins.Blue,
-        pclk: chip.PA0, hsync: lcdPins.Hsync, vsync: lcdPins.Vsync, den: lcdPins.Den);
-    var badPinNode = Stm32H7Ltdc.Create(
-        "lcd_badpin", chip, clockPlan, chip.LTDC,
-        panel: H743LtdcMainBoard.TestPanel1024x600,
-        pins: badPins);
+    var badPins = lcdPins with { Pclk = chip.PA0 };
+    var badPinNode = new Ltdc("lcd_badpin", chip.LTDC)
+    {
+        Panel = H743LtdcMainBoard.TestPanel1024x600,
+        Pins = badPins
+    }.Bind(chip, clockPlan);
     var pinCtx = new ValidationContext();
     badPinNode.Validate(pinCtx);
     Check(pinCtx.HasErrors && pinCtx.Diagnostics.Any(d => d.Category == "OSCFG_PIN_CONFLICT"),
@@ -424,8 +416,8 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
           h723.LineProfile.Adc12TimTrgoExtsel.ContainsKey("TIM24"),
         "H723 ADC1/2 TIM TRGO EXTSEL table must include TIM23/TIM24");
 
-    // 13b. End-to-end Stm32H7AdcChannelNode HwConfig channel_number check on H743 vs H723
-    static byte ReadSingleChannelNumber(Stm32H7AdcChannelNode chNode)
+    // 13b. End-to-end AdcChannel HwConfig channel_number check on H743 vs H723
+    static byte ReadSingleChannelNumber(AdcChannel chNode)
     {
         var hw = (CStruct)chNode.HwConfig;
         var arr = (CArray)hw.Fields.Single(f => f.Name == "channels").Value;
@@ -447,10 +439,23 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         AdcSource = AdcClockSource.Pll2P,
     };
     h743AdcClock.Validate();
-    var h743Adc3 = Stm32H7Adc.Create("adc3_h743", chip, Stm32H7Clock.From(h743AdcClock), chip.ADC3, AdcResolution.Bits16);
-    var h743Vbat = Stm32H7AdcChannel.Internal("vbat_h743", h743Adc3, AdcInternalInput.VbatDiv4, minSampleNs: 10_000);
-    var h743Temp = Stm32H7AdcChannel.Internal("temp_h743", h743Adc3, AdcInternalInput.TempSensor, minSampleNs: 10_000);
-    var h743Vref = Stm32H7AdcChannel.Internal("vref_h743", h743Adc3, AdcInternalInput.VrefInt, minSampleNs: 10_000);
+    var h743Bound = new IDeviceNode[]
+    {
+        new Adc("adc3_h743", chip.ADC3)
+        {
+            Resolution = AdcResolution.Bits16,
+            Channels =
+            [
+                AdcChannel.Internal("vbat_h743", AdcInternalInput.VbatDiv4, minSampleNs: 10_000),
+                AdcChannel.Internal("temp_h743", AdcInternalInput.TempSensor, minSampleNs: 10_000),
+                AdcChannel.Internal("vref_h743", AdcInternalInput.VrefInt, minSampleNs: 10_000)
+            ]
+        }
+    }.BindGraph(chip, h743AdcClock);
+    var h743Adc3 = (Adc)h743Bound.Single(d => d.Name == "adc3_h743");
+    var h743Vbat = (AdcChannel)h743Bound.Single(d => d.Name == "vbat_h743");
+    var h743Temp = (AdcChannel)h743Bound.Single(d => d.Name == "temp_h743");
+    var h743Vref = (AdcChannel)h743Bound.Single(d => d.Name == "vref_h743");
     var h743AdcCtx = new ValidationContext();
     h743Adc3.Validate(h743AdcCtx);
     h743Vbat.Validate(h743AdcCtx);
@@ -474,10 +479,23 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         AdcSource = AdcClockSource.Pll2P,
     };
     h723AdcClock.Validate();
-    var h723Adc3 = Stm32H7Adc.Create("adc3_h723", h723, Stm32H7Clock.From(h723AdcClock), h723.ADC3, AdcResolution.Bits12);
-    var h723Vbat = Stm32H7AdcChannel.Internal("vbat_h723", h723Adc3, AdcInternalInput.VbatDiv4, minSampleNs: 10_000);
-    var h723Temp = Stm32H7AdcChannel.Internal("temp_h723", h723Adc3, AdcInternalInput.TempSensor, minSampleNs: 10_000);
-    var h723Vref = Stm32H7AdcChannel.Internal("vref_h723", h723Adc3, AdcInternalInput.VrefInt, minSampleNs: 10_000);
+    var h723Bound = new IDeviceNode[]
+    {
+        new Adc("adc3_h723", h723.ADC3)
+        {
+            Resolution = AdcResolution.Bits12,
+            Channels =
+            [
+                AdcChannel.Internal("vbat_h723", AdcInternalInput.VbatDiv4, minSampleNs: 10_000),
+                AdcChannel.Internal("temp_h723", AdcInternalInput.TempSensor, minSampleNs: 10_000),
+                AdcChannel.Internal("vref_h723", AdcInternalInput.VrefInt, minSampleNs: 10_000)
+            ]
+        }
+    }.BindGraph(h723, h723AdcClock);
+    var h723Adc3 = (Adc)h723Bound.Single(d => d.Name == "adc3_h723");
+    var h723Vbat = (AdcChannel)h723Bound.Single(d => d.Name == "vbat_h723");
+    var h723Temp = (AdcChannel)h723Bound.Single(d => d.Name == "temp_h723");
+    var h723Vref = (AdcChannel)h723Bound.Single(d => d.Name == "vref_h723");
     var h723AdcCtx = new ValidationContext();
     h723Adc3.Validate(h723AdcCtx);
     h723Vbat.Validate(h723AdcCtx);
@@ -495,11 +513,11 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
 
     var p90 = new Stm32H7PixelClockConstraint("P90", 89_900_000u, 90_000_000u, 90_100_000u);
     var p100 = new Stm32H7PixelClockConstraint("P100", 99_900_000u, 100_000_000u, 100_100_000u);
-    var solH743Vco900 = Stm32H7Clock.From(clockPlan).SolvePll3ForPixelClocks([p90, p100]);
+    var solH743Vco900 = clockPlan.SolvePll3ForPixelClocks([p90, p100]);
     Check(solH743Vco900.VcoHz == 900_000_000UL && solH743Vco900.PanelDividers[0].Pll3R == 10 && solH743Vco900.PanelDividers[1].Pll3R == 9,
         $"H743 PLL3 solver must leverage 960 MHz ceiling to hit VCO3=900 MHz (got VCO={solH743Vco900.VcoHz})");
 
-    bool h723Solved900 = Stm32H7Clock.From(h723AdcClock).TrySolvePll3ForPixelClocks([p90, p100], out _, out _);
+    bool h723Solved900 = h723AdcClock.TrySolvePll3ForPixelClocks([p90, p100], out _, out _);
     Check(!h723Solved900, "H723 PLL3 solver (836 MHz ceiling) must NOT accept a 900 MHz VCO3 solution");
 
     // 13d. FDCAN ceiling diagnostic uses real chip part name (never hardcoded STM32H723 on H743)
@@ -514,7 +532,7 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2,
         FdcanSource = FdcanClockSource.Pll1Q,
     };
-    var badFdcan = new Stm32H7FdcanNode("can0", chip, Stm32H7Clock.From(badFdcanClock), chip.FDCAN1, chip.PD1, chip.PD0);
+    var badFdcan = new Fdcan("can0", chip.FDCAN1) { Tx = chip.PD1, Rx = chip.PD0 }.Bind(chip, badFdcanClock);
     var fdcanCtx = new ValidationContext();
     badFdcan.Validate(fdcanCtx);
     badFdcan.ValidateAgainstClockPlan(badFdcanClock, fdcanCtx);
@@ -791,23 +809,23 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         gfxTemp.Delete(recursive: true);
     }
 
-    // 16b. Stm32H7Dma2d.Create deadTimeCycles default (0) & max (255) + Support() helper
-    var gfxDefault = Stm32H7Dma2d.Create("gfx_def", chip, chip.DMA2D);
-    var gfxMaxDt = Stm32H7Dma2d.Create("gfx_max", chip, chip.DMA2D, deadTimeCycles: 255, nvicPriority: 15);
+    // 16b. Dma2d deadTimeCycles default (0) & max (255) + Support() helper
+    var gfxDefault = new Dma2d("gfx_def", chip.DMA2D);
+    var gfxMaxDt = new Dma2d("gfx_max", chip.DMA2D) { DeadTimeCycles = 255, NvicPriority = 15 };
     Check(gfxDefault.DeadTimeCycles == 0 && gfxDefault.NvicPriority == 11, "DMA2D defaults must be deadTimeCycles=0, nvicPriority=11");
     Check(gfxMaxDt.DeadTimeCycles == 255 && gfxMaxDt.NvicPriority == 15, "DMA2D max deadTimeCycles=255, nvicPriority=15 mismatch");
     var maxCtx = new ValidationContext();
     gfxMaxDt.Validate(maxCtx);
     Check(!maxCtx.HasErrors, "DMA2D deadTimeCycles=255 and nvicPriority=15 must validate cleanly");
-    var support = Stm32H7Dma2d.Support();
-    Check(support.Driver == Stm32H7Dma2dNode.DriverRef && support.MaxDevices == 1u &&
+    var support = Dma2d.Support();
+    Check(support.Driver == Dma2d.DriverRef && support.MaxDevices == 1u &&
           support.ExtraConfigSymbols is not null && support.ExtraConfigSymbols.Contains("OS_DMA"),
-        "Stm32H7Dma2d.Support() must require OS_DMA");
+        "Dma2d.Support() must require OS_DMA");
 
     // 16c. Negative: nvicPriority out of [8..15] (7 and 16)
     foreach (byte badPrio in new byte[] { 7, 16 })
     {
-        var badNode = Stm32H7Dma2d.Create("gfx_badprio", chip, chip.DMA2D, nvicPriority: badPrio);
+        var badNode = new Dma2d("gfx_badprio", chip.DMA2D) { NvicPriority = badPrio };
         var pCtx = new ValidationContext();
         badNode.Validate(pCtx);
         Check(pCtx.HasErrors && pCtx.Diagnostics.Any(d => d.Category == "OSCFG_VALUE_RANGE"),
@@ -815,7 +833,7 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
     }
 
     // 16d. Negative: cross-chip peripheral mismatch
-    var crossChip = Stm32H7Dma2d.Create("gfx_cross", chip, h723.DMA2D);
+    var crossChip = new Dma2d("gfx_cross", h723.DMA2D).Bind(chip);
     var ccCtx = new ValidationContext();
     crossChip.Validate(ccCtx);
     Check(ccCtx.HasErrors && ccCtx.Diagnostics.Any(d => d.Category == "OSCFG_TOPOLOGY"),
@@ -823,8 +841,8 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
 
     // 16e. Negative: duplicate DMA2D node conflict
     var dupCtx = new ValidationContext();
-    Stm32H7Dma2d.Create("gfx0", chip, chip.DMA2D).Validate(dupCtx);
-    Stm32H7Dma2d.Create("gfx1", chip, chip.DMA2D).Validate(dupCtx);
+    new Dma2d("gfx0", chip.DMA2D).Validate(dupCtx);
+    new Dma2d("gfx1", chip.DMA2D).Validate(dupCtx);
     Check(dupCtx.HasErrors && dupCtx.Diagnostics.Any(d => d.Category == "OSCFG_RESOURCE_CONFLICT"),
         "Duplicate DMA2D nodes must fail OSCFG_RESOURCE_CONFLICT");
 
@@ -833,7 +851,7 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
     Check(alsoProfile.ConfigRequirements.Any(r => r.Symbol == "STM32H7_DMA2D" && r.Required) &&
           alsoProfile.ConfigRequirements.Any(r => r.Symbol == "OS_GFX2D" && r.Required) &&
           alsoProfile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
-        "H723 AlsoSupport Stm32H7Dma2d.Support() must derive STM32H7_DMA2D, OS_GFX2D, and OS_DMA");
+        "H723 AlsoSupport Dma2d.Support() must derive STM32H7_DMA2D, OS_GFX2D, and OS_DMA");
 }
 
 Console.WriteLine("All H743SocAndPll3Checks passed.");
@@ -902,63 +920,56 @@ sealed class H743LtdcMainBoard : BoardDefinition
         ResetSettleMs: 120,
         PowerOnBlankFrames: 2);
 
-    public static readonly Stm32H7LtdcPins Lcd1Pins = Stm32H7LtdcPins.Rgb888(
-        red:   [H743.PI15, H743.PJ0, H743.PJ1, H743.PJ2, H743.PJ3, H743.PJ4, H743.PJ5, H743.PJ6],
-        green: [H743.PJ7,  H743.PJ8, H743.PJ9, H743.PJ10, H743.PJ11, H743.PK0, H743.PK1, H743.PK2],
-        blue:  [H743.PJ12, H743.PJ13, H743.PJ14, H743.PJ15, H743.PK3, H743.PK4, H743.PK5, H743.PK6],
-        pclk:  H743.PI14, hsync: H743.PI12, vsync: H743.PI13, den: H743.PK7);
+    public static readonly LtdcPins Lcd1Pins = new()
+    {
+        Red   = [H743.PI15, H743.PJ0, H743.PJ1, H743.PJ2, H743.PJ3, H743.PJ4, H743.PJ5, H743.PJ6],
+        Green = [H743.PJ7,  H743.PJ8, H743.PJ9, H743.PJ10, H743.PJ11, H743.PK0, H743.PK1, H743.PK2],
+        Blue  = [H743.PJ12, H743.PJ13, H743.PJ14, H743.PJ15, H743.PK3, H743.PK4, H743.PK5, H743.PK6],
+        Pclk  = H743.PI14, Hsync = H743.PI12, Vsync = H743.PI13, Den = H743.PK7,
+    };
 
-    public static Stm32H7FmcSdramNode CreateMainSdram() => Stm32H7FmcSdram.Create32Bit(
-        "sdram0", H743, Stm32H7Clock.From(ClockPlan), H743.FMC, FmcSdramBank.Bank2,
-        address: [H743.PF0, H743.PF1, H743.PF2, H743.PF3, H743.PF4, H743.PF5, H743.PF12, H743.PF13, H743.PF14, H743.PF15, H743.PG0, H743.PG1],
-        bankAddress: [H743.PG4, H743.PG5],
-        data: [
+    public static FmcSdram CreateMainSdram() => new("sdram0", H743.FMC, FmcSdramBank.Bank2)
+    {
+        Address = [H743.PF0, H743.PF1, H743.PF2, H743.PF3, H743.PF4, H743.PF5, H743.PF12, H743.PF13, H743.PF14, H743.PF15, H743.PG0, H743.PG1],
+        BankAddress = [H743.PG4, H743.PG5],
+        Data =
+        [
             H743.PD14, H743.PD15, H743.PD0, H743.PD1, H743.PE7, H743.PE8, H743.PE9, H743.PE10,
             H743.PE11, H743.PE12, H743.PE13, H743.PE14, H743.PE15, H743.PD8, H743.PD9, H743.PD10,
             H743.PH8, H743.PH9, H743.PH10, H743.PH11, H743.PH12, H743.PH13, H743.PH14, H743.PH15,
             H743.PI0, H743.PI1, H743.PI2, H743.PI3, H743.PI6, H743.PI7, H743.PI9, H743.PI10
         ],
-        byteMasks: [H743.PE0, H743.PE1, H743.PI4, H743.PI5],
-        sdclk: H743.PG8, sdcke: H743.PH7, sdne: H743.PH6,
-        sdnras: H743.PF11, sdncas: H743.PG15, sdnwe: H743.PC0,
-        columnBits: 9, rowBits: 12, internalBanks: 4,
-        timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-        sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        ByteMasks = [H743.PE0, H743.PE1, H743.PI4, H743.PI5],
+        Sdclk = H743.PG8, Sdcke = H743.PH7, Sdne = H743.PH6,
+        Sdnras = H743.PF11, Sdncas = H743.PG15, Sdnwe = H743.PC0,
+        ColumnBits = 9,
+        Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+        SdClockDivider = 2, CasLatency = 2, ReadBurst = true, ReadPipeDelay = 1
+    };
 
     public override IChip Chip => H743;
-    public override IClockPlan Clock => Stm32H7Clock.From(ClockPlan);
+    public override IClockPlan Clock => ClockPlan;
 
     public override IEnumerable<IDeviceNode> Devices
     {
         get
         {
-            var sdram = CreateMainSdram();
-            var tim3 = Stm32H7Tim.Create(
-                "tim3", H743, Stm32H7Clock.From(ClockPlan), H743.TIM3,
-                periodNs: PwmFamily.FreqHz(20_000),
-                periodPolicy: PwmPeriodPolicy.Fixed);
-            var bl0 = Stm32H7Pwm.Create(
-                "bl0", parent: tim3, channel: TimChannel.Ch3, pin: H743.PB0,
-                polarity: PwmPolarity.ActiveHigh, idleLevel: PwmIdleLevel.Low);
-            var lcd0 = Stm32H7Ltdc.Create(
-                "lcd0", H743, ClockPlan, H743.LTDC,
-                panel: TestPanel1024x600,
-                pins: Lcd1Pins,
-                backlight: DisplayBacklight.Pwm(bl0));
-
-            yield return sdram;
-            yield return tim3;
-            yield return bl0;
-            yield return lcd0;
+            var bl0 = new Pwm("bl0", TimChannel.Ch3, H743.PB0);
+            return
+            [
+                CreateMainSdram(),
+                new Tim("tim3", H743.TIM3) { PeriodNs = PwmFamily.FreqHz(20_000), Channels = [bl0] },
+                new Ltdc("lcd0", H743.LTDC) { Panel = TestPanel1024x600, Pins = Lcd1Pins, Backlight = DisplayBacklight.Pwm(bl0) },
+            ];
         }
     }
 
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override Aliases Aliases => [Alias.Required("display", "lcd0")];
 
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
-        AlsoSupport = [GpioFamily.Support(Stm32H7GpioNode.DriverRef, maxDevices: 1)]
+        AlsoSupport = [Gpio.Support(maxDevices: 1)]
     };
 }
 
@@ -968,20 +979,14 @@ sealed class H743LtdcDerived480Board : DerivedBoard<H743LtdcMainBoard>
     {
         get
         {
-            var baseDevices = Base.Devices.ToArray();
-            var sdram = baseDevices.Single(d => d.Name == "sdram0");
-            var tim3 = baseDevices.Single(d => d.Name == "tim3");
-            var bl0 = (Stm32H7PwmNode)baseDevices.Single(d => d.Name == "bl0");
-            var baseLcd = (Stm32H7LtdcNode)baseDevices.Single(d => d.Name == "lcd0");
-
-            var lcdRst = Stm32H7Gpio.ResetPin("lcd_rst", H743LtdcMainBoard.H743, H743LtdcMainBoard.H743.PH5, activeLow: true, assertedInitially: true);
-            var lcd0 = baseLcd.WithPanel(H743LtdcMainBoard.TestPanel480x272, reset: lcdRst, backlight: DisplayBacklight.Pwm(bl0));
-
-            yield return sdram;
-            yield return tim3;
-            yield return bl0;
-            yield return lcdRst;
-            yield return lcd0;
+            var lcdRst = Gpio.Reset("lcd_rst", H743LtdcMainBoard.H743.PH5.ActiveLow(), assertedInitially: true);
+            return
+            [
+                Base.Device("sdram0"),
+                Base.Device("tim3"),
+                lcdRst,
+                Base.Device<Ltdc>("lcd0") with { Panel = H743LtdcMainBoard.TestPanel480x272, ResetPin = lcdRst },
+            ];
         }
     }
 }
@@ -989,57 +994,56 @@ sealed class H743LtdcDerived480Board : DerivedBoard<H743LtdcMainBoard>
 sealed class H743Ltdc16BitSdramOverBudgetBoard : BoardDefinition
 {
     public override IChip Chip => H743LtdcMainBoard.H743;
-    public override IClockPlan Clock => Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan);
+    public override IClockPlan Clock => H743LtdcMainBoard.ClockPlan;
 
     public override IEnumerable<IDeviceNode> Devices
     {
         get
         {
             var h = H743LtdcMainBoard.H743;
-            var sdram16 = Stm32H7FmcSdram.Create16Bit(
-                "sdram0", h, Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan), h.FMC, FmcSdramBank.Bank2,
-                address: [h.PF0, h.PF1, h.PF2, h.PF3, h.PF4, h.PF5, h.PF12, h.PF13, h.PF14, h.PF15, h.PG0, h.PG1],
-                bankAddress: [h.PG4, h.PG5],
-                data: [
-                    h.PD14, h.PD15, h.PD0, h.PD1, h.PE7, h.PE8, h.PE9, h.PE10,
-                    h.PE11, h.PE12, h.PE13, h.PE14, h.PE15, h.PD8, h.PD9, h.PD10
-                ],
-                byteMasks: [h.PE0, h.PE1],
-                sdclk: h.PG8, sdcke: h.PH7, sdne: h.PH6,
-                sdnras: h.PF11, sdncas: h.PG15, sdnwe: h.PC0,
-                columnBits: 9, rowBits: 12, internalBanks: 4,
-                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
-
-            var lcd0 = Stm32H7Ltdc.Create(
-                "lcd0", h, H743LtdcMainBoard.ClockPlan, h.LTDC,
-                panel: H743LtdcMainBoard.TestPanel1024x600,
-                pins: H743LtdcMainBoard.Lcd1Pins);
-
-            yield return sdram16;
-            yield return lcd0;
+            return
+            [
+                new FmcSdram("sdram0", h.FMC, FmcSdramBank.Bank2)
+                {
+                    Address = [h.PF0, h.PF1, h.PF2, h.PF3, h.PF4, h.PF5, h.PF12, h.PF13, h.PF14, h.PF15, h.PG0, h.PG1],
+                    BankAddress = [h.PG4, h.PG5],
+                    Data =
+                    [
+                        h.PD14, h.PD15, h.PD0, h.PD1, h.PE7, h.PE8, h.PE9, h.PE10,
+                        h.PE11, h.PE12, h.PE13, h.PE14, h.PE15, h.PD8, h.PD9, h.PD10
+                    ],
+                    ByteMasks = [h.PE0, h.PE1],
+                    Sdclk = h.PG8, Sdcke = h.PH7, Sdne = h.PH6,
+                    Sdnras = h.PF11, Sdncas = h.PG15, Sdnwe = h.PC0,
+                    ColumnBits = 9,
+                    Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                    SdClockDivider = 2, CasLatency = 2, ReadBurst = true, ReadPipeDelay = 1
+                },
+                new Ltdc("lcd0", h.LTDC) { Panel = H743LtdcMainBoard.TestPanel1024x600, Pins = H743LtdcMainBoard.Lcd1Pins },
+            ];
         }
     }
 
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override Aliases Aliases => [Alias.Required("display", "lcd0")];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL) };
 }
 
 sealed class H743LtdcPinConflictBoard : BoardDefinition
 {
     public override IChip Chip => H743LtdcMainBoard.H743;
-    public override IClockPlan Clock => Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan);
+    public override IClockPlan Clock => H743LtdcMainBoard.ClockPlan;
 
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Gpio.ResetPin("conflict_pin", H743LtdcMainBoard.H743, H743LtdcMainBoard.H743.PI14),
-        Stm32H7Ltdc.Create(
-            "lcd0", H743LtdcMainBoard.H743, H743LtdcMainBoard.ClockPlan, H743LtdcMainBoard.H743.LTDC,
-            panel: H743LtdcMainBoard.TestPanel1024x600,
-            pins: H743LtdcMainBoard.Lcd1Pins)
+        Gpio.Reset("conflict_pin", H743LtdcMainBoard.H743.PI14.ActiveLow()),
+        new Ltdc("lcd0", H743LtdcMainBoard.H743.LTDC)
+        {
+            Panel = H743LtdcMainBoard.TestPanel1024x600,
+            Pins = H743LtdcMainBoard.Lcd1Pins
+        }
     ];
 
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override Aliases Aliases => [Alias.Required("display", "lcd0")];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL) };
 }
 
@@ -1061,53 +1065,32 @@ sealed class H743LtdcUsbPll3QMainBoard(uint manualPll3R) : BoardDefinition
     };
 
     public override IChip Chip => H743LtdcMainBoard.H743;
-    public override IClockPlan Clock => Stm32H7Clock.From(Plan);
+    public override IClockPlan Clock => Plan;
 
     public override IEnumerable<IDeviceNode> Devices
     {
         get
         {
             var h = H743LtdcMainBoard.H743;
-            var clk = Stm32H7Clock.From(Plan);
-            var sdram = Stm32H7FmcSdram.Create32Bit(
-                "sdram0", h, clk, h.FMC, FmcSdramBank.Bank2,
-                address: [h.PF0, h.PF1, h.PF2, h.PF3, h.PF4, h.PF5, h.PF12, h.PF13, h.PF14, h.PF15, h.PG0, h.PG1],
-                bankAddress: [h.PG4, h.PG5],
-                data: [
-                    h.PD14, h.PD15, h.PD0, h.PD1, h.PE7, h.PE8, h.PE9, h.PE10,
-                    h.PE11, h.PE12, h.PE13, h.PE14, h.PE15, h.PD8, h.PD9, h.PD10,
-                    h.PH8, h.PH9, h.PH10, h.PH11, h.PH12, h.PH13, h.PH14, h.PH15,
-                    h.PI0, h.PI1, h.PI2, h.PI3, h.PI6, h.PI7, h.PI9, h.PI10
-                ],
-                byteMasks: [h.PE0, h.PE1, h.PI4, h.PI5],
-                sdclk: h.PG8, sdcke: h.PH7, sdne: h.PH6,
-                sdnras: h.PF11, sdncas: h.PG15, sdnwe: h.PC0,
-                columnBits: 9, rowBits: 12, internalBanks: 4,
-                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
-            var tim3 = Stm32H7Tim.Create(
-                "tim3", h, clk, h.TIM3,
-                periodNs: PwmFamily.FreqHz(20_000),
-                periodPolicy: PwmPeriodPolicy.Fixed);
-            var bl0 = Stm32H7Pwm.Create(
-                "bl0", parent: tim3, channel: TimChannel.Ch3, pin: h.PB0,
-                polarity: PwmPolarity.ActiveHigh, idleLevel: PwmIdleLevel.Low);
-            var lcdRst = Stm32H7Gpio.ResetPin("lcd_rst", h, h.PH5, activeLow: true, assertedInitially: true);
-            var lcd0 = Stm32H7Ltdc.Create(
-                "lcd0", h, Plan, h.LTDC,
-                panel: H743LtdcMainBoard.TestPanel1024x600,
-                pins: H743LtdcMainBoard.Lcd1Pins,
-                backlight: DisplayBacklight.Pwm(bl0),
-                resetPin: lcdRst);
-            yield return sdram;
-            yield return tim3;
-            yield return bl0;
-            yield return lcdRst;
-            yield return lcd0;
+            var bl0 = new Pwm("bl0", TimChannel.Ch3, h.PB0);
+            var lcdRst = Gpio.Reset("lcd_rst", h.PH5.ActiveLow(), assertedInitially: true);
+            return
+            [
+                H743LtdcMainBoard.CreateMainSdram(),
+                new Tim("tim3", h.TIM3) { PeriodNs = PwmFamily.FreqHz(20_000), Channels = [bl0] },
+                lcdRst,
+                new Ltdc("lcd0", h.LTDC)
+                {
+                    Panel = H743LtdcMainBoard.TestPanel1024x600,
+                    Pins = H743LtdcMainBoard.Lcd1Pins,
+                    Backlight = DisplayBacklight.Pwm(bl0),
+                    ResetPin = lcdRst
+                }
+            ];
         }
     }
 
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override Aliases Aliases => [Alias.Required("display", "lcd0")];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL) };
 }
 
@@ -1116,22 +1099,14 @@ sealed class H743LtdcUsbPll3QDivergentDerivedBoard(uint manualPll3R) : BoardDefi
     private readonly H743LtdcUsbPll3QMainBoard baseBoard = new(manualPll3R);
     public override IChip Chip => baseBoard.Chip;
     public override IClockPlan Clock => baseBoard.Clock;
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var devs = baseBoard.Devices.ToArray();
-            var bl0 = (Stm32H7PwmNode)devs.Single(d => d.Name == "bl0");
-            var lcdRst = (Stm32H7GpioNode)devs.Single(d => d.Name == "lcd_rst");
-            yield return devs.Single(d => d.Name == "sdram0");
-            yield return devs.Single(d => d.Name == "tim3");
-            yield return bl0;
-            yield return lcdRst;
-            yield return ((Stm32H7LtdcNode)devs.Single(d => d.Name == "lcd0"))
-                .WithPanel(H743LtdcMainBoard.TestPanel480x272, reset: lcdRst, backlight: DisplayBacklight.Pwm(bl0));
-        }
-    }
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        baseBoard.Device("sdram0"),
+        baseBoard.Device("tim3"),
+        baseBoard.Device("lcd_rst"),
+        baseBoard.Device<Ltdc>("lcd0") with { Panel = H743LtdcMainBoard.TestPanel480x272 },
+    ];
+    public override Aliases Aliases => [Alias.Bind("display", "lcd0")];
     public override FirmwareDecl Firmware => baseBoard.Firmware;
 }
 
@@ -1148,45 +1123,36 @@ sealed class H743LtdcUsbPll3QCompatibleDerivedBoard(uint manualPll3R) : BoardDef
     private readonly H743LtdcUsbPll3QMainBoard baseBoard = new(manualPll3R);
     public override IChip Chip => baseBoard.Chip;
     public override IClockPlan Clock => baseBoard.Clock;
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var devs = baseBoard.Devices.ToArray();
-            var bl0 = (Stm32H7PwmNode)devs.Single(d => d.Name == "bl0");
-            var lcdRst = (Stm32H7GpioNode)devs.Single(d => d.Name == "lcd_rst");
-            yield return devs.Single(d => d.Name == "sdram0");
-            yield return devs.Single(d => d.Name == "tim3");
-            yield return bl0;
-            yield return lcdRst;
-            yield return ((Stm32H7LtdcNode)devs.Single(d => d.Name == "lcd0"))
-                .WithPanel(CompatPanel, reset: lcdRst, backlight: DisplayBacklight.Pwm(bl0));
-        }
-    }
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        baseBoard.Device("sdram0"),
+        baseBoard.Device("tim3"),
+        baseBoard.Device("lcd_rst"),
+        baseBoard.Device<Ltdc>("lcd0") with { Panel = CompatPanel },
+    ];
+    public override Aliases Aliases => [Alias.Bind("display", "lcd0")];
     public override FirmwareDecl Firmware => baseBoard.Firmware;
 }
 
 sealed class H743Dma2dMainBoard(byte deadTimeCycles = 0) : BoardDefinition
 {
     public override IChip Chip => H743LtdcMainBoard.H743;
-    public override IClockPlan Clock => Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan);
+    public override IClockPlan Clock => H743LtdcMainBoard.ClockPlan;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Dma2d.Create("gfx0", H743LtdcMainBoard.H743, H743LtdcMainBoard.H743.DMA2D, deadTimeCycles: deadTimeCycles)
+        new Dma2d("gfx0", H743LtdcMainBoard.H743.DMA2D) { DeadTimeCycles = deadTimeCycles }
     ];
-    public override Aliases Aliases => new() { ["gfx2d"] = "gfx0" };
+    public override Aliases Aliases => [Alias.Optional("gfx2d", "gfx0")];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
-        OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
     };
 }
 
 sealed class H743Dma2dDerivedOmitBoard : BoardDefinition
 {
     public override IChip Chip => H743LtdcMainBoard.H743;
-    public override IClockPlan Clock => Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan);
+    public override IClockPlan Clock => H743LtdcMainBoard.ClockPlan;
     public override IEnumerable<IDeviceNode> Devices => [];
     public override FirmwareDecl Firmware => new()
     {
@@ -1208,12 +1174,12 @@ sealed class H723Dma2dAlsoSupportBoard : BoardDefinition
     };
 
     public override IChip Chip => STM32H723ZGT6.Chip;
-    public override IClockPlan Clock => Stm32H7Clock.From(H723Plan);
+    public override IClockPlan Clock => H723Plan;
     public override IEnumerable<IDeviceNode> Devices => [];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x10000UL),
-        AlsoSupport = [Stm32H7Dma2d.Support()],
+        AlsoSupport = [Dma2d.Support()],
         OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
     };
 }

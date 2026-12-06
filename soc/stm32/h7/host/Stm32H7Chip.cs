@@ -95,7 +95,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
 
     public void CompileBoardDevices(IPlatform platform, ValidationContext ctx)
     {
-        Stm32H7FdcanNode.CompileSharedMessageRam(platform, ctx);
+        Fdcan.CompileSharedMessageRam(platform, ctx);
     }
 
     public IReadOnlyList<CObjectDecl> BuildFirmwareObjects(
@@ -106,13 +106,13 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
         ArgumentNullException.ThrowIfNull(firmwareDevices);
 
         var objects = new List<CObjectDecl>(2);
-        if (mainPlatform.Clock is Stm32H7ClockPlanAdapter clkAdapter)
+        if (mainPlatform.Clock is Stm32H7ClockPlan clkPlan)
         {
-            clkAdapter.ValidateCompatibleFirmwareDevices(
+            clkPlan.ValidateCompatibleFirmwareDevices(
                 mainPlatform.Devices,
                 firmwareDevices,
                 mainPlatform.Firmware.AlsoSupport);
-            if (clkAdapter.BuildFirmwareObjectAndApply(firmwareDevices) is { } clkObj)
+            if (clkPlan.BuildFirmwareObjectAndApply(firmwareDevices) is { } clkObj)
             {
                 objects.Add(clkObj);
             }
@@ -127,7 +127,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
             string consoleRef = mainPlatform.Chosen.Console.Trim();
             var consoleNode = mainPlatform.Devices.FirstOrDefault(
                 d => string.Equals(d.Name, consoleRef, StringComparison.Ordinal));
-            if (consoleNode is Stm32H7UartNode consoleUart &&
+            if (consoleNode is Uart consoleUart &&
                 consoleUart.BuildEarlyUartObject() is { } earlyUartObj)
             {
                 objects.Add(earlyUartObj);

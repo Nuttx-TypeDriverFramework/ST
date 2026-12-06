@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace ST.STM32.STM32H7.STM32H743;
 
 /// <summary>
@@ -14,6 +16,13 @@ public enum H743SupplyMode
 
 public sealed class H743ClockPlan : Stm32H7ClockPlan
 {
+    public H743ClockPlan(
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "")
+        : base(callerFile, callerMember)
+    {
+    }
+
     public const uint MaxCpuHzVos0 = 480_000_000;        // DS12110 Rev V VOS0 max SYSCLK = 480 MHz
     public const uint MaxHclkHzVos0 = 240_000_000;       // DS12110 Rev V VOS0 max HCLK = 240 MHz
     public const uint MaxApbHzVos0 = 120_000_000;        // DS12110 Rev V VOS0 max PCLK1/2/3/4 = 120 MHz

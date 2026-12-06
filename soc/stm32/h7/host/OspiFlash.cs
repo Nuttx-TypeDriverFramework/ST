@@ -5,22 +5,7 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed record OspiNorProfile(
-    string Name,
-    uint ExpectedJedecId,
-    uint TotalBytes,
-    uint EraseSize,
-    uint BlockEraseSize,
-    uint PageSize,
-    byte QuadReadCmd,
-    byte QuadReadDummy,
-    byte QuadProgCmd,
-    byte SectorEraseCmd,
-    byte BlockEraseCmd,
-    bool VolatileQeWrite,
-    uint MaxHz);
-
-public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor, IStm32H7ClockConsumer
+public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowContributor, IStm32H7ClockConsumer
 {
     public const uint MaxSdrClockHz = 140_000_000u; // DS13313 VOS0 OCTOSPI SDR ceiling
     public const uint MinFlashSizeBytes = 1u * 1024u * 1024u;
@@ -72,30 +57,57 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         SupportsDma: false,
         PrivStateType: new CType("stm32h7_ospi_flash_priv_storage", OspiFlashHeader));
 
-    public string Name { get; }
-    public IDeviceNode? Parent => null;
-    public FamilyRef Family => MtdFamily.Ref;
-    public DriverRef Driver => DriverRef;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.Bus;
+    public OspiFlash(
+        string name,
+        OCTOSPIPeripheral instance,
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        Instance = instance;
+    }
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter ClockPlan { get; }
-    public OCTOSPIPeripheral Instance { get; }
-    public ChipPin Ncs { get; }
-    public ChipPin Clk { get; }
-    public ChipPin Io0 { get; }
-    public ChipPin Io1 { get; }
-    public ChipPin Io2 { get; }
-    public ChipPin Io3 { get; }
-    public OspiNorProfile Profile { get; }
-    public uint MaxHz { get; }
-    public uint? ClockPrescalerOverride { get; }
-    public bool SampleShiftingHalfCycle { get; }
-    public bool AllowXipExecute { get; }
-    public TransportMode Transport { get; }
-    public byte NvicPriority { get; }
-    public string? WindowName { get; }
+    public OCTOSPIPeripheral Instance { get; init; }
+    public required ChipPin Ncs { get; init; }
+    public required ChipPin Clk { get; init; }
+    public required IReadOnlyList<ChipPin> Data { get; init; }
+    public required QuadNorSpec Profile { get; init; }
+    public uint MaxHz { get; init; } = 100_000_000u;
+    public uint? ClockPrescaler { get; init; }
+    public bool SampleShiftingHalfCycle { get; init; } = true;
+    public bool AllowXipExecute { get; init; } = true;
+    public PollOrIrq Transfer { get; init; } = Io.Irq;
+    public byte NvicPriority { get; init; } = 10;
+    public string? WindowName { get; init; }
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+    public TransportMode Transport => Transfer.Mode;
+
+    public ChipPin? Io0 => Data is { Count: > 0 } ? Data[0] : null;
+    public ChipPin? Io1 => Data is { Count: > 1 } ? Data[1] : null;
+    public ChipPin? Io2 => Data is { Count: > 2 } ? Data[2] : null;
+    public ChipPin? Io3 => Data is { Count: > 3 } ? Data[3] : null;
+
+    public override FamilyRef Family => MtdFamily.Ref;
+    public override DriverRef Driver => DriverRef;
+    public override InitLevel Level => InitLevel.Bus;
+
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        if (ctx.IsRemapOnly)
+            return this with { };
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return this with { BoundPart = part, BoundClock = clock };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public string EffectiveWindowName =>
         !string.IsNullOrWhiteSpace(WindowName) ? WindowName.Trim() : Instance.Name;
@@ -122,10 +134,10 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
     };
 
     public uint EffectiveMaxHz =>
-        MaxHz > 0u ? Math.Min(MaxHz, Profile.MaxHz) : Profile.MaxHz;
+        Profile is null ? 0u : (MaxHz > 0u ? Math.Min(MaxHz, Profile.MaxHz) : Profile.MaxHz);
 
     public byte DeviceSizePow2 =>
-        Profile.TotalBytes > 0u && BitOperations.IsPow2(Profile.TotalBytes)
+        Profile is not null && Profile.TotalBytes > 0u && BitOperations.IsPow2(Profile.TotalBytes)
             ? (byte)BitOperations.Log2(Profile.TotalBytes)
             : (byte)0;
 
@@ -133,16 +145,17 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
     {
         get
         {
-            if (ClockPrescalerOverride is { } manual)
+            if (ClockPrescaler is { } manual)
                 return manual;
-            if (ClockPlan.HasZeroDivider())
+            var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+            if (clockPlan.HasZeroDivider())
                 return 0u;
             uint targetHz = EffectiveMaxHz;
             if (targetHz == 0u)
                 return 0u;
             try
             {
-                uint kerHz = ClockPlan.Plan.OspiKernelHz(Instance);
+                uint kerHz = clockPlan.OspiKernelHz(Instance);
                 if (kerHz == 0u)
                     return 0u;
                 ulong p = ((ulong)kerHz + targetHz - 1UL) / targetHz;
@@ -162,12 +175,13 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
     {
         get
         {
+            var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
             uint p = ComputedClockPrescalerRaw;
-            if (p < MinPrescaler || p > MaxPrescaler || ClockPlan.HasZeroDivider())
+            if (p < MinPrescaler || p > MaxPrescaler || clockPlan.HasZeroDivider())
                 return 0u;
             try
             {
-                return ClockPlan.Plan.OspiKernelHz(Instance) / p;
+                return clockPlan.OspiKernelHz(Instance) / p;
             }
             catch (Exception ex) when (ex is InvalidDataException or DivideByZeroException)
             {
@@ -176,71 +190,11 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         }
     }
 
-    public IEnumerable<StorageRequest> Storage => [];
-
-    public CValue FamilyConfig => new CStruct(
+    public override CValue FamilyConfig => new CStruct(
         MtdFamily.Ref.FamilyConfigType,
         [
             new CField("flags", new CInt(0, CIntKind.U32))
         ]);
-
-    public Stm32H7OspiFlashNode(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        OCTOSPIPeripheral instance,
-        ChipPin ncs,
-        ChipPin clk,
-        ChipPin io0,
-        ChipPin io1,
-        ChipPin io2,
-        ChipPin io3,
-        OspiNorProfile profile,
-        uint maxHz = 100_000_000u,
-        uint? clockPrescalerOverride = null,
-        bool sampleShiftingHalfCycle = true,
-        bool allowXipExecute = true,
-        TransportMode transport = TransportMode.Irq,
-        byte nvicPriority = 10,
-        string? windowName = null,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "")
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
-        ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(ncs);
-        ArgumentNullException.ThrowIfNull(clk);
-        ArgumentNullException.ThrowIfNull(io0);
-        ArgumentNullException.ThrowIfNull(io1);
-        ArgumentNullException.ThrowIfNull(io2);
-        ArgumentNullException.ThrowIfNull(io3);
-        ArgumentNullException.ThrowIfNull(profile);
-
-        Name = name;
-        Part = part;
-        ClockPlan = clockPlan;
-        Instance = instance;
-        Ncs = ncs;
-        Clk = clk;
-        Io0 = io0;
-        Io1 = io1;
-        Io2 = io2;
-        Io3 = io3;
-        Profile = profile;
-        MaxHz = maxHz;
-        ClockPrescalerOverride = clockPrescalerOverride;
-        SampleShiftingHalfCycle = sampleShiftingHalfCycle;
-        AllowXipExecute = allowXipExecute;
-        Transport = transport;
-        NvicPriority = nvicPriority;
-        WindowName = windowName;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
-    }
 
     // Automatically contributes the OCTOSPI1 (0x90000000) or OCTOSPI2 (0x70000000)
     // memory window so board.cs never repeats ExternalMemoryWindows["OCTOSPIx"].
@@ -252,7 +206,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
     {
         get
         {
-            if (Profile.TotalBytes == 0u || Instance.XipBase == 0u)
+            if (Profile is null || Profile.TotalBytes == 0u || Instance.XipBase == 0u)
                 yield break;
 
             MemoryAccess access = AllowXipExecute ? MemoryAccess.ReadExecute : MemoryAccess.Read;
@@ -268,7 +222,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         }
     }
 
-    public IEnumerable<ResourceUse> Resources
+    public override IEnumerable<ResourceUse> Resources
     {
         get
         {
@@ -302,27 +256,29 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
                 [new ResourceKey("clock-gate", $"{Instance.BusGroupVal}:0x{Instance.IoMgrBusPeriphVal:X}")]);
 
             // 2. 6 Quad-SPI pins on OCTOSPIM Port 1 or Port 2 (VeryHigh speed, PushPull, NoPull)
-            var pinPairs = GetQuadPinPairs();
-            var pinSpecs = new CValue[pinPairs.Length];
-            var pinClaims = new ResourceKey[pinPairs.Length];
-            for (int i = 0; i < pinPairs.Length; i++)
+            if (TryGetValidQuadPinPairs(out var pinPairs))
             {
-                var (pin, sig) = pinPairs[i];
-                uint af = TryLookupAf(pin, sig);
-                pinSpecs[i] = Stm32H7Providers.BuildPinSpec(
-                    pin,
-                    alternate: af,
-                    mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pull: PinPull.None,
-                    speed: PinSpeed.VeryHigh
-                );
-                pinClaims[i] = new ResourceKey("pin", pin.GpioName);
-            }
+                var pinSpecs = new CValue[pinPairs.Length];
+                var pinClaims = new ResourceKey[pinPairs.Length];
+                for (int i = 0; i < pinPairs.Length; i++)
+                {
+                    var (pin, sig) = pinPairs[i];
+                    uint af = TryLookupAf(pin, sig);
+                    pinSpecs[i] = Stm32H7Providers.BuildPinSpec(
+                        pin,
+                        alternate: af,
+                        mode: Stm32H7GpioPinMode.AlternatePushPull,
+                        pull: PinPull.None,
+                        speed: PinSpeed.VeryHigh
+                    );
+                    pinClaims[i] = new ResourceKey("pin", pin.GpioName);
+                }
 
-            yield return new ResourceUse(
-                Stm32H7Providers.Gpio,
-                Stm32H7Providers.BuildGpioConfig(pinSpecs),
-                pinClaims);
+                yield return new ResourceUse(
+                    Stm32H7Providers.Gpio,
+                    Stm32H7Providers.BuildGpioConfig(pinSpecs),
+                    pinClaims);
+            }
 
             // 3. NVIC OCTOSPI1_IRQn / OCTOSPI2_IRQn (only when Transport == Irq)
             if (Transport == TransportMode.Irq)
@@ -341,30 +297,30 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         }
     }
 
-    public CValue HwConfig => new CStruct(
+    public override CValue HwConfig => new CStruct(
         Driver.ConfigType,
         [
             new CField("reg_base", new CIdent(Instance.RegisterBaseMacro, HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
             new CField("xip_base", new CIdent(Instance.XipBaseMacro, HalHeader, Instance.XipBase, CIntKind.UIntPtr)),
-            new CField("total_bytes", new CInt(Profile.TotalBytes, CIntKind.U32)),
-            new CField("erase_size", new CInt(Profile.EraseSize, CIntKind.U32)),
-            new CField("block_erase_size", new CInt(Profile.BlockEraseSize, CIntKind.U32)),
-            new CField("page_size", new CInt(Profile.PageSize, CIntKind.U32)),
-            new CField("expected_jedec_id", new CInt(Profile.ExpectedJedecId, CIntKind.Hex32)),
-            new CField("clock_prescaler", new CInt(EffectiveClockPrescaler, CIntKind.U32)),
+            new CField("total_bytes", new CInt(Profile?.TotalBytes ?? 0u, CIntKind.U32)),
+            new CField("erase_size", new CInt(Profile?.EraseSize ?? 0u, CIntKind.U32)),
+            new CField("block_erase_size", new CInt(Profile?.BlockEraseSize ?? 0u, CIntKind.U32)),
+            new CField("page_size", new CInt(Profile?.PageSize ?? 0u, CIntKind.U32)),
+            new CField("expected_jedec_id", new CInt(Profile?.ExpectedJedecId ?? 0u, CIntKind.Hex32)),
+            new CField("clock_prescaler", new CInt(BoundClock is null ? MinPrescaler : EffectiveClockPrescaler, CIntKind.U32)),
             new CField("io_port", new CInt(IoPort, CIntKind.U8)),
             new CField("mpu_region", MpuRegionIdent),
             new CField("device_size_pow2", new CInt(DeviceSizePow2, CIntKind.U8)),
-            new CField("quad_read_cmd", new CInt(Profile.QuadReadCmd, CIntKind.U8)),
-            new CField("quad_read_dummy", new CInt(Profile.QuadReadDummy, CIntKind.U8)),
-            new CField("quad_prog_cmd", new CInt(Profile.QuadProgCmd, CIntKind.U8)),
-            new CField("sector_erase_cmd", new CInt(Profile.SectorEraseCmd, CIntKind.U8)),
-            new CField("block_erase_cmd", new CInt(Profile.BlockEraseCmd, CIntKind.U8)),
+            new CField("quad_read_cmd", new CInt(Profile?.QuadReadCmd ?? 0u, CIntKind.U8)),
+            new CField("quad_read_dummy", new CInt(Profile?.QuadReadDummy ?? 0u, CIntKind.U8)),
+            new CField("quad_prog_cmd", new CInt(Profile?.QuadProgCmd ?? 0u, CIntKind.U8)),
+            new CField("sector_erase_cmd", new CInt(Profile?.SectorEraseCmd ?? 0u, CIntKind.U8)),
+            new CField("block_erase_cmd", new CInt(Profile?.BlockEraseCmd ?? 0u, CIntKind.U8)),
             new CField("transport_mode", MapTransportIdent(Transport)),
             new CField("irqn", new CIdent(Instance.IrqMacro, HalHeader, unchecked((ulong)(long)Instance.InterruptNumber), CIntKind.I32)),
             new CField("sample_shift_half", new CBool(SampleShiftingHalfCycle)),
             new CField("allow_xip_execute", new CBool(AllowXipExecute)),
-            new CField("volatile_qe_write", new CBool(Profile.VolatileQeWrite))
+            new CField("volatile_qe_write", new CBool(Profile?.VolatileQeWrite ?? false))
         ]);
 
     public void ValidateAgainstClockPlan(Stm32H7ClockPlan plan, ValidationContext ctx)
@@ -372,6 +328,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         uint fwOspiHz = plan.OspiKernelHz(Instance);
         if (fwOspiHz == 0u)
         {
@@ -380,7 +337,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
             return;
         }
 
-        uint devOspiHz = ClockPlan.HasZeroDivider() ? fwOspiHz : ClockPlan.Plan.OspiKernelHz(Instance);
+        uint devOspiHz = clk.HasZeroDivider() ? fwOspiHz : clk.OspiKernelHz(Instance);
         if (devOspiHz != fwOspiHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -401,9 +358,10 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         }
     }
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
@@ -434,90 +392,97 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         }
 
         // NOR profile geometry & command checks
-        if (!BitOperations.IsPow2(Profile.TotalBytes) ||
-            Profile.TotalBytes < MinFlashSizeBytes ||
-            Profile.TotalBytes > MaxFlashSizeBytes)
+        if (Profile is null)
         {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.TotalBytes ({Profile.TotalBytes}) must be a power of two within [{MinFlashSizeBytes}, {MaxFlashSizeBytes}].");
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"OCTOSPI flash '{Name}' requires a non-null QuadNorSpec Profile.");
+        }
+        else
+        {
+            if (!BitOperations.IsPow2(Profile.TotalBytes) ||
+                Profile.TotalBytes < MinFlashSizeBytes ||
+                Profile.TotalBytes > MaxFlashSizeBytes)
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.TotalBytes ({Profile.TotalBytes}) must be a power of two within [{MinFlashSizeBytes}, {MaxFlashSizeBytes}].");
+            }
+
+            if (Profile.EraseSize < 4096u || !BitOperations.IsPow2(Profile.EraseSize) ||
+                (Profile.TotalBytes > 0u && Profile.TotalBytes % Profile.EraseSize != 0u))
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.EraseSize ({Profile.EraseSize}) must be a power of two >= 4096 dividing TotalBytes.");
+            }
+
+            if (Profile.PageSize == 0u || !BitOperations.IsPow2(Profile.PageSize) ||
+                (Profile.EraseSize > 0u && Profile.PageSize > Profile.EraseSize))
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.PageSize ({Profile.PageSize}) must be a power of two <= EraseSize.");
+            }
+
+            if (Profile.BlockEraseSize != 0u &&
+                (!BitOperations.IsPow2(Profile.BlockEraseSize) ||
+                 Profile.BlockEraseSize < Profile.EraseSize ||
+                 (Profile.TotalBytes > 0u && Profile.TotalBytes % Profile.BlockEraseSize != 0u)))
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.BlockEraseSize ({Profile.BlockEraseSize}) must be 0 or a power of two >= EraseSize dividing TotalBytes.");
+            }
+
+            if (Profile.ExpectedJedecId == 0u || (Profile.ExpectedJedecId & 0xFF000000u) != 0u)
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.ExpectedJedecId (0x{Profile.ExpectedJedecId:X8}) must be a non-zero 24-bit JEDEC ID.");
+            }
+
+            if (Profile.QuadReadCmd is not (0x6C or 0xEC))
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.QuadReadCmd (0x{Profile.QuadReadCmd:X2}) must be 0x6C (1-1-4 4B) or 0xEC (1-4-4 4B).");
+            }
+
+            if (Profile.QuadReadDummy > 31)
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.QuadReadDummy ({Profile.QuadReadDummy}) must be within 0..31.");
+            }
+
+            if (Profile.QuadProgCmd == 0u || Profile.SectorEraseCmd == 0u)
+            {
+                ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                    $"OCTOSPI flash '{Name}' profile.QuadProgCmd and SectorEraseCmd must be non-zero.");
+            }
+
+            if (Profile.MaxHz == 0u)
+            {
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                    $"OCTOSPI flash '{Name}' profile.MaxHz must be greater than 0.");
+            }
+
+            if (MaxHz == 0u)
+            {
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                    $"OCTOSPI flash '{Name}' maxHz must be greater than 0.");
+            }
+            else if (Profile.MaxHz > 0u && MaxHz > Profile.MaxHz)
+            {
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                    $"OCTOSPI flash '{Name}' requested maxHz ({MaxHz} Hz) exceeds profile '{Profile.Name}' ceiling ({Profile.MaxHz} Hz).");
+            }
         }
 
-        if (Profile.EraseSize < 4096u || !BitOperations.IsPow2(Profile.EraseSize) ||
-            (Profile.TotalBytes > 0u && Profile.TotalBytes % Profile.EraseSize != 0u))
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.EraseSize ({Profile.EraseSize}) must be a power of two >= 4096 dividing TotalBytes.");
-        }
-
-        if (Profile.PageSize == 0u || !BitOperations.IsPow2(Profile.PageSize) ||
-            (Profile.EraseSize > 0u && Profile.PageSize > Profile.EraseSize))
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.PageSize ({Profile.PageSize}) must be a power of two <= EraseSize.");
-        }
-
-        if (Profile.BlockEraseSize != 0u &&
-            (!BitOperations.IsPow2(Profile.BlockEraseSize) ||
-             Profile.BlockEraseSize < Profile.EraseSize ||
-             (Profile.TotalBytes > 0u && Profile.TotalBytes % Profile.BlockEraseSize != 0u)))
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.BlockEraseSize ({Profile.BlockEraseSize}) must be 0 or a power of two >= EraseSize dividing TotalBytes.");
-        }
-
-        if (Profile.ExpectedJedecId == 0u || (Profile.ExpectedJedecId & 0xFF000000u) != 0u)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.ExpectedJedecId (0x{Profile.ExpectedJedecId:X8}) must be a non-zero 24-bit JEDEC ID.");
-        }
-
-        if (Profile.QuadReadCmd is not (0x6C or 0xEC))
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.QuadReadCmd (0x{Profile.QuadReadCmd:X2}) must be 0x6C (1-1-4 4B) or 0xEC (1-4-4 4B).");
-        }
-
-        if (Profile.QuadReadDummy > 31)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.QuadReadDummy ({Profile.QuadReadDummy}) must be within 0..31.");
-        }
-
-        if (Profile.QuadProgCmd == 0u || Profile.SectorEraseCmd == 0u)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"OCTOSPI flash '{Name}' profile.QuadProgCmd and SectorEraseCmd must be non-zero.");
-        }
-
-        // Clock & prescaler checks
-        if (Profile.MaxHz == 0u)
-        {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                $"OCTOSPI flash '{Name}' profile.MaxHz must be greater than 0.");
-        }
-
-        if (MaxHz == 0u)
-        {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                $"OCTOSPI flash '{Name}' maxHz must be greater than 0.");
-        }
-        else if (Profile.MaxHz > 0u && MaxHz > Profile.MaxHz)
-        {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                $"OCTOSPI flash '{Name}' requested maxHz ({MaxHz} Hz) exceeds profile '{Profile.Name}' ceiling ({Profile.MaxHz} Hz).");
-        }
-
-        if (ClockPlan.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"OCTOSPI flash '{Name}' cannot compute kernel clock because the clock plan contains a zero divider.");
         }
-        else
+        else if (Profile is not null)
         {
             try
             {
-                ClockPlan.Plan.Validate();
-                uint kerHz = ClockPlan.Plan.OspiKernelHz(Instance);
+                clockPlan.Validate();
+                uint kerHz = clockPlan.OspiKernelHz(Instance);
                 if (kerHz == 0u)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -555,57 +520,82 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
         // Pin validation
-        var seenGpioLines = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (pin, sig) in GetQuadPinPairs())
+        if (Ncs is null || Clk is null)
         {
-            if (!ReferenceEquals(pin.Part, Part))
-            {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT",
-                    $"OCTOSPI flash '{Name}' pin '{pin.Name}' ({sig}) belongs to '{pin.Part.Part}', expected '{Part.Part}'.");
-                continue;
-            }
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                $"OCTOSPI flash '{Name}' requires non-null Ncs and Clk pins.");
+            return;
+        }
 
-            if (!seenGpioLines.Add(pin.GpioName))
-            {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT",
-                    $"OCTOSPI flash '{Name}' reuses GPIO line '{pin.GpioName}' across multiple signals ({sig}).");
-            }
+        if (Data is null || Data.Count != 4 || Data.Any(static p => p is null))
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                $"OCTOSPI flash '{Name}' requires exactly 4 non-null Quad-SPI Data pins (IO0..IO3), got {Data?.Count ?? 0}.");
+            return;
+        }
 
-            if (!pin.Signals.Contains(sig))
+        var seenGpioLines = new HashSet<string>(StringComparer.Ordinal);
+        if (TryGetValidQuadPinPairs(out var pinPairs))
+        {
+            foreach (var (pin, sig) in pinPairs)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT",
-                    $"OCTOSPI flash '{Name}' pin '{pin.Name}' does not support signal '{sig}' on {Part.Part} ({Part.Package}).");
-                continue;
-            }
+                if (!ReferenceEquals(pin.Part, Part))
+                {
+                    ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                        $"OCTOSPI flash '{Name}' pin '{pin.Name}' ({sig}) belongs to '{pin.Part.Part}', expected '{Part.Part}'.");
+                    continue;
+                }
 
-            try
-            {
-                _ = pin.AlternateFunction(sig);
-            }
-            catch (InvalidDataException ex)
-            {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                if (!seenGpioLines.Add(pin.GpioName))
+                {
+                    ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                        $"OCTOSPI flash '{Name}' reuses GPIO line '{pin.GpioName}' across multiple signals ({sig}).");
+                }
+
+                if (!pin.Signals.Contains(sig))
+                {
+                    ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                        $"OCTOSPI flash '{Name}' pin '{pin.Name}' does not support signal '{sig}' on {Part.Part} ({Part.Package}).");
+                    continue;
+                }
+
+                try
+                {
+                    _ = pin.AlternateFunction(sig);
+                }
+                catch (InvalidDataException ex)
+                {
+                    ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                }
             }
         }
     }
 
-    private (ChipPin Pin, string Signal)[] GetQuadPinPairs()
+    private bool TryGetValidQuadPinPairs(out (ChipPin Pin, string Signal)[] pairs)
     {
+        if (Ncs is null || Clk is null || Data is null || Data.Count != 4 ||
+            Data[0] is null || Data[1] is null || Data[2] is null || Data[3] is null)
+        {
+            pairs = [];
+            return false;
+        }
+
         string prefix = IoPort == 2 ? "OCTOSPIM_P2" : "OCTOSPIM_P1";
-        return
+        pairs =
         [
-            (Ncs, $"{prefix}_NCS"),
-            (Clk, $"{prefix}_CLK"),
-            (Io0, $"{prefix}_IO0"),
-            (Io1, $"{prefix}_IO1"),
-            (Io2, $"{prefix}_IO2"),
-            (Io3, $"{prefix}_IO3")
+            (Ncs,     $"{prefix}_NCS"),
+            (Clk,     $"{prefix}_CLK"),
+            (Data[0], $"{prefix}_IO0"),
+            (Data[1], $"{prefix}_IO1"),
+            (Data[2], $"{prefix}_IO2"),
+            (Data[3], $"{prefix}_IO3")
         ];
+        return true;
     }
 
     private static uint TryLookupAf(ChipPin pin, string signal)
@@ -627,58 +617,10 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
         TransportMode.Dma => new CIdent("OS_TRANSPORT_DMA", DmaHeader, 2UL, CIntKind.U8),
         _ => new CIdent("OS_TRANSPORT_POLL", DmaHeader, 0UL, CIntKind.U8)
     };
-}
-
-public static class Stm32H7OspiFlash
-{
-    public static Stm32H7OspiFlashNode CreateQuad(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        OCTOSPIPeripheral instance,
-        ChipPin ncs,
-        ChipPin clk,
-        ChipPin io0,
-        ChipPin io1,
-        ChipPin io2,
-        ChipPin io3,
-        OspiNorProfile profile,
-        uint maxHz = 100_000_000u,
-        uint? clockPrescalerOverride = null,
-        bool sampleShiftingHalfCycle = true,
-        bool allowXipExecute = true,
-        TransportMode transport = TransportMode.Irq,
-        byte nvicPriority = 10,
-        string? windowName = null,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            ncs: ncs,
-            clk: clk,
-            io0: io0,
-            io1: io1,
-            io2: io2,
-            io3: io3,
-            profile: profile,
-            maxHz: maxHz,
-            clockPrescalerOverride: clockPrescalerOverride,
-            sampleShiftingHalfCycle: sampleShiftingHalfCycle,
-            allowXipExecute: allowXipExecute,
-            transport: transport,
-            nvicPriority: nvicPriority,
-            windowName: windowName,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
 
     public static DriverSupport Support(
         uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        MtdFamily.Support(Stm32H7OspiFlashNode.DriverRef, maxDevices, file, member);
+        MtdFamily.Support(DriverRef, maxDevices, file, member);
 }

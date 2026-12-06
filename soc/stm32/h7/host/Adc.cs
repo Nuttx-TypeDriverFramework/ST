@@ -42,12 +42,25 @@ public sealed record AdcVref
     public static AdcVref ExternalUv(uint microvolts) => new(microvolts);
 }
 
-public sealed record AdcChannelSpec(
-    ChipPin? PosPin,
-    ChipPin? NegPin,
-    AdcInternalInput? InternalInput,
-    uint MinSampleNs)
+public sealed record AdcChannelSpec
 {
+    private AdcChannelSpec(
+        ChipPin? posPin,
+        ChipPin? negPin,
+        AdcInternalInput? internalInput,
+        uint minSampleNs)
+    {
+        PosPin = posPin;
+        NegPin = negPin;
+        InternalInput = internalInput;
+        MinSampleNs = minSampleNs;
+    }
+
+    public ChipPin? PosPin { get; }
+    public ChipPin? NegPin { get; }
+    public AdcInternalInput? InternalInput { get; }
+    public uint MinSampleNs { get; }
+
     public AdcInputMode InputMode =>
         NegPin is not null ? AdcInputMode.Differential : AdcInputMode.SingleEnded;
 
@@ -71,27 +84,21 @@ public sealed record AdcChannelSpec(
         ArgumentNullException.ThrowIfNull(negPin);
         return new(posPin, negPin, null, minSampleNs);
     }
-}
 
-public static class AdcStreamChannel
-{
-    public static AdcChannelSpec SingleEnded(ChipPin pin, uint minSampleNs = 300) =>
-        AdcChannelSpec.SingleEnded(pin, minSampleNs);
-
-    public static AdcChannelSpec Differential(ChipPin posPin, ChipPin negPin, uint minSampleNs = 300) =>
-        AdcChannelSpec.Differential(posPin, negPin, minSampleNs);
+    public static AdcChannelSpec Internal(AdcInternalInput input, uint minSampleNs = 10_000) =>
+        new(null, null, input, minSampleNs);
 }
 
 public sealed record AdcTrigger
 {
-    public Stm32H7TimNode Tim { get; }
+    public Tim Tim { get; }
 
-    private AdcTrigger(Stm32H7TimNode tim)
+    private AdcTrigger(Tim tim)
     {
         Tim = tim ?? throw new ArgumentNullException(nameof(tim));
     }
 
-    public static AdcTrigger TimTrgo(Stm32H7TimNode tim) => new(tim);
+    public static AdcTrigger TimTrgo(Tim tim) => new(tim);
 }
 
 internal static class Stm32H7AdcHelpers
@@ -319,8 +326,11 @@ internal static class Stm32H7AdcHelpers
             ]);
     }
 
-    internal static ResourceUse? BuildAnalogPinsResource(IEnumerable<AdcChannelSpec> specs)
+    internal static ResourceUse? BuildAnalogPinsResource(IEnumerable<AdcChannelSpec?>? specs)
     {
+        if (specs is null)
+            return null;
+
         var pinSpecs = new List<CValue>();
         var claims = new List<ResourceKey>();
         var seenPins = new HashSet<string>(StringComparer.Ordinal);
@@ -345,6 +355,8 @@ internal static class Stm32H7AdcHelpers
 
         foreach (var spec in specs)
         {
+            if (spec is null)
+                continue;
             TryAddPin(spec.PosPin);
             TryAddPin(spec.NegPin);
         }
@@ -394,13 +406,13 @@ internal static class Stm32H7AdcHelpers
             ]);
     }
 
-    internal static uint TryComputeAdcClockHz(Stm32H7ClockPlanAdapter clock, ADCPeripheral adc)
+    internal static uint TryComputeAdcClockHz(Stm32H7ClockPlan clock, ADCPeripheral adc)
     {
         if (clock.HasZeroDivider())
             return 0u;
         try
         {
-            uint kerHz = clock.Plan.AdcKernelHz(adc);
+            uint kerHz = clock.AdcKernelHz(adc);
             return kerHz / 2u; // Async /2 prescaler (ADC_CLOCK_ASYNC_DIV2)
         }
         catch (Exception ex) when (ex is InvalidDataException or DivideByZeroException)
@@ -409,8 +421,10 @@ internal static class Stm32H7AdcHelpers
         }
     }
 
-    internal static uint ComputeTimerActualHz(Stm32H7TimNode tim)
+    internal static uint ComputeTimerActualHz(Tim tim)
     {
+        if (!tim.IsBound)
+            return tim.TriggerSampleHz ?? 0u;
         uint clkHz = tim.KernelClockHz;
         if (clkHz == 0u)
             return tim.TriggerSampleHz ?? 0u;
@@ -425,7 +439,7 @@ internal static class Stm32H7AdcHelpers
     internal static void ValidateCommonAdcClock(
         string nodeLabel,
         ADCPeripheral adc,
-        Stm32H7ClockPlanAdapter clock,
+        Stm32H7ClockPlan clock,
         SourceRef source,
         ValidationContext ctx,
         out uint fAdcHz)
@@ -441,16 +455,16 @@ internal static class Stm32H7AdcHelpers
         uint kerHz;
         try
         {
-            clock.Plan.Validate();
-            kerHz = clock.Plan.AdcKernelHz(adc);
+            clock.Validate();
+            kerHz = clock.AdcKernelHz(adc);
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             return;
         }
 
-        if (clock.Plan.AdcSource == AdcClockSource.None || kerHz == 0u)
+        if (clock.AdcSource == AdcClockSource.None || kerHz == 0u)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
                 $"{nodeLabel} ({adc.Name}) requires ClockPlan.AdcSource != AdcClockSource.None (e.g., Pll2P with Pll2P <= 100 MHz).");
@@ -469,7 +483,7 @@ internal static class Stm32H7AdcHelpers
     internal static void ValidateFirmwareAdcClock(
         string nodeLabel,
         ADCPeripheral adc,
-        Stm32H7ClockPlanAdapter devClock,
+        Stm32H7ClockPlan devClock,
         Stm32H7ClockPlan fwPlan,
         SourceRef source,
         ValidationContext ctx)
@@ -490,7 +504,7 @@ internal static class Stm32H7AdcHelpers
             return;
         }
 
-        uint devKerHz = devClock.HasZeroDivider() ? fwKerHz : devClock.Plan.AdcKernelHz(adc);
+        uint devKerHz = devClock.HasZeroDivider() ? fwKerHz : devClock.AdcKernelHz(adc);
         if (devKerHz != fwKerHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
@@ -542,10 +556,16 @@ internal static class Stm32H7AdcHelpers
     internal static void ValidateVref(
         string nodeLabel,
         PartSelection part,
-        AdcVref vref,
+        AdcVref? vref,
         SourceRef source,
         ValidationContext ctx)
     {
+        if (vref is null)
+        {
+            ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{nodeLabel} requires a non-null Vref.");
+            return;
+        }
+
         if (vref.Microvolts < MinVrefUv || vref.Microvolts > MaxVrefUv)
         {
             ctx.Error(source, "OSCFG_VALUE_RANGE",
@@ -631,7 +651,7 @@ internal static class Stm32H7AdcHelpers
     }
 }
 
-public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTransportNode
+public sealed record Adc : DeviceNode, IHasChildDevices, IBindableDeviceNode, IStm32H7ClockConsumer, IDmaTransportNode
 {
     private static readonly CStruct AdcDriverConfigSchema = new(
         new CType("stm32h7_adc_driver_config_t", Stm32H7AdcHelpers.AdcHeader),
@@ -661,64 +681,60 @@ public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTra
                              (1UL << (int)PartSelection.BdmaMasterId),
         PrivStateType: new CType("stm32h7_adc_priv_storage", Stm32H7AdcHelpers.AdcHeader));
 
-    public string Name { get; }
-    public IDeviceNode? Parent => null;
-    public FamilyRef Family => NoneFamily.Ref;
-    public DriverRef Driver => DriverRef;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.Bus;
-
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter Clock { get; }
-    public ADCPeripheral Instance { get; }
-    public AdcResolution Resolution { get; }
-    public AdcVref Vref { get; }
-    public TransportMode Transport { get; }
-    public ChipDmaStream? DmaStream { get; }
-    public Stm32H7DmaPriority DmaPriority { get; }
-    public byte IrqPriority { get; }
-
-    public bool UsesDmaTransport => Transport == TransportMode.Dma;
-    public IEnumerable<StorageRequest> Storage => [];
-    public CValue FamilyConfig => CNull.Value;
-
-    public Stm32H7AdcNode(
+    public Adc(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         ADCPeripheral instance,
-        AdcResolution resolution = AdcResolution.Bits12,
-        AdcVref? vref = null,
-        TransportMode transport = TransportMode.Poll,
-        ChipDmaStream? dma = null,
-        Stm32H7DmaPriority dmaPriority = Stm32H7DmaPriority.Medium,
-        byte irqPriority = 10,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-
-        Name = name;
-        Part = part;
-        Clock = clockPlan;
         Instance = instance;
-        Resolution = resolution;
-        Vref = vref ?? AdcVref.External(3300);
-        Transport = transport;
-        DmaStream = dma;
-        DmaPriority = dmaPriority;
-        IrqPriority = irqPriority;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public uint EffectiveAdcClockHz => Stm32H7AdcHelpers.TryComputeAdcClockHz(Clock, Instance);
+    public ADCPeripheral Instance { get; init; }
+    public AdcResolution Resolution { get; init; } = AdcResolution.Bits12;
+    public AdcVref Vref { get; init; } = AdcVref.External(3300);
+    public IoMode<ChipDmaStream> Transfer { get; init; } = Io.Poll;
+    public Stm32H7DmaPriority DmaPriority { get; init; } = Stm32H7DmaPriority.Medium;
+    public byte IrqPriority { get; init; } = 10;
+    public IReadOnlyList<AdcChannel> Channels { get; init; } = [];
 
-    public IEnumerable<ResourceUse> Resources
+    IEnumerable<IDeviceNode> IHasChildDevices.ChildDevices => Channels;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+    public TransportMode Transport => Transfer.Mode;
+    public ChipDmaStream? DmaStream => Transfer.Channel;
+    public bool UsesDmaTransport => Transport == TransportMode.Dma;
+
+    public override FamilyRef Family => NoneFamily.Ref;
+    public override DriverRef Driver => DriverRef;
+    public override InitLevel Level => InitLevel.Bus;
+    public override CValue FamilyConfig => CNull.Value;
+
+    public uint EffectiveAdcClockHz =>
+        Stm32H7AdcHelpers.TryComputeAdcClockHz(Stm32H7BindHelpers.RequireClock(BoundClock, Name), Instance);
+
+    internal uint TryEffectiveAdcClockHz =>
+        BoundClock is null ? 0u : Stm32H7AdcHelpers.TryComputeAdcClockHz(BoundClock, Instance);
+
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        if (ctx.IsRemapOnly)
+            return this with { };
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return this with { BoundPart = part, BoundClock = clock, Channels = [] };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override IEnumerable<ResourceUse> Resources
     {
         get
         {
@@ -730,12 +746,12 @@ public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTra
         }
     }
 
-    public CValue HwConfig => new CStruct(
+    public override CValue HwConfig => new CStruct(
         Driver.ConfigType,
         [
             new CField("instance", new CIdent(Instance.InstanceMacro + "_BASE", Stm32H7AdcHelpers.HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
             new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
-            new CField("vref_uv", new CInt(Vref.Microvolts, CIntKind.U32)),
+            new CField("vref_uv", new CInt(Vref?.Microvolts ?? 0u, CIntKind.U32)),
             new CField("irqn", new CIdent(Instance.IrqMacro, Stm32H7AdcHelpers.HalHeader, unchecked((ulong)(long)Instance.InterruptNumber), CIntKind.I32)),
             new CField("irq_priority", new CInt(IrqPriority, CIntKind.U8)),
             new CField("resolution_bits", new CInt((byte)Resolution, CIntKind.U8)),
@@ -747,7 +763,8 @@ public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTra
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
-        Stm32H7AdcHelpers.ValidateFirmwareAdcClock($"ADC '{Name}'", Instance, Clock, plan, Source, ctx);
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+        Stm32H7AdcHelpers.ValidateFirmwareAdcClock($"ADC '{Name}'", Instance, clk, plan, Source, ctx);
     }
 
     internal static void ValidateAlsoSupportClock(
@@ -756,9 +773,10 @@ public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTra
         ValidationContext ctx) =>
         Stm32H7AdcHelpers.ValidateAlsoSupportAdcClock(DriverRef.ConfigSymbol, fwClock, source, ctx);
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
 
         Stm32H7AdcHelpers.ValidateDeviceName(ctx, Source, Name);
 
@@ -828,11 +846,38 @@ public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTra
                 $"ADC '{Name}' uses TransportMode.{Transport} and must not bind a DMA stream/channel.");
         }
 
-        Stm32H7AdcHelpers.ValidateCommonAdcClock($"ADC '{Name}'", Instance, Clock, Source, ctx, out _);
+        Stm32H7AdcHelpers.ValidateCommonAdcClock($"ADC '{Name}'", Instance, clockPlan, Source, ctx, out _);
+    }
+
+    public static DriverCapacity Max(
+        int devices,
+        [CallerFilePath] string file = "",
+        [CallerMemberName] string member = "") =>
+        new(
+            Driver: DriverRef,
+            MaxDevices: devices,
+            Source: new SourceRef(file, member));
+
+    public static DriverSupport Support(
+        uint maxDevices = 1,
+        TransportMode transport = TransportMode.Poll,
+        [CallerFilePath] string file = "",
+        [CallerMemberName] string member = "")
+    {
+        if (maxDevices == 0u)
+            throw new ArgumentOutOfRangeException(nameof(maxDevices), "Adc Support maxDevices must be greater than 0.");
+
+        return new DriverSupport(
+            Driver: DriverRef,
+            MaxDevices: maxDevices,
+            Budgets: null,
+            ExtraConfigSymbols: transport == TransportMode.Dma ? ["OS_DMA"] : null,
+            Source: new SourceRef(file, member),
+            RequestedTransports: [transport]);
     }
 }
 
-public sealed class Stm32H7AdcChannelNode : AdcChannelNodeBase
+public sealed record AdcChannel : AdcChannelNodeBase
 {
     private static readonly CStruct AdcChDriverConfigSchema = new(
         new CType("stm32h7_adc_ch_driver_config_t", Stm32H7AdcHelpers.AdcHeader),
@@ -854,37 +899,70 @@ public sealed class Stm32H7AdcChannelNode : AdcChannelNodeBase
         SupportsDma: true,
         PrivStateType: new CType("stm32h7_adc_ch_priv_storage", Stm32H7AdcHelpers.AdcHeader));
 
-    public Stm32H7AdcNode ParentAdc { get; }
-    public IReadOnlyList<AdcChannelSpec> Channels { get; }
-
-    public Stm32H7AdcChannelNode(
+    public AdcChannel(
         string name,
-        Stm32H7AdcNode parent,
         IReadOnlyList<AdcChannelSpec> channels,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name: name,
-            parent: parent ?? throw new ArgumentNullException(nameof(parent)),
-            resolutionBits: (byte)parent.Resolution,
-            groupChannelCount: (byte)Math.Clamp(channels?.Count ?? 0, 0, 255),
-            inputMode: (channels is { Count: > 0 } ? channels[0].InputMode : AdcInputMode.SingleEnded),
-            internalKind: (channels is { Count: 1 } ? channels[0].InternalKind : AdcInternalKind.None),
-            fullScaleCode: Stm32H7AdcHelpers.FullScaleCode(parent.Resolution),
-            vrefUv: parent.Vref.Microvolts,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember)
+        : base(name, null, callerFile, callerMember)
     {
         ArgumentNullException.ThrowIfNull(channels);
-        ParentAdc = parent;
         Channels = channels;
     }
 
-    public override DriverRef Driver => DriverRef;
+    public Adc? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
 
+    public IReadOnlyList<AdcChannelSpec> Channels { get; init; }
+
+    public override DriverRef Driver => DriverRef;
     public override InitLevel Level => InitLevel.External;
+
+    public override byte ResolutionBits =>
+        Parent is not null ? (byte)Parent.Resolution : (byte)AdcResolution.Bits12;
+
+    public override byte GroupChannelCount =>
+        (byte)Math.Clamp(Channels?.Count ?? 0, 0, 255);
+
+    public override AdcInputMode InputMode =>
+        Channels is { Count: > 0 } && Channels[0] is not null
+            ? Channels[0].InputMode
+            : AdcInputMode.SingleEnded;
+
+    public override AdcInternalKind InternalKind =>
+        Channels is { Count: 1 } && Channels[0] is not null
+            ? Channels[0].InternalKind
+            : AdcInternalKind.None;
+
+    public override uint FullScaleCode =>
+        Stm32H7AdcHelpers.FullScaleCode(Parent?.Resolution ?? AdcResolution.Bits12);
+
+    public override uint VrefUv =>
+        Parent?.Vref?.Microvolts ?? 3_300_000u;
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (AdcChannel)base.Bind(ctx);
+        var effectiveParent = ctx.AssignedParent ?? (IDeviceNode?)Parent;
+        if (effectiveParent is null)
+        {
+            if (!ctx.IsRemapOnly)
+                ctx.Error(Source, "OSCFG_TOPOLOGY", $"ADC channel '{Name}' requires a parent Adc device.");
+            return clone;
+        }
+
+        if (effectiveParent is not Adc adcParent)
+        {
+            if (!ctx.IsRemapOnly)
+                ctx.Error(Source, "OSCFG_TOPOLOGY", $"ADC channel '{Name}' requires a parent Adc device, got '{effectiveParent.GetType().Name}'.");
+            return clone;
+        }
+
+        var resolved = ctx.Resolve(adcParent);
+        return clone with { Parent = resolved };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override IEnumerable<ResourceUse> Resources
     {
@@ -899,17 +977,31 @@ public sealed class Stm32H7AdcChannelNode : AdcChannelNodeBase
     {
         get
         {
-            uint fAdcHz = ParentAdc.EffectiveAdcClockHz;
+            if (Parent is null || Channels is null)
+            {
+                return new CStruct(
+                    Driver.ConfigType,
+                    [
+                        new CField("parent_adc", CNull.Value),
+                        new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, [])),
+                        new CField("channel_count", new CInt(0UL, CIntKind.U32))
+                    ]);
+            }
+
+            uint fAdcHz = Parent.IsBound ? Parent.TryEffectiveAdcClockHz : 0u;
             var items = new CValue[Channels.Count];
             for (int i = 0; i < Channels.Count; i++)
             {
-                items[i] = Stm32H7AdcHelpers.BuildHwChannelEntry(ParentAdc.Instance, fAdcHz, Channels[i]);
+                var spec = Channels[i];
+                items[i] = spec is null
+                    ? Stm32H7AdcHelpers.ChannelHwSchema
+                    : Stm32H7AdcHelpers.BuildHwChannelEntry(Parent.Instance, fAdcHz, spec);
             }
 
             return new CStruct(
                 Driver.ConfigType,
                 [
-                    new CField("parent_adc", new CRefNode(ParentAdc)),
+                    new CField("parent_adc", new CRefNode(Parent)),
                     new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items)),
                     new CField("channel_count", new CInt((ulong)Channels.Count, CIntKind.U32))
                 ]);
@@ -920,16 +1012,22 @@ public sealed class Stm32H7AdcChannelNode : AdcChannelNodeBase
     {
         base.Validate(ctx);
 
-        if (Channels.Count is 0 or > 16)
+        if (Parent is null)
         {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"ADC channel '{Name}' must contain 1..16 channel entries (got {Channels.Count}).");
+            ctx.Error(Source, "OSCFG_TOPOLOGY", $"ADC channel '{Name}' requires a parent Adc device.");
             return;
         }
 
-        var adc = ParentAdc.Instance;
-        uint fAdcHz = ParentAdc.EffectiveAdcClockHz;
-        AdcInputMode expectedMode = Channels[0].InputMode;
+        if (Channels is null || Channels.Count is 0 or > 16)
+        {
+            ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                $"ADC channel '{Name}' must contain 1..16 channel entries (got {Channels?.Count ?? 0}).");
+            return;
+        }
+
+        var adc = Parent.Instance;
+        uint fAdcHz = Parent.IsBound ? Parent.TryEffectiveAdcClockHz : 0u;
+        AdcInputMode expectedMode = Channels[0]?.InputMode ?? AdcInputMode.SingleEnded;
 
         for (int i = 0; i < Channels.Count; i++)
         {
@@ -977,9 +1075,47 @@ public sealed class Stm32H7AdcChannelNode : AdcChannelNodeBase
             }
         }
     }
+
+    public static AdcChannel SingleEnded(
+        string name,
+        ChipPin pin,
+        uint minSampleNs = 300,
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "") =>
+        new(name, [AdcChannelSpec.SingleEnded(pin, minSampleNs)], callerFile, callerMember);
+
+    public static AdcChannel Differential(
+        string name,
+        ChipPin posPin,
+        ChipPin negPin,
+        uint minSampleNs = 300,
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "") =>
+        new(name, [AdcChannelSpec.Differential(posPin, negPin, minSampleNs)], callerFile, callerMember);
+
+    public static AdcChannel Internal(
+        string name,
+        AdcInternalInput input,
+        uint minSampleNs = 10_000,
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "") =>
+        new(name, [AdcChannelSpec.Internal(input, minSampleNs)], callerFile, callerMember);
+
+    public static AdcChannel Group(
+        string name,
+        IReadOnlyList<AdcChannelSpec> channels,
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "") =>
+        new(name, channels, callerFile, callerMember);
+
+    public static DriverSupport Support(
+        uint maxDevices = 1,
+        [CallerFilePath] string file = "",
+        [CallerMemberName] string member = "") =>
+        AdcFamily.Support(DriverRef, maxDevices, file, member);
 }
 
-public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsumer, IDmaRegionConsumer
+public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H7ClockConsumer, IDmaRegionConsumer
 {
     private static readonly CStruct AdcStreamDriverConfigSchema = new(
         new CType("stm32h7_adc_stream_driver_config_t", Stm32H7AdcHelpers.AdcHeader),
@@ -1013,78 +1149,78 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
                              (1UL << (int)PartSelection.BdmaMasterId),
         PrivStateType: new CType("stm32h7_adc_stream_priv_storage", Stm32H7AdcHelpers.AdcHeader));
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter Clock { get; }
-    public ADCPeripheral Instance { get; }
-    public AdcResolution Resolution { get; }
-    public AdcVref Vref { get; }
-    public AdcTrigger Trigger { get; }
-    public ChipDmaStream DmaStream { get; }
-    public Stm32H7DmaPriority DmaPriority { get; }
-    public byte IrqPriority { get; }
-    public IReadOnlyList<AdcChannelSpec> Channels { get; }
-
-    public Stm32H7AdcStreamNode(
+    public AdcStream(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         ADCPeripheral instance,
-        AdcResolution resolution,
-        AdcVref vref,
-        AdcTrigger trigger,
-        ChipDmaStream dma,
-        uint ringFrames,
-        IReadOnlyList<AdcChannelSpec> channels,
-        Stm32H7DmaPriority dmaPriority = Stm32H7DmaPriority.High,
-        byte irqPriority = 10,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name: name,
-            resolutionBits: (byte)resolution,
-            channelCount: (byte)Math.Clamp(channels?.Count ?? 0, 0, 255),
-            inputMode: (channels is { Count: > 0 } ? channels[0].InputMode : AdcInputMode.SingleEnded),
-            fullScaleCode: Stm32H7AdcHelpers.FullScaleCode(resolution),
-            vrefUv: (vref ?? throw new ArgumentNullException(nameof(vref))).Microvolts,
-            actualSampleHz: Stm32H7AdcHelpers.ComputeTimerActualHz((trigger ?? throw new ArgumentNullException(nameof(trigger))).Tim),
-            ringFrames: ringFrames,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(dma);
-        ArgumentNullException.ThrowIfNull(channels);
-
-        Part = part;
-        Clock = clockPlan;
         Instance = instance;
-        Resolution = resolution;
-        Vref = vref;
-        Trigger = trigger;
-        DmaStream = dma;
-        DmaPriority = dmaPriority;
-        IrqPriority = irqPriority;
-        Channels = channels;
     }
 
+    public ADCPeripheral Instance { get; init; }
+    public AdcResolution Resolution { get; init; } = AdcResolution.Bits12;
+    public AdcVref Vref { get; init; } = AdcVref.External(3300);
+    public required AdcTrigger Trigger { get; init; }
+    public required ChipDmaStream Dma { get; init; }
+    public required IReadOnlyList<AdcChannelSpec> Channels { get; init; }
+    public Stm32H7DmaPriority DmaPriority { get; init; } = Stm32H7DmaPriority.High;
+    public byte IrqPriority { get; init; } = 10;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+    public ChipDmaStream DmaStream => Dma;
+
     public override DriverRef Driver => DriverRef;
-
     protected override IChip Chip => Part;
-
     public override InitLevel Level => InitLevel.Bus;
 
-    private bool UsesDynamicDmaRing => Instance.UsesBdma || DmaStream.IsBdma;
+    public override byte ResolutionBits => (byte)Resolution;
+    public override byte ChannelCount => (byte)Math.Clamp(Channels?.Count ?? 0, 0, 255);
+    public override AdcInputMode InputMode =>
+        Channels is { Count: > 0 } && Channels[0] is not null
+            ? Channels[0].InputMode
+            : AdcInputMode.SingleEnded;
+    public override uint FullScaleCode => Stm32H7AdcHelpers.FullScaleCode(Resolution);
+    public override uint VrefUv => Vref?.Microvolts ?? 3_300_000u;
+    public override uint ActualSampleHz =>
+        Trigger?.Tim is { IsBound: true } tim
+            ? Stm32H7AdcHelpers.ComputeTimerActualHz(tim)
+            : (Trigger?.Tim?.TriggerSampleHz ?? 0u);
+
+    IEnumerable<IDeviceNode> IBindableDeviceNode.DeclaredReferences =>
+        Trigger?.Tim is { } t ? [t] : [];
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (AdcStream)base.Bind(ctx);
+        var remappedTrigger = Trigger is not null
+            ? AdcTrigger.TimTrgo(ctx.Resolve(Trigger.Tim))
+            : null!;
+
+        if (ctx.IsRemapOnly)
+            return clone with { Trigger = remappedTrigger };
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return clone with { BoundPart = part, BoundClock = clock, Trigger = remappedTrigger };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    private bool UsesDynamicDmaRing => Instance.UsesBdma || (Dma?.IsBdma ?? false);
 
     public override IEnumerable<StorageRequest> Storage =>
         UsesDynamicDmaRing ? [] : base.Storage;
 
     public IReadOnlyList<DmaRegionBudget> DmaRegionBudgets =>
-        UsesDynamicDmaRing && EffectiveRingBytes > 0u
-            ? [new DmaRegionBudget(DmaStream.Controller.MasterId, EffectiveRingBytes, Part.CacheLineBytes, $"{Name} ADC circular ring")]
+        UsesDynamicDmaRing && Dma is not null && EffectiveRingBytes > 0u
+            ? [new DmaRegionBudget(Dma.Controller.MasterId, EffectiveRingBytes, Part.CacheLineBytes, $"{Name} ADC circular ring")]
             : [];
 
     public override IEnumerable<ResourceUse> Resources
@@ -1094,8 +1230,8 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
             yield return Stm32H7AdcHelpers.BuildRccResource(Instance);
             if (Stm32H7AdcHelpers.BuildAnalogPinsResource(Channels) is { } pinRes)
                 yield return pinRes;
-            if (Instance.HasDmaRequest)
-                yield return Stm32H7AdcHelpers.BuildDmaResource(Instance, DmaStream, DmaPriority, IrqPriority);
+            if (Instance.HasDmaRequest && Dma is not null)
+                yield return Stm32H7AdcHelpers.BuildDmaResource(Instance, Dma, DmaPriority, IrqPriority);
         }
     }
 
@@ -1103,14 +1239,19 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
     {
         get
         {
-            uint fAdcHz = Stm32H7AdcHelpers.TryComputeAdcClockHz(Clock, Instance);
-            var items = new CValue[Channels.Count];
-            for (int i = 0; i < Channels.Count; i++)
+            uint fAdcHz = BoundClock is null ? 0u : Stm32H7AdcHelpers.TryComputeAdcClockHz(BoundClock, Instance);
+            int count = Channels?.Count ?? 0;
+            var items = new CValue[count];
+            for (int i = 0; i < count; i++)
             {
-                items[i] = Stm32H7AdcHelpers.BuildHwChannelEntry(Instance, fAdcHz, Channels[i]);
+                var spec = Channels![i];
+                items[i] = spec is null
+                    ? Stm32H7AdcHelpers.ChannelHwSchema
+                    : Stm32H7AdcHelpers.BuildHwChannelEntry(Instance, fAdcHz, spec);
             }
 
-            var extsel = Part.LineProfile.Adc12TimTrgoExtsel.TryGetValue(Trigger.Tim.Instance.Name, out var found)
+            string timInstName = Trigger?.Tim?.Instance?.Name ?? string.Empty;
+            var extsel = Part.LineProfile.Adc12TimTrgoExtsel.TryGetValue(timInstName, out var found)
                 ? found
                 : new AdcTimTrgoExtsel("ADC_EXTERNALTRIG_T6_TRGO", 0x000005A0UL);
             string extselMacro = extsel.Macro;
@@ -1120,13 +1261,13 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
                 Driver.ConfigType,
                 [
                     new CField("instance", new CIdent(Instance.InstanceMacro + "_BASE", Stm32H7AdcHelpers.HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
-                    new CField("trigger_tim", new CRefNode(Trigger.Tim)),
+                    new CField("trigger_tim", Trigger?.Tim is { } t ? new CRefNode(t) : CNull.Value),
                     new CField("ring_buf", (!UsesDynamicDmaRing && RingStorage is { } rs) ? new CRefStorage(rs) : CNull.Value),
                     new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items)),
                     new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
                     new CField("extsel", new CIdent(extselMacro, Stm32H7AdcHelpers.HalHeader, extselVal, CIntKind.U32)),
                     new CField("ring_bytes", new CInt(EffectiveRingBytes, CIntKind.U32)),
-                    new CField("channel_count", new CInt((ulong)Channels.Count, CIntKind.U32)),
+                    new CField("channel_count", new CInt((ulong)count, CIntKind.U32)),
                     new CField("irqn", new CIdent(Instance.IrqMacro, Stm32H7AdcHelpers.HalHeader, unchecked((ulong)(long)Instance.InterruptNumber), CIntKind.I32)),
                     new CField("irq_priority", new CInt(IrqPriority, CIntKind.U8)),
                     new CField("resolution_bits", new CInt((byte)Resolution, CIntKind.U8)),
@@ -1139,7 +1280,8 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
-        Stm32H7AdcHelpers.ValidateFirmwareAdcClock($"ADC stream '{Name}'", Instance, Clock, plan, Source, ctx);
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+        Stm32H7AdcHelpers.ValidateFirmwareAdcClock($"ADC stream '{Name}'", Instance, clk, plan, Source, ctx);
     }
 
     internal static void ValidateAlsoSupportClock(
@@ -1150,6 +1292,8 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
@@ -1171,35 +1315,40 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
             ctx.Error(Source, "OSCFG_DMA_DOMAIN",
                 $"ADC stream '{Name}' ({Instance.Name}) does not support DMA requests on {Part.Part}.");
         }
+        else if (Dma is null)
+        {
+            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                $"ADC stream '{Name}' ({Instance.Name}) requires a non-null DMA stream/channel.");
+        }
         else
         {
-            if (!ReferenceEquals(DmaStream.Controller.Part, Part))
+            if (!ReferenceEquals(Dma.Controller.Part, Part))
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"ADC stream '{Name}' DMA stream/channel belongs to '{DmaStream.Controller.Part.Part}', expected '{Part.Part}'.");
+                    $"ADC stream '{Name}' DMA stream/channel belongs to '{Dma.Controller.Part.Part}', expected '{Part.Part}'.");
             }
             else if (Instance.UsesBdma)
             {
-                if (!DmaStream.IsBdma)
+                if (!Dma.IsBdma)
                 {
                     ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                        $"ADC stream '{Name}' ({Instance.Name}) resides in D3 domain and requires a BDMA channel, got '{DmaStream.Controller.Name}'.");
+                        $"ADC stream '{Name}' ({Instance.Name}) resides in D3 domain and requires a BDMA channel, got '{Dma.Controller.Name}'.");
                 }
                 else
                 {
-                    uint masterId = DmaStream.Controller.MasterId;
+                    uint masterId = Dma.Controller.MasterId;
                     Stm32H7AdcHelpers.ValidateStreamDmaReachability(
                         ctx, Source, $"ADC stream '{Name}'", Driver, Part, masterId, RingMemoryDomain, EffectiveRingBytes);
                 }
             }
-            else if (DmaStream.IsBdma || DmaStream.Controller.Name is not ("DMA1" or "DMA2"))
+            else if (Dma.IsBdma || Dma.Controller.Name is not ("DMA1" or "DMA2"))
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"ADC stream '{Name}' ({Instance.Name}) resides in D2 domain and requires a DMA1 or DMA2 stream, got '{DmaStream.Controller.Name}'.");
+                    $"ADC stream '{Name}' ({Instance.Name}) resides in D2 domain and requires a DMA1 or DMA2 stream, got '{Dma.Controller.Name}'.");
             }
             else
             {
-                uint masterId = DmaStream.Controller.MasterId;
+                uint masterId = Dma.Controller.MasterId;
                 Stm32H7AdcHelpers.ValidateStreamDmaReachability(
                     ctx, Source, $"ADC stream '{Name}'", Driver, Part, masterId, RingMemoryDomain, EffectiveRingBytes);
             }
@@ -1216,42 +1365,50 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
         Stm32H7AdcHelpers.ValidateIrqPriority($"ADC stream '{Name}'", Instance, IrqPriority, Source, ctx);
 
         // Validate trigger TIM node and EXTSEL mapping
-        var tim = Trigger.Tim;
-        if (!ReferenceEquals(tim.Part, Part))
+        if (Trigger?.Tim is not { } tim)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"ADC stream '{Name}' trigger timer '{tim.Name}' belongs to '{tim.Part.Part}', expected '{Part.Part}'.");
+                $"ADC stream '{Name}' requires a non-null TRGO trigger timer.");
         }
-        if (!tim.TrgoUpdate || !tim.Instance.HasTrgo)
+        else
         {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}) must be created with Stm32H7Tim.CreateTrigger() on a TRGO-capable timer.");
-        }
-        else if (!Part.LineProfile.Adc12TimTrgoExtsel.ContainsKey(tim.Instance.Name))
-        {
-            string supported = string.Join("/", Part.LineProfile.Adc12TimTrgoExtsel.Keys);
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}_TRGO) has no {Part.LineProfile.LineName} ADC regular EXTSEL trigger route (supported: {supported}).");
+            if (!ReferenceEquals(tim.Part, Part))
+            {
+                ctx.Error(Source, "OSCFG_TOPOLOGY",
+                    $"ADC stream '{Name}' trigger timer '{tim.Name}' belongs to '{tim.Part.Part}', expected '{Part.Part}'.");
+            }
+            if (!tim.TrgoUpdate || !tim.Instance.HasTrgo)
+            {
+                ctx.Error(Source, "OSCFG_TOPOLOGY",
+                    $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}) must be created with Tim.Trigger() on a TRGO-capable timer.");
+            }
+            else if (!Part.LineProfile.Adc12TimTrgoExtsel.ContainsKey(tim.Instance.Name))
+            {
+                string supported = string.Join("/", Part.LineProfile.Adc12TimTrgoExtsel.Keys);
+                ctx.Error(Source, "OSCFG_TOPOLOGY",
+                    $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}_TRGO) has no {Part.LineProfile.LineName} ADC regular EXTSEL trigger route (supported: {supported}).");
+            }
         }
 
+        int channelCount = Channels?.Count ?? 0;
         // Validate DMA 16-bit NDTR sample count limit
-        ulong totalSamples = (ulong)RingFrames * (ulong)Channels.Count;
+        ulong totalSamples = (ulong)RingFrames * (ulong)channelCount;
         if (totalSamples > 65_535UL)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"ADC stream '{Name}' total ring samples ({RingFrames} frames * {Channels.Count} ch = {totalSamples}) exceeds STM32H7 DMA 16-bit NDTR maximum (65535).");
+                $"ADC stream '{Name}' total ring samples ({RingFrames} frames * {channelCount} ch = {totalSamples}) exceeds STM32H7 DMA 16-bit NDTR maximum (65535).");
         }
 
-        Stm32H7AdcHelpers.ValidateCommonAdcClock($"ADC stream '{Name}'", Instance, Clock, Source, ctx, out uint fAdcHz);
+        Stm32H7AdcHelpers.ValidateCommonAdcClock($"ADC stream '{Name}'", Instance, clockPlan, Source, ctx, out uint fAdcHz);
 
-        if (Channels.Count is 0 or > 16)
+        if (Channels is null || Channels.Count is 0 or > 16)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"ADC stream '{Name}' must contain 1..16 scan channels (got {Channels.Count}).");
+                $"ADC stream '{Name}' must contain 1..16 scan channels (got {channelCount}).");
             return;
         }
 
-        AdcInputMode expectedMode = Channels[0].InputMode;
+        AdcInputMode expectedMode = Channels[0]?.InputMode ?? AdcInputMode.SingleEnded;
         uint convHalfCycles = Stm32H7AdcHelpers.ConversionHalfCycles(Instance.IsAdc3V90, Resolution);
         ulong totalFrameHalfCycles = 0UL;
 
@@ -1310,179 +1467,11 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
             }
         }
     }
-}
-
-public static class Stm32H7Adc
-{
-    public static Stm32H7AdcNode Create(
-        string name,
-        PartSelection chip,
-        Stm32H7ClockPlanAdapter clock,
-        ADCPeripheral adc,
-        AdcResolution resolution = AdcResolution.Bits12,
-        AdcVref? vref = null,
-        TransportMode transport = TransportMode.Poll,
-        ChipDmaStream? dma = null,
-        Stm32H7DmaPriority dmaPriority = Stm32H7DmaPriority.Medium,
-        byte irqPriority = 10,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: chip,
-            clockPlan: clock,
-            instance: adc,
-            resolution: resolution,
-            vref: vref,
-            transport: transport,
-            dma: dma,
-            dmaPriority: dmaPriority,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static DriverCapacity Max(
-        int devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Driver: Stm32H7AdcNode.DriverRef,
-            MaxDevices: devices,
-            Source: new SourceRef(file, member));
 
     public static DriverSupport Support(
-        int maxDevices = 1,
-        TransportMode transport = TransportMode.Poll,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        if (maxDevices <= 0)
-            throw new ArgumentOutOfRangeException(nameof(maxDevices), "Stm32H7Adc Support maxDevices must be greater than 0.");
-
-        return new DriverSupport(
-            Driver: Stm32H7AdcNode.DriverRef,
-            MaxDevices: (uint)maxDevices,
-            Budgets: null,
-            ExtraConfigSymbols: transport == TransportMode.Dma ? ["OS_DMA"] : null,
-            Source: new SourceRef(file, member),
-            RequestedTransports: [transport]);
-    }
-}
-
-public static class Stm32H7AdcChannel
-{
-    public static Stm32H7AdcChannelNode SingleEnded(
-        string name,
-        Stm32H7AdcNode parent,
-        ChipPin pin,
-        uint minSampleNs = 300,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            parent: parent,
-            channels: [AdcChannelSpec.SingleEnded(pin, minSampleNs)],
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static Stm32H7AdcChannelNode Differential(
-        string name,
-        Stm32H7AdcNode parent,
-        ChipPin posPin,
-        ChipPin negPin,
-        uint minSampleNs = 300,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            parent: parent,
-            channels: [AdcChannelSpec.Differential(posPin, negPin, minSampleNs)],
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static Stm32H7AdcChannelNode Internal(
-        string name,
-        Stm32H7AdcNode parent,
-        AdcInternalInput input,
-        uint minSampleNs = 10_000,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            parent: parent,
-            channels: [new AdcChannelSpec(null, null, input, minSampleNs)],
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static Stm32H7AdcChannelNode Group(
-        string name,
-        Stm32H7AdcNode parent,
-        IReadOnlyList<AdcChannelSpec> channels,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            parent: parent,
-            channels: channels,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static DriverSupport Support(
-        int maxDevices = 1,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        AdcFamily.Support(Stm32H7AdcChannelNode.DriverRef, maxDevices, file, member);
-}
-
-public static class Stm32H7AdcStream
-{
-    public static Stm32H7AdcStreamNode Create(
-        string name,
-        PartSelection chip,
-        Stm32H7ClockPlanAdapter clock,
-        ADCPeripheral adc,
-        AdcResolution resolution,
-        AdcVref vref,
-        AdcTrigger trigger,
-        ChipDmaStream dma,
-        uint ringFrames,
-        IReadOnlyList<AdcChannelSpec> channels,
-        Stm32H7DmaPriority dmaPriority = Stm32H7DmaPriority.High,
-        byte irqPriority = 10,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: chip,
-            clockPlan: clock,
-            instance: adc,
-            resolution: resolution,
-            vref: vref,
-            trigger: trigger,
-            dma: dma,
-            ringFrames: ringFrames,
-            channels: channels,
-            dmaPriority: dmaPriority,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static DriverSupport Support(
-        int maxDevices = 1,
+        uint maxDevices = 1,
         uint? ringBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        AdcStreamFamily.Support(Stm32H7AdcStreamNode.DriverRef, maxDevices, ringBytes, file, member);
+        AdcStreamFamily.Support(DriverRef, maxDevices, ringBytes, file, member);
 }

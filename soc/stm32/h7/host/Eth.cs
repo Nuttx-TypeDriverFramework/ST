@@ -4,7 +4,7 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
+public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer
 {
     public const uint DescriptorStrideBytes = 32u;
     public const uint FrameBufferBytes = 1536u;
@@ -35,88 +35,55 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
         SupportedMasterMask: 1UL << (int)PartSelection.EthDmaMasterId,
         PrivStateType: new CType("stm32h7_eth_priv_storage", EthHeader));
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter ClockPlan { get; }
-    public ETHPeripheral Instance { get; }
-
-    public ChipPin Mdc { get; }
-    public ChipPin Mdio { get; }
-    public ChipPin RefClk { get; }
-    public ChipPin CrsDv { get; }
-    public ChipPin Rxd0 { get; }
-    public ChipPin Rxd1 { get; }
-    public ChipPin TxEn { get; }
-    public ChipPin Txd0 { get; }
-    public ChipPin Txd1 { get; }
-    public byte NvicPriority { get; }
-
-    public uint DmaBudgetBytes =>
-        checked((uint)(RxDescCount + TxDescCount) * (DescriptorStrideBytes + FrameBufferBytes));
-
-    public Stm32H7EthNode(
+    public Eth(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         ETHPeripheral instance,
-        ChipPin mdc,
-        ChipPin mdio,
-        ChipPin refClk,
-        ChipPin crsDv,
-        ChipPin rxd0,
-        ChipPin rxd1,
-        ChipPin txEn,
-        ChipPin txd0,
-        ChipPin txd1,
-        byte rxDescriptors = EthFamily.DefaultRxDescCount,
-        byte txDescriptors = EthFamily.DefaultTxDescCount,
-        ushort mtu = EthFamily.DefaultMtu,
-        string? macAddress = null,
-        string netifPrefix = "eth",
-        byte nvicPriority = 9,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name: name,
-            rmii: true,
-            mtu: mtu,
-            txDescCount: txDescriptors,
-            rxDescCount: rxDescriptors,
-            macAddress: macAddress,
-            netifPrefix: netifPrefix,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(mdc);
-        ArgumentNullException.ThrowIfNull(mdio);
-        ArgumentNullException.ThrowIfNull(refClk);
-        ArgumentNullException.ThrowIfNull(crsDv);
-        ArgumentNullException.ThrowIfNull(rxd0);
-        ArgumentNullException.ThrowIfNull(rxd1);
-        ArgumentNullException.ThrowIfNull(txEn);
-        ArgumentNullException.ThrowIfNull(txd0);
-        ArgumentNullException.ThrowIfNull(txd1);
-
-        Part = part;
-        ClockPlan = clockPlan;
         Instance = instance;
-        Mdc = mdc;
-        Mdio = mdio;
-        RefClk = refClk;
-        CrsDv = crsDv;
-        Rxd0 = rxd0;
-        Rxd1 = rxd1;
-        TxEn = txEn;
-        Txd0 = txd0;
-        Txd1 = txd1;
-        NvicPriority = nvicPriority;
     }
 
+    public ETHPeripheral Instance { get; init; }
+    public required ChipPin Mdc { get; init; }
+    public required ChipPin Mdio { get; init; }
+    public required ChipPin RefClk { get; init; }
+    public required ChipPin CrsDv { get; init; }
+    public required ChipPin Rxd0 { get; init; }
+    public required ChipPin Rxd1 { get; init; }
+    public required ChipPin TxEn { get; init; }
+    public required ChipPin Txd0 { get; init; }
+    public required ChipPin Txd1 { get; init; }
+    public byte NvicPriority { get; init; } = 9;
+    public IEthPhyNode? Phy { get; init; }
+
+    IEnumerable<IDeviceNode> IHasChildDevices.ChildDevices => Phy is not null ? [Phy] : [];
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+
+    public uint DmaBudgetBytes =>
+        checked((uint)(RxDescriptors + TxDescriptors) * (DescriptorStrideBytes + FrameBufferBytes));
+
     public override DriverRef Driver => DriverRef;
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (Eth)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return clone with { BoundPart = part, BoundClock = clock, Phy = null };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public IReadOnlyList<DmaRegionBudget> DmaRegionBudgets =>
     [
@@ -159,25 +126,28 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
 
             // 2. 9 RMII pins (all AF11, PushPull, NoPull, VeryHigh speed for 50 MHz RMII timing)
             var rmiiPins = GetRmiiPinPairs();
-            var pinSpecs = new CValue[rmiiPins.Length];
-            var pinClaims = new ResourceKey[rmiiPins.Length];
-            for (int i = 0; i < rmiiPins.Length; i++)
+            if (rmiiPins.All(static p => p.Pin is not null))
             {
-                var (pin, sig) = rmiiPins[i];
-                uint af = TryLookupAf(pin, sig);
-                pinSpecs[i] = Stm32H7Providers.BuildPinSpec(
-                    pin,
-                    alternate: af,
-                    mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pull: PinPull.None,
-                    speed: PinSpeed.VeryHigh);
-                pinClaims[i] = new ResourceKey("pin", pin.GpioName);
-            }
+                var pinSpecs = new CValue[rmiiPins.Length];
+                var pinClaims = new ResourceKey[rmiiPins.Length];
+                for (int i = 0; i < rmiiPins.Length; i++)
+                {
+                    var (pin, sig) = rmiiPins[i];
+                    uint af = TryLookupAf(pin!, sig);
+                    pinSpecs[i] = Stm32H7Providers.BuildPinSpec(
+                        pin!,
+                        alternate: af,
+                        mode: Stm32H7GpioPinMode.AlternatePushPull,
+                        pull: PinPull.None,
+                        speed: PinSpeed.VeryHigh);
+                    pinClaims[i] = new ResourceKey("pin", pin!.GpioName);
+                }
 
-            yield return new ResourceUse(
-                Stm32H7Providers.Gpio,
-                Stm32H7Providers.BuildGpioConfig(pinSpecs),
-                pinClaims);
+                yield return new ResourceUse(
+                    Stm32H7Providers.Gpio,
+                    Stm32H7Providers.BuildGpioConfig(pinSpecs),
+                    pinClaims);
+            }
 
             // 3. NVIC ETH_IRQn (61)
             var irqCfg = new CStruct(
@@ -203,6 +173,8 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
@@ -222,6 +194,13 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
         var seenPins = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (pin, sig) in GetRmiiPinPairs())
         {
+            if (pin is null)
+            {
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                    $"ETH '{Name}' requires a non-null pin for RMII signal '{sig}'.");
+                continue;
+            }
+
             if (!ReferenceEquals(pin.Part, Part))
             {
                 ctx.Error(Source, "OSCFG_PIN_CONFLICT",
@@ -253,7 +232,7 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -263,7 +242,7 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
                 $"ETH '{Name}' ({Instance.Name}) NVIC priority ({NvicPriority}) must be within kernel-safe range 8..15.");
         }
 
-        if (ClockPlan.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"ETH '{Name}' cannot validate HCLK/MDC divider because the clock plan contains a zero divider.");
@@ -272,16 +251,16 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
         {
             try
             {
-                ClockPlan.Plan.Validate();
-                if (ClockPlan.Plan.HclkHz < 20_000_000u)
+                clockPlan.Validate();
+                if (clockPlan.HclkHz < 20_000_000u)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"ETH '{Name}' requires AHB HCLK >= 20 MHz for MDIO CSR clock range, got {ClockPlan.Plan.HclkHz} Hz.");
+                        $"ETH '{Name}' requires AHB HCLK >= 20 MHz for MDIO CSR clock range, got {clockPlan.HclkHz} Hz.");
                 }
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
     }
@@ -298,7 +277,7 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
         return new ResourceUse(Stm32H7Providers.Rcc, clkCfg, claims);
     }
 
-    private (ChipPin Pin, string Signal)[] GetRmiiPinPairs() =>
+    private (ChipPin? Pin, string Signal)[] GetRmiiPinPairs() =>
     [
         (Mdc,    "ETH_MDC"),
         (Mdio,   "ETH_MDIO"),
@@ -322,60 +301,10 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
             return 0u;
         }
     }
-}
-
-public static class Stm32H7Eth
-{
-    public static Stm32H7EthNode CreateRmii(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        ETHPeripheral instance,
-        ChipPin mdc,
-        ChipPin mdio,
-        ChipPin refClk,
-        ChipPin crsDv,
-        ChipPin rxd0,
-        ChipPin rxd1,
-        ChipPin txEn,
-        ChipPin txd0,
-        ChipPin txd1,
-        byte rxDescriptors = EthFamily.DefaultRxDescCount,
-        byte txDescriptors = EthFamily.DefaultTxDescCount,
-        ushort mtu = EthFamily.DefaultMtu,
-        string? macAddress = null,
-        string netifPrefix = "eth",
-        byte nvicPriority = 9,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            mdc: mdc,
-            mdio: mdio,
-            refClk: refClk,
-            crsDv: crsDv,
-            rxd0: rxd0,
-            rxd1: rxd1,
-            txEn: txEn,
-            txd0: txd0,
-            txd1: txd1,
-            rxDescriptors: rxDescriptors,
-            txDescriptors: txDescriptors,
-            mtu: mtu,
-            macAddress: macAddress,
-            netifPrefix: netifPrefix,
-            nvicPriority: nvicPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
 
     public static DriverSupport Support(
         uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        EthFamily.Support(Stm32H7EthNode.DriverRef, maxDevices, extraConfigSymbols: ["OS_DMA"], file: file, member: member);
+        EthFamily.Support(DriverRef, maxDevices, extraConfigSymbols: ["OS_DMA"], file: file, member: member);
 }

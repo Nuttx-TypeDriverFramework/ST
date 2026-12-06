@@ -9,7 +9,7 @@ public readonly record struct I2cNvic(byte I2c = 8, byte RxDma = 8, byte TxDma =
     public I2cNvic() : this(8, 8, 8) { }
 }
 
-public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
+public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsumer
 {
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string I2cHeader = "<arch/chip/stm32h7_i2c.h>";
@@ -40,83 +40,44 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
                              (1UL << (int)PartSelection.BdmaMasterId),
         PrivStateType: new CType("stm32h7_i2c_priv_storage", I2cHeader));
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter ClockPlan { get; }
-    public I2CPeripheral Instance { get; }
-    public ChipPin Scl { get; }
-    public ChipPin Sda { get; }
-    public I2cPullUp PullUp { get; }
-    public uint RiseTimeNs { get; }
-    public uint FallTimeNs { get; }
-    public bool AnalogFilter { get; }
-    public byte Dnf { get; }
-    public PinSpeed PinSpeed { get; }
-    public ChipDmaStream? RxDma { get; }
-    public ChipDmaStream? TxDma { get; }
-    public Stm32H7DmaPriority RxDmaPriority { get; }
-    public Stm32H7DmaPriority TxDmaPriority { get; }
-    public I2cNvic Nvic { get; }
-    public bool FastModePlus => SpeedHz > I2cFamily.FastModeMaxHz;
-
-    public Stm32H7I2cNode(
+    public I2c(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         I2CPeripheral instance,
-        ChipPin scl,
-        ChipPin sda,
-        uint speedHz = I2cFamily.StandardModeMaxHz,
-        I2cPullUp pullUp = I2cPullUp.External,
-        uint riseTimeNs = 100,
-        uint fallTimeNs = 20,
-        TransportMode transport = TransportMode.Irq,
-        ChipDmaStream? rxDma = null,
-        ChipDmaStream? txDma = null,
-        bool autoRecover = true,
-        uint maxSessions = 8,
-        bool analogFilter = true,
-        byte dnf = 0,
-        PinSpeed pinSpeed = PinSpeed.High,
-        Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
-        Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
-        I2cNvic? nvic = null,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name,
-            speedHz,
-            transport,
-            maxSessions,
-            autoRecover,
-            source,
-            callerFile,
-            callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(scl);
-        ArgumentNullException.ThrowIfNull(sda);
-
-        Part = part;
-        ClockPlan = clockPlan;
         Instance = instance;
-        Scl = scl;
-        Sda = sda;
-        PullUp = pullUp;
-        RiseTimeNs = riseTimeNs;
-        FallTimeNs = fallTimeNs;
-        AnalogFilter = analogFilter;
-        Dnf = dnf;
-        PinSpeed = pinSpeed;
-        RxDma = rxDma;
-        TxDma = txDma;
-        RxDmaPriority = rxDmaPriority;
-        TxDmaPriority = txDmaPriority;
-        Nvic = nvic ?? new I2cNvic(8, 8, 8);
     }
 
+    public I2CPeripheral Instance { get; init; }
+    public required ChipPin Scl { get; init; }
+    public required ChipPin Sda { get; init; }
+    public I2cPullUp PullUp { get; init; } = I2cPullUp.External;
+    public uint RiseTimeNs { get; init; } = 100;
+    public uint FallTimeNs { get; init; } = 20;
+    public DuplexIo<ChipDmaStream> Transfer { get; init; } = Io.Irq;
+    public bool AnalogFilter { get; init; } = true;
+    public byte Dnf { get; init; } = 0;
+    public PinSpeed PinSpeed { get; init; } = PinSpeed.High;
+    public Stm32H7DmaPriority RxDmaPriority { get; init; } = Stm32H7DmaPriority.Medium;
+    public Stm32H7DmaPriority TxDmaPriority { get; init; } = Stm32H7DmaPriority.Medium;
+    public I2cNvic Nvic { get; init; } = new(8, 8, 8);
+    public IReadOnlyList<II2cDeviceNode> Devices { get; init; } = [];
+
+    IEnumerable<IDeviceNode> IHasChildDevices.ChildDevices => Devices;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+    public ChipDmaStream? RxDma => Transfer.Rx;
+    public ChipDmaStream? TxDma => Transfer.Tx;
+    public bool FastModePlus => SpeedHz > I2cFamily.FastModeMaxHz;
+
+    public override TransportMode Transport => Transfer.Mode;
     protected override IChip Chip => Part;
     protected override uint? TxDmaMasterId => Transport == TransportMode.Dma ? TxDma?.Controller.MasterId : null;
     protected override uint? RxDmaMasterId => Transport == TransportMode.Dma ? RxDma?.Controller.MasterId : null;
@@ -126,15 +87,29 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
     protected override uint RxDmaMaxStepBytes => 65535u;
     public override DriverRef Driver => DriverRef;
 
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (I2c)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return clone with { BoundPart = part, BoundClock = clock, Devices = [] };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
     public uint SolvedTimingR
     {
         get
         {
-            if (ClockPlan.HasZeroDivider())
+            var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+            if (clockPlan.HasZeroDivider())
                 return 0u;
             try
             {
-                uint kernelHz = ClockPlan.Plan.I2cKernelHz(Instance);
+                uint kernelHz = clockPlan.I2cKernelHz(Instance);
                 return Stm32H7I2cTimingSolver.TrySolve(
                     kernelHz, SpeedHz, RiseTimeNs, FallTimeNs, AnalogFilter, Dnf, out var sol, out _)
                     ? sol.TimingR
@@ -166,18 +141,21 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
                     new ResourceKey("clock-gate", $"{Instance.BusGroupVal}:0x{Instance.BusPeriphVal:X}")
                 ]);
 
-            var pinCfg = Stm32H7Providers.BuildGpioConfig(
-            [
-                BuildI2cPinSpec(Scl, Instance.Name + "_SCL"),
-                BuildI2cPinSpec(Sda, Instance.Name + "_SDA")
-            ]);
-            yield return new ResourceUse(
-                Stm32H7Providers.Gpio,
-                pinCfg,
+            if (Scl is not null && Sda is not null)
+            {
+                var pinCfg = Stm32H7Providers.BuildGpioConfig(
                 [
-                    new ResourceKey("pin", Scl.GpioName),
-                    new ResourceKey("pin", Sda.GpioName)
+                    BuildI2cPinSpec(Scl, Instance.Name + "_SCL"),
+                    BuildI2cPinSpec(Sda, Instance.Name + "_SDA")
                 ]);
+                yield return new ResourceUse(
+                    Stm32H7Providers.Gpio,
+                    pinCfg,
+                    [
+                        new ResourceKey("pin", Scl.GpioName),
+                        new ResourceKey("pin", Sda.GpioName)
+                    ]);
+            }
 
             if (Transport != TransportMode.Poll)
             {
@@ -251,6 +229,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         uint fwI2cHz = plan.I2cKernelHz(Instance);
         if (fwI2cHz == 0u)
         {
@@ -259,7 +238,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
             return;
         }
 
-        uint devI2cHz = ClockPlan.HasZeroDivider() ? fwI2cHz : ClockPlan.Plan.I2cKernelHz(Instance);
+        uint devI2cHz = clk.HasZeroDivider() ? fwI2cHz : clk.I2cKernelHz(Instance);
         if (devI2cHz != fwI2cHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -289,12 +268,20 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"I2C peripheral '{Instance.Name}' belongs to '{Instance.Part.Part}', expected '{Part.Part}'.");
+        }
+
+        if (Scl is null || Sda is null)
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", $"I2C bus '{Name}' requires non-null Scl and Sda pins.");
+            return;
         }
 
         if (Scl.GpioName == Sda.GpioName)
@@ -329,7 +316,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -428,7 +415,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
             }
         }
 
-        if (ClockPlan.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"I2C bus '{Name}' cannot solve TIMINGR because the clock plan contains a zero divider.");
@@ -437,8 +424,8 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
         {
             try
             {
-                ClockPlan.Plan.Validate();
-                uint kernelHz = ClockPlan.Plan.I2cKernelHz(Instance);
+                clockPlan.Validate();
+                uint kernelHz = clockPlan.I2cKernelHz(Instance);
                 if (!Stm32H7I2cTimingSolver.TrySolve(
                         kernelHz, SpeedHz, RiseTimeNs, FallTimeNs, AnalogFilter, Dnf, out _, out string solverError))
                 {
@@ -448,7 +435,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
     }
@@ -482,65 +469,11 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
             speed: PinSpeed,
             initialHigh: true);
     }
-}
-
-public static class Stm32H7I2c
-{
-    public static Stm32H7I2cNode Create(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        I2CPeripheral instance,
-        ChipPin scl,
-        ChipPin sda,
-        uint speedHz = I2cFamily.StandardModeMaxHz,
-        I2cPullUp pullUp = I2cPullUp.External,
-        uint riseTimeNs = 100,
-        uint fallTimeNs = 20,
-        TransportMode transport = TransportMode.Irq,
-        ChipDmaStream? rxDma = null,
-        ChipDmaStream? txDma = null,
-        bool autoRecover = true,
-        uint maxSessions = 8,
-        bool analogFilter = true,
-        byte dnf = 0,
-        PinSpeed pinSpeed = PinSpeed.High,
-        Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
-        Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
-        I2cNvic? nvic = null,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name,
-            part,
-            clockPlan,
-            instance,
-            scl,
-            sda,
-            speedHz,
-            pullUp,
-            riseTimeNs,
-            fallTimeNs,
-            transport,
-            rxDma,
-            txDma,
-            autoRecover,
-            maxSessions,
-            analogFilter,
-            dnf,
-            pinSpeed,
-            rxDmaPriority,
-            txDmaPriority,
-            nvic,
-            source,
-            callerFile,
-            callerMember);
 
     public static DriverSupport Support(
         uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        I2cFamily.Support(Stm32H7I2cNode.DriverRef, maxDevices, transport, file, member);
+        I2cFamily.Support(DriverRef, maxDevices, transport, file, member);
 }

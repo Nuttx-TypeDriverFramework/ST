@@ -1,9 +1,9 @@
-using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
+using ST.STM32.STM32H7.Host;
 
-namespace ST.STM32.STM32H7.Host;
+namespace ST.STM32.STM32H7;
 
-public sealed class Stm32H7ClockPlanAdapter : IClockPlan
+public abstract partial class Stm32H7ClockPlan : IClockPlan
 {
     private const string VariantHeader = "<arch/chip/stm32h7_variant.h>";
     private const string HalRccHeader = "<stm32h7xx_hal_rcc.h>";
@@ -11,28 +11,25 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
 
     private static readonly CType ClockConfigType = new("stm32h7_clock_config_t", VariantHeader);
 
-    public Stm32H7ClockPlan Plan { get; }
-    public SourceRef? Source { get; }
+    private SourceRef? cachedSource;
 
-    public Stm32H7ClockPlanAdapter(
-        Stm32H7ClockPlan plan,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "")
+    public SourceRef? Source
     {
-        ArgumentNullException.ThrowIfNull(plan);
-        Plan = plan;
-        Source = source ?? (!string.IsNullOrWhiteSpace(callerFile)
-            ? new SourceRef(callerFile, string.IsNullOrWhiteSpace(callerMember) ? nameof(BoardDefinition.Clock) : callerMember)
-            : null);
+        get => cachedSource ??= !string.IsNullOrWhiteSpace(CallerFile)
+            ? new SourceRef(CallerFile, string.IsNullOrWhiteSpace(CallerMember) ? nameof(BoardDefinition.Clock) : CallerMember)
+            : null;
+        init
+        {
+            cachedSource = value;
+        }
     }
 
     internal bool HasZeroDivider() =>
-        Plan.Apb1Divider == 0 ||
-        Plan.Apb2Divider == 0 ||
-        Plan.Apb3Divider == 0 ||
-        Plan.Apb4Divider == 0 ||
-        Plan.HasZeroDividerCore;
+        Apb1Divider == 0 ||
+        Apb2Divider == 0 ||
+        Apb3Divider == 0 ||
+        Apb4Divider == 0 ||
+        HasZeroDividerCore;
 
     internal static string StripOscfgPrefix(string message)
     {
@@ -59,7 +56,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         return current;
     }
 
-    public ulong SystemClockHz => HasZeroDivider() ? 0UL : Plan.CpuHz;
+    public ulong SystemClockHz => HasZeroDivider() ? 0UL : CpuHz;
 
     public CValue Config => BuildClockStruct(ResolveMuxFlags(devices: [], enforceConsistency: false), pll3Override: null);
 
@@ -69,21 +66,21 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         out string error)
     {
         ArgumentNullException.ThrowIfNull(constraints);
-        bool requireUsb = Plan.UsbSource == UsbClockSource.Pll3Q;
+        bool requireUsb = UsbSource == UsbClockSource.Pll3Q;
         bool requireUniformR = requireUsb && constraints.Count > 1;
         if (!Stm32H7Pll3Solver.TrySolve(
-                pllSourceHz: Plan.PllSourceHz,
+                pllSourceHz: PllSourceHz,
                 constraints: constraints,
                 out solution,
                 out error,
-                maxWideVcoHz: Plan.MaxPll3WideVcoHz,
+                maxWideVcoHz: MaxPll3WideVcoHz,
                 requireUsb48MHz: requireUsb,
-                usbHostMode: Plan.UsbHostClockRequired,
-                manualPll3M: Plan.Pll3M,
-                manualPll3N: Plan.Pll3N,
-                manualPll3P: Plan.Pll3P,
-                manualPll3Q: Plan.Pll3Q,
-                manualPll3R: Plan.Pll3R,
+                usbHostMode: UsbHostClockRequired,
+                manualPll3M: Pll3M,
+                manualPll3N: Pll3N,
+                manualPll3P: Pll3P,
+                manualPll3Q: Pll3Q,
+                manualPll3R: Pll3R,
                 requireUniformPll3R: requireUniformR))
         {
             return false;
@@ -130,7 +127,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         if (HasZeroDivider())
             return null;
 
-        Plan.Validate();
+        Validate();
         uint muxFlags = ResolveMuxFlags(firmwareDevices, enforceConsistency: true);
 
         Stm32H7Pll3Solution? solvedPll3 = null;
@@ -167,7 +164,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         bool zeroDiv = HasZeroDivider();
         var (usart16910Mux, usart234578Mux, lpuart1Mux) = ResolveEffectiveMuxes(mainDevices, enforceConsistency: true);
         var fwClock = new Stm32H7FirmwareClockContext(
-            Plan,
+            this,
             zeroDiv,
             usart16910Mux,
             usart234578Mux,
@@ -211,31 +208,31 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         bool zeroDivider = HasZeroDivider();
         uint cpuHz = 0u;
         uint hclkHz = 0u;
-        uint cpuDiv = Plan.CpuDivider;
-        uint ahbDiv = Plan.AhbDivider;
+        uint cpuDiv = CpuDivider;
+        uint ahbDiv = AhbDivider;
         uint pllM = 0u;
         uint pllN = 0u;
         uint pllP = 0u;
         uint pll1Q = 0u;
-        uint pll2M = Plan.Pll2M;
-        uint pll2N = Plan.Pll2N;
-        uint pll2P = Plan.Pll2P ?? 0u;
-        uint pll2Q = Plan.Pll2Q ?? 0u;
-        uint pll2R = Plan.Pll2R;
-        uint pll3M = pll3Override?.Pll3M ?? Plan.Pll3M;
-        uint pll3N = pll3Override?.Pll3N ?? Plan.Pll3N;
-        uint pll3P = pll3Override?.Pll3P ?? Plan.Pll3P;
-        uint pll3Q = pll3Override?.Pll3Q ?? Plan.Pll3Q;
-        uint pll3R = pll3Override?.Pll3R ?? Plan.Pll3R;
-        SdmmcClockSource sdmmcSrc = Enum.IsDefined(Plan.SdmmcSource) ? Plan.SdmmcSource : SdmmcClockSource.None;
-        UsbClockSource usbSrc = Enum.IsDefined(Plan.UsbSource) ? Plan.UsbSource : UsbClockSource.None;
-        FmcClockSource fmcSrc = Enum.IsDefined(Plan.FmcSource) ? Plan.FmcSource : FmcClockSource.D1Hclk;
-        OspiClockSource ospiSrc = Plan.WireOspiSource;
-        I2c1235ClockSource i2c1235Src = Enum.IsDefined(Plan.I2c1235Source) ? Plan.I2c1235Source : I2c1235ClockSource.D2Pclk1;
-        I2c4ClockSource i2c4Src = Enum.IsDefined(Plan.I2c4Source) ? Plan.I2c4Source : I2c4ClockSource.D3Pclk1;
-        AdcClockSource adcSrc = Enum.IsDefined(Plan.AdcSource) ? Plan.AdcSource : AdcClockSource.None;
-        FdcanClockSource fdcanSrc = Enum.IsDefined(Plan.FdcanSource) ? Plan.FdcanSource : FdcanClockSource.None;
-        bool usbCrsSync = Plan.UsbCrsSync;
+        uint pll2M = Pll2M;
+        uint pll2N = Pll2N;
+        uint pll2P = Pll2P ?? 0u;
+        uint pll2Q = Pll2Q ?? 0u;
+        uint pll2R = Pll2R;
+        uint pll3M = pll3Override?.Pll3M ?? Pll3M;
+        uint pll3N = pll3Override?.Pll3N ?? Pll3N;
+        uint pll3P = pll3Override?.Pll3P ?? Pll3P;
+        uint pll3Q = pll3Override?.Pll3Q ?? Pll3Q;
+        uint pll3R = pll3Override?.Pll3R ?? Pll3R;
+        SdmmcClockSource sdmmcSrc = Enum.IsDefined(SdmmcSource) ? SdmmcSource : SdmmcClockSource.None;
+        UsbClockSource usbSrc = Enum.IsDefined(UsbSource) ? UsbSource : UsbClockSource.None;
+        FmcClockSource fmcSrc = Enum.IsDefined(FmcSource) ? FmcSource : FmcClockSource.D1Hclk;
+        OspiClockSource ospiSrc = WireOspiSource;
+        I2c1235ClockSource i2c1235Src = Enum.IsDefined(I2c1235Source) ? I2c1235Source : I2c1235ClockSource.D2Pclk1;
+        I2c4ClockSource i2c4Src = Enum.IsDefined(I2c4Source) ? I2c4Source : I2c4ClockSource.D3Pclk1;
+        AdcClockSource adcSrc = Enum.IsDefined(AdcSource) ? AdcSource : AdcClockSource.None;
+        FdcanClockSource fdcanSrc = Enum.IsDefined(FdcanSource) ? FdcanSource : FdcanClockSource.None;
+        bool usbCrsSync = UsbCrsSync;
         CIdent pllSrcIdent = new("RCC_PLLSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
         CIdent sysSrcIdent = new("RCC_SYSCLKSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
         CIdent vosIdent = new("PWR_REGULATOR_VOLTAGE_SCALE0", HalPwrExHeader, 0UL, CIntKind.U32);
@@ -244,20 +241,20 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         {
             try
             {
-                cpuHz = Plan.CpuHz;
-                hclkHz = Plan.HclkHz;
-                pllM = Plan.Pll1M;
-                pllN = Plan.Pll1N;
-                pllP = Plan.Pll1P;
-                if (Plan.SystemSource == SystemClockSource.Pll1P)
-                    pll1Q = Plan.EffectivePll1Q;
-                pllSrcIdent = Plan.Pll1Source == Pll1ClockSource.HseCrystal
+                cpuHz = CpuHz;
+                hclkHz = HclkHz;
+                pllM = Pll1M;
+                pllN = Pll1N;
+                pllP = Pll1P;
+                if (SystemSource == SystemClockSource.Pll1P)
+                    pll1Q = EffectivePll1Q;
+                pllSrcIdent = Pll1Source == Pll1ClockSource.HseCrystal
                     ? new CIdent("RCC_PLLSOURCE_HSE", HalRccHeader, 2UL, CIntKind.U32)
                     : new CIdent("RCC_PLLSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
-                sysSrcIdent = Plan.SystemSource == SystemClockSource.Pll1P
+                sysSrcIdent = SystemSource == SystemClockSource.Pll1P
                     ? new CIdent("RCC_SYSCLKSOURCE_PLLCLK", HalRccHeader, 3UL, CIntKind.U32)
                     : new CIdent("RCC_SYSCLKSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
-                vosIdent = Plan.VosScale switch
+                vosIdent = VosScale switch
                 {
                     Stm32H7VosScale.Scale1 => new CIdent("PWR_REGULATOR_VOLTAGE_SCALE1", HalPwrExHeader, 49152UL, CIntKind.U32),
                     Stm32H7VosScale.Scale2 => new CIdent("PWR_REGULATOR_VOLTAGE_SCALE2", HalPwrExHeader, 32768UL, CIntKind.U32),
@@ -343,7 +340,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
             _ => new CInt(muxFlags, CIntKind.Hex32)
         };
 
-        CIdent supplyModeVal = Plan.WireSupplyMode switch
+        CIdent supplyModeVal = WireSupplyMode switch
         {
             1u => new CIdent("STM32H7_SUPPLY_EXTERNAL_BYPASS", VariantHeader, 1UL, CIntKind.U8),
             _ => new CIdent("STM32H7_SUPPLY_LDO", VariantHeader, 0UL, CIntKind.U8)
@@ -352,15 +349,15 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         return new CStruct(
             ClockConfigType,
             [
-                new CField("hse_hz", new CInt(Plan.HseCrystalHz, CIntKind.U32)),
+                new CField("hse_hz", new CInt(HseCrystalHz, CIntKind.U32)),
                 new CField("cpu_hz", new CInt(cpuHz, CIntKind.U32)),
                 new CField("hclk_hz", new CInt(hclkHz, CIntKind.U32)),
                 new CField("cpu_divider", new CInt(cpuDiv, CIntKind.U32)),
                 new CField("ahb_divider", new CInt(ahbDiv, CIntKind.U32)),
-                new CField("apb1_divider", new CInt(Plan.Apb1Divider, CIntKind.U32)),
-                new CField("apb2_divider", new CInt(Plan.Apb2Divider, CIntKind.U32)),
-                new CField("apb3_divider", new CInt(Plan.Apb3Divider, CIntKind.U32)),
-                new CField("apb4_divider", new CInt(Plan.Apb4Divider, CIntKind.U32)),
+                new CField("apb1_divider", new CInt(Apb1Divider, CIntKind.U32)),
+                new CField("apb2_divider", new CInt(Apb2Divider, CIntKind.U32)),
+                new CField("apb3_divider", new CInt(Apb3Divider, CIntKind.U32)),
+                new CField("apb4_divider", new CInt(Apb4Divider, CIntKind.U32)),
                 new CField("pll1_m", new CInt(pllM, CIntKind.U32)),
                 new CField("pll1_n", new CInt(pllN, CIntKind.U32)),
                 new CField("pll1_p", new CInt(pllP, CIntKind.U32)),
@@ -403,51 +400,52 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
     private (UartClockSource Usart16910, UartClockSource Usart234578, UartClockSource Lpuart1)
         ResolveEffectiveMuxes(IReadOnlyList<IDeviceNode> devices, bool enforceConsistency)
     {
-        UartClockSource? usart16910Src = Plan.Usart16910Source;
-        UartClockSource? usart234578Src = Plan.Usart234578Source;
-        UartClockSource? lpuart1Src = Plan.Lpuart1Source;
+        UartClockSource? usart16910Src = Usart16910Source;
+        UartClockSource? usart234578Src = Usart234578Source;
+        UartClockSource? lpuart1Src = Lpuart1Source;
 
         foreach (var dev in devices)
         {
-            if (dev is not Stm32H7UartNode uart)
+            if (dev is not Uart uart)
                 continue;
 
+            UartClockSource uartSrc = uart.EffectiveKernelSource;
             string loc = FormatDeviceLoc(uart.Source);
             switch (uart.Instance.ClockMuxGroup)
             {
                 case UartClockMuxGroup.Lpuart1:
-                    if (lpuart1Src is { } prevLp && prevLp != uart.KernelSource)
+                    if (lpuart1Src is { } prevLp && prevLp != uartSrc)
                     {
                         if (enforceConsistency)
-                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: LPUART1 kernel clock sources conflict ('{prevLp}' vs '{uart.KernelSource}').");
+                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: LPUART1 kernel clock sources conflict ('{prevLp}' vs '{uartSrc}').");
                     }
                     else
                     {
-                        lpuart1Src = uart.KernelSource;
+                        lpuart1Src = uartSrc;
                     }
                     break;
 
                 case UartClockMuxGroup.Usart16910:
-                    if (usart16910Src is { } prev16 && prev16 != uart.KernelSource)
+                    if (usart16910Src is { } prev16 && prev16 != uartSrc)
                     {
                         if (enforceConsistency)
-                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart16910 must select the same kernel clock source ('{prev16}' vs '{uart.KernelSource}').");
+                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart16910 must select the same kernel clock source ('{prev16}' vs '{uartSrc}').");
                     }
                     else
                     {
-                        usart16910Src = uart.KernelSource;
+                        usart16910Src = uartSrc;
                     }
                     break;
 
                 default:
-                    if (usart234578Src is { } prev23 && prev23 != uart.KernelSource)
+                    if (usart234578Src is { } prev23 && prev23 != uartSrc)
                     {
                         if (enforceConsistency)
-                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart234578 must select the same kernel clock source ('{prev23}' vs '{uart.KernelSource}').");
+                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart234578 must select the same kernel clock source ('{prev23}' vs '{uartSrc}').");
                     }
                     else
                     {
-                        usart234578Src = uart.KernelSource;
+                        usart234578Src = uartSrc;
                     }
                     break;
             }
@@ -479,7 +477,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
             return;
         }
 
-        if (Plan.LineProfile is { } planProfile &&
+        if (LineProfile is { } planProfile &&
             !string.Equals(planProfile.LineName, part.LineProfile.LineName, StringComparison.Ordinal))
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
@@ -495,7 +493,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         bool reportedClockError = false;
         try
         {
-            Plan.Validate();
+            Validate();
         }
         catch (InvalidDataException ex)
         {
@@ -508,7 +506,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT", "Clock plan contains a zero divider.");
         }
 
-        if (Plan.Usart16910Source is { } u16)
+        if (Usart16910Source is { } u16)
         {
             ctx.CheckConsistentValue(
                 new ResourceKey("clock-mux", "Usart16910"),
@@ -517,7 +515,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 ownerLabel: "Clock.Usart16910Source",
                 conflictCategory: "OSCFG_CLOCK_CONFLICT");
         }
-        if (Plan.Usart234578Source is { } u23)
+        if (Usart234578Source is { } u23)
         {
             ctx.CheckConsistentValue(
                 new ResourceKey("clock-mux", "Usart234578"),
@@ -526,7 +524,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 ownerLabel: "Clock.Usart234578Source",
                 conflictCategory: "OSCFG_CLOCK_CONFLICT");
         }
-        if (Plan.Lpuart1Source is { } lp)
+        if (Lpuart1Source is { } lp)
         {
             ctx.CheckConsistentValue(
                 new ResourceKey("clock-mux", "Lpuart1"),
@@ -536,17 +534,4 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 conflictCategory: "OSCFG_CLOCK_CONFLICT");
         }
     }
-}
-
-public static class Stm32H7Clock
-{
-    public static Stm32H7ClockPlanAdapter From(
-        Stm32H7ClockPlan plan,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            plan,
-            string.IsNullOrWhiteSpace(callerFile)
-                ? null
-                : new SourceRef(callerFile, string.IsNullOrWhiteSpace(callerMember) ? nameof(BoardDefinition.Clock) : callerMember));
 }

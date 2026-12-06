@@ -1,7 +1,16 @@
 namespace ST.STM32.STM32H7;
 
-public abstract class Stm32H7ClockPlan
+public abstract partial class Stm32H7ClockPlan
 {
+    protected string CallerFile { get; }
+    protected string CallerMember { get; }
+
+    protected Stm32H7ClockPlan(string callerFile = "", string callerMember = "")
+    {
+        CallerFile = callerFile;
+        CallerMember = callerMember;
+    }
+
     public const uint HsiHz = 64_000_000;
     public const uint CsiHz = 4_000_000;
     public const uint Hsi48Hz = 48_000_000;

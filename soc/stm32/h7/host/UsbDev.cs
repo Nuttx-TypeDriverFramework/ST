@@ -4,7 +4,44 @@ using CSConfig.NuttX.Families.Usb;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
+public abstract record UsbPhy
+{
+    private UsbPhy() { }
+    public abstract UsbPhyKind Kind { get; }
+    public abstract TransportMode Transport { get; }
+
+    public sealed record EmbeddedFsPhy(
+        ChipPin Dm,
+        ChipPin Dp,
+        IrqOrDma Transfer = default, // default == TransportMode.Irq (CS1736 safe)
+        ChipPin? Id = null,
+        ChipPin? Sof = null) : UsbPhy
+    {
+        public override UsbPhyKind Kind => UsbPhyKind.EmbeddedFs;
+        public override TransportMode Transport => Transfer.Mode;
+    }
+
+    public sealed record UlpiHsPhy(
+        ChipPin Ck,
+        ChipPin Stp,
+        ChipPin Dir,
+        ChipPin Nxt,
+        IReadOnlyList<ChipPin> Data) : UsbPhy
+    {
+        public override UsbPhyKind Kind => UsbPhyKind.ExternalUlpiHs;
+        public override TransportMode Transport => TransportMode.Dma; // Invariant!
+    }
+
+    public static UsbPhy EmbeddedFs(
+        ChipPin dm, ChipPin dp, IrqOrDma transfer = default, ChipPin? id = null, ChipPin? sof = null) =>
+        new EmbeddedFsPhy(dm, dp, transfer, id, sof);
+
+    public static UsbPhy UlpiHs(
+        ChipPin ck, ChipPin stp, ChipPin dir, ChipPin nxt, IReadOnlyList<ChipPin> data) =>
+        new UlpiHsPhy(ck, stp, dir, nxt, data);
+}
+
+public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockConsumer
 {
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string UsbDeviceHeader = "<arch/chip/stm32h7_usb_device.h>";
@@ -46,166 +83,63 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
         SupportedMasterMask: 1UL << (int)PartSelection.UsbOtgDmaMasterId,
         PrivStateType: new CType("stm32h7_usb_device_priv_storage", UsbDeviceHeader));
 
-    private readonly string? bufferMemoryDomain;
-
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter Clock { get; }
-    public USBPeripheral Instance { get; }
-
-    // Embedded FS pins
-    public ChipPin? Dm { get; }
-    public ChipPin? Dp { get; }
-    public ChipPin? IdPin { get; }
-    public ChipPin? SofPin { get; }
-
-    // External ULPI HS pins (12 signals)
-    public ChipPin? UlpiCk { get; }
-    public ChipPin? UlpiStp { get; }
-    public ChipPin? UlpiDir { get; }
-    public ChipPin? UlpiNxt { get; }
-    public ChipPin? UlpiD0 { get; }
-    public ChipPin? UlpiD1 { get; }
-    public ChipPin? UlpiD2 { get; }
-    public ChipPin? UlpiD3 { get; }
-    public ChipPin? UlpiD4 { get; }
-    public ChipPin? UlpiD5 { get; }
-    public ChipPin? UlpiD6 { get; }
-    public ChipPin? UlpiD7 { get; }
-
-    // Optional VBUS sense pin (shared)
-    public ChipPin? VbusSensePin { get; }
-    public bool VbusSensing { get; }
-    public byte IrqPriority { get; }
-
-    internal Stm32H7UsbDevNode(
+    public UsbDev(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         USBPeripheral instance,
-        UsbPhyKind phy,
-        TransportMode transport,
-        UsbDeviceIdentity identity,
-        ChipPin? dm = null,
-        ChipPin? dp = null,
-        ChipPin? idPin = null,
-        ChipPin? sofPin = null,
-        ChipPin? ulpiCk = null,
-        ChipPin? ulpiStp = null,
-        ChipPin? ulpiDir = null,
-        ChipPin? ulpiNxt = null,
-        ChipPin? ulpiD0 = null,
-        ChipPin? ulpiD1 = null,
-        ChipPin? ulpiD2 = null,
-        ChipPin? ulpiD3 = null,
-        ChipPin? ulpiD4 = null,
-        ChipPin? ulpiD5 = null,
-        ChipPin? ulpiD6 = null,
-        ChipPin? ulpiD7 = null,
-        ChipPin? vbusSensePin = null,
-        bool vbusSensing = false,
-        uint ep0BufBytes = UsbDevFamily.DefaultEp0BufBytes,
-        byte msOs20VendorCode = UsbDescriptorLimits.DefaultMsOs20VendorCode,
-        string? bufferMemoryDomain = null,
-        byte irqPriority = 8,
-        CompiledUsbTopology? compiledTopology = null,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name,
-            phy,
-            transport,
-            identity,
-            ep0BufBytes,
-            msOs20VendorCode,
-            compiledTopology,
-            source,
-            callerFile,
-            callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-
-        Part = part;
-        Clock = clockPlan;
         Instance = instance;
-        Dm = dm;
-        Dp = dp;
-        IdPin = idPin;
-        SofPin = sofPin;
-        UlpiCk = ulpiCk;
-        UlpiStp = ulpiStp;
-        UlpiDir = ulpiDir;
-        UlpiNxt = ulpiNxt;
-        UlpiD0 = ulpiD0;
-        UlpiD1 = ulpiD1;
-        UlpiD2 = ulpiD2;
-        UlpiD3 = ulpiD3;
-        UlpiD4 = ulpiD4;
-        UlpiD5 = ulpiD5;
-        UlpiD6 = ulpiD6;
-        UlpiD7 = ulpiD7;
-        VbusSensePin = vbusSensePin;
-        VbusSensing = vbusSensing;
-        IrqPriority = irqPriority;
-        this.bufferMemoryDomain = bufferMemoryDomain;
     }
 
+    public USBPeripheral Instance { get; init; }
+    public required UsbPhy Phy { get; init; }
+    public ChipPin? VbusSense { get; init; }
+    public byte IrqPriority { get; init; } = 8;
+    public IReadOnlyList<IUsbFunctionNode> Functions { get; init; } = [];
+
+    IEnumerable<IDeviceNode> IHasChildDevices.ChildDevices => Functions;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+    public bool VbusSensing => VbusSense is not null;
+
+    public override UsbPhyKind PhyKind => Phy?.Kind ?? UsbPhyKind.EmbeddedFs;
+    public override TransportMode Transport => Phy?.Transport ?? TransportMode.Irq;
     public override DriverRef Driver => DriverRef;
     public override byte MaxDeviceEndpoints => Instance.MaxDeviceEndpoints;
     public override ushort TotalFifoWords => Instance.FifoWords;
 
     protected override IChip Chip => Part;
-    protected override string? BufferMemoryDomain => bufferMemoryDomain;
     protected override uint? TxDmaMasterId => Instance.DmaMasterId > 0u ? Instance.DmaMasterId : null;
     protected override uint? RxDmaMasterId => Instance.DmaMasterId > 0u ? Instance.DmaMasterId : null;
     protected override ushort TxDmaAlignBytes => 4;
     protected override ushort RxDmaAlignBytes => 4;
 
-    public override IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology)
+    public override IDeviceNode Bind(NodeBindContext ctx)
     {
-        ArgumentNullException.ThrowIfNull(topology);
-        return new Stm32H7UsbDevNode(
-            name: Name,
-            part: Part,
-            clockPlan: Clock,
-            instance: Instance,
-            phy: Phy,
-            transport: Transport,
-            identity: Identity,
-            dm: Dm,
-            dp: Dp,
-            idPin: IdPin,
-            sofPin: SofPin,
-            ulpiCk: UlpiCk,
-            ulpiStp: UlpiStp,
-            ulpiDir: UlpiDir,
-            ulpiNxt: UlpiNxt,
-            ulpiD0: UlpiD0,
-            ulpiD1: UlpiD1,
-            ulpiD2: UlpiD2,
-            ulpiD3: UlpiD3,
-            ulpiD4: UlpiD4,
-            ulpiD5: UlpiD5,
-            ulpiD6: UlpiD6,
-            ulpiD7: UlpiD7,
-            vbusSensePin: VbusSensePin,
-            vbusSensing: VbusSensing,
-            ep0BufBytes: Ep0BufBytes,
-            msOs20VendorCode: MsOs20VendorCode,
-            bufferMemoryDomain: bufferMemoryDomain,
-            irqPriority: IrqPriority,
-            compiledTopology: topology,
-            source: Source);
+        var clone = (UsbDev)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return clone with { BoundPart = part, BoundClock = clock, Functions = [] };
     }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override IEnumerable<ResourceUse> Resources
     {
         get
         {
             // 1. RCC bus gate(s) + controller exclusive claim
-            if (Phy == UsbPhyKind.ExternalUlpiHs)
+            if (PhyKind == UsbPhyKind.ExternalUlpiHs)
             {
                 // Strictly TWO separate RCC ResourceUse entries (never bitwise-OR CIdent):
                 // [0] USB1OTGHS core bus clock (hal_periph_clk = 0u, external 60 MHz ULPI_CK)
@@ -280,30 +214,29 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 pinKeys.Add(new ResourceKey("pin", pin.GpioName));
             }
 
-            if (Phy == UsbPhyKind.ExternalUlpiHs)
+            switch (Phy)
             {
-                AddAfPin(UlpiCk, "_ULPI_CK");
-                AddAfPin(UlpiStp, "_ULPI_STP");
-                AddAfPin(UlpiDir, "_ULPI_DIR");
-                AddAfPin(UlpiNxt, "_ULPI_NXT");
-                AddAfPin(UlpiD0, "_ULPI_D0");
-                AddAfPin(UlpiD1, "_ULPI_D1");
-                AddAfPin(UlpiD2, "_ULPI_D2");
-                AddAfPin(UlpiD3, "_ULPI_D3");
-                AddAfPin(UlpiD4, "_ULPI_D4");
-                AddAfPin(UlpiD5, "_ULPI_D5");
-                AddAfPin(UlpiD6, "_ULPI_D6");
-                AddAfPin(UlpiD7, "_ULPI_D7");
-            }
-            else
-            {
-                AddAfPin(Dm, "_DM");
-                AddAfPin(Dp, "_DP");
-                AddAfPin(IdPin, "_ID", pull: PinPull.Up);
-                AddAfPin(SofPin, "_SOF");
+                case UsbPhy.UlpiHsPhy ulpi:
+                    AddAfPin(ulpi.Ck, "_ULPI_CK");
+                    AddAfPin(ulpi.Stp, "_ULPI_STP");
+                    AddAfPin(ulpi.Dir, "_ULPI_DIR");
+                    AddAfPin(ulpi.Nxt, "_ULPI_NXT");
+                    if (ulpi.Data is { Count: 8 })
+                    {
+                        for (int i = 0; i < 8; i++)
+                            AddAfPin(ulpi.Data[i], $"_ULPI_D{i}");
+                    }
+                    break;
+
+                case UsbPhy.EmbeddedFsPhy fs:
+                    AddAfPin(fs.Dm, "_DM");
+                    AddAfPin(fs.Dp, "_DP");
+                    AddAfPin(fs.Id, "_ID", pull: PinPull.Up);
+                    AddAfPin(fs.Sof, "_SOF");
+                    break;
             }
 
-            if (VbusSensePin is { } vbusPin)
+            if (VbusSense is { } vbusPin)
             {
                 pinSpecs.Add(Stm32H7Providers.BuildPinSpec(
                     vbusPin,
@@ -351,7 +284,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 txItems[i] = new CInt(txWords[i], CIntKind.U16);
             }
 
-            bool isUlpi = Phy == UsbPhyKind.ExternalUlpiHs;
+            bool isUlpi = PhyKind == UsbPhyKind.ExternalUlpiHs;
             CIdent phyIdent = isUlpi
                 ? new CIdent("USB_OTG_ULPI_PHY", LlUsbHeader, 1UL, CIntKind.U8)
                 : new CIdent("USB_OTG_EMBEDDED_PHY", LlUsbHeader, 2UL, CIntKind.U8);
@@ -380,7 +313,8 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
-        if (Phy != UsbPhyKind.EmbeddedFs)
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+        if (PhyKind != UsbPhyKind.EmbeddedFs)
             return;
 
         uint fwUsbHz = plan.UsbKernelHz(Instance);
@@ -390,7 +324,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 $"USB '{Name}' ({Instance.Name}) Embedded FS PHY requires a firmware 48 MHz +/- 0.25% USB clock (UsbSource = Hsi48, Pll3Q, or Pll1Q), got {fwUsbHz} Hz.");
             return;
         }
-        uint devUsbHz = Clock.HasZeroDivider() ? fwUsbHz : Clock.Plan.UsbKernelHz(Instance);
+        uint devUsbHz = clk.HasZeroDivider() ? fwUsbHz : clk.UsbKernelHz(Instance);
         if (devUsbHz != fwUsbHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -403,9 +337,9 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
         SourceRef source,
         ValidationContext ctx)
     {
-        bool hasAnyUsbDev = fwClock.AllFirmwareDevices.Any(d => d is Stm32H7UsbDevNode);
+        bool hasAnyUsbDev = fwClock.AllFirmwareDevices.Any(d => d is UsbDev);
         bool hasOnlyUlpiUsbDev = hasAnyUsbDev &&
-            fwClock.AllFirmwareDevices.OfType<Stm32H7UsbDevNode>().All(u => u.Phy == UsbPhyKind.ExternalUlpiHs);
+            fwClock.AllFirmwareDevices.OfType<UsbDev>().All(u => u.PhyKind == UsbPhyKind.ExternalUlpiHs);
         if (hasOnlyUlpiUsbDev)
             return;
 
@@ -419,6 +353,8 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
@@ -433,7 +369,14 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 $"USB peripheral '{Instance.Name}' is not routable on '{Part.Part}'.");
         }
 
-        if (Phy == UsbPhyKind.EmbeddedFs)
+        if (Phy is null)
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"USB device '{Name}' requires a non-null UsbPhy.");
+            return;
+        }
+
+        if (PhyKind == UsbPhyKind.EmbeddedFs)
         {
             if (!Instance.HasEmbeddedFsPhy)
             {
@@ -443,10 +386,10 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             if (Transport == TransportMode.Dma && Instance.DmaMasterId == 0u)
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"USB peripheral '{Instance.Name}' has no internal DMA master; Embedded FS PHY must use TransportMode.Irq.");
+                    $"USB peripheral '{Instance.Name}' has no internal DMA master; Embedded FS PHY must use Io.Irq.");
             }
         }
-        else if (Phy == UsbPhyKind.ExternalUlpiHs)
+        else if (PhyKind == UsbPhyKind.ExternalUlpiHs)
         {
             if (!Instance.HasUlpiPhy)
             {
@@ -458,12 +401,6 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 ctx.Error(Source, "OSCFG_CONFIG_MISSING",
                     $"USB device '{Name}' with External ULPI HS PHY must use TransportMode.Dma.");
             }
-        }
-
-        if (VbusSensing && VbusSensePin is null)
-        {
-            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                $"USB device '{Name}' enables VbusSensing but does not specify vbusSensePin.");
         }
 
         var seenGpioLines = new HashSet<string>(StringComparer.Ordinal);
@@ -512,34 +449,38 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
-        if (Phy == UsbPhyKind.ExternalUlpiHs)
+        switch (Phy)
         {
-            ValidateAfPin(UlpiCk, "_ULPI_CK", required: true);
-            ValidateAfPin(UlpiStp, "_ULPI_STP", required: true);
-            ValidateAfPin(UlpiDir, "_ULPI_DIR", required: true);
-            ValidateAfPin(UlpiNxt, "_ULPI_NXT", required: true);
-            ValidateAfPin(UlpiD0, "_ULPI_D0", required: true);
-            ValidateAfPin(UlpiD1, "_ULPI_D1", required: true);
-            ValidateAfPin(UlpiD2, "_ULPI_D2", required: true);
-            ValidateAfPin(UlpiD3, "_ULPI_D3", required: true);
-            ValidateAfPin(UlpiD4, "_ULPI_D4", required: true);
-            ValidateAfPin(UlpiD5, "_ULPI_D5", required: true);
-            ValidateAfPin(UlpiD6, "_ULPI_D6", required: true);
-            ValidateAfPin(UlpiD7, "_ULPI_D7", required: true);
-        }
-        else
-        {
-            ValidateAfPin(Dm, "_DM", required: true);
-            ValidateAfPin(Dp, "_DP", required: true);
-            ValidateAfPin(IdPin, "_ID", required: false);
-            ValidateAfPin(SofPin, "_SOF", required: false);
+            case UsbPhy.UlpiHsPhy ulpi:
+                ValidateAfPin(ulpi.Ck, "_ULPI_CK", required: true);
+                ValidateAfPin(ulpi.Stp, "_ULPI_STP", required: true);
+                ValidateAfPin(ulpi.Dir, "_ULPI_DIR", required: true);
+                ValidateAfPin(ulpi.Nxt, "_ULPI_NXT", required: true);
+                if (ulpi.Data is null || ulpi.Data.Count != 8)
+                {
+                    ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                        $"USB device '{Name}' External ULPI HS PHY requires exactly 8 Data pins (D0..D7), got {ulpi.Data?.Count ?? 0}.");
+                }
+                else
+                {
+                    for (int i = 0; i < 8; i++)
+                        ValidateAfPin(ulpi.Data[i], $"_ULPI_D{i}", required: true);
+                }
+                break;
+
+            case UsbPhy.EmbeddedFsPhy fs:
+                ValidateAfPin(fs.Dm, "_DM", required: true);
+                ValidateAfPin(fs.Dp, "_DP", required: true);
+                ValidateAfPin(fs.Id, "_ID", required: false);
+                ValidateAfPin(fs.Sof, "_SOF", required: false);
+                break;
         }
 
-        if (VbusSensePin is { } vbusPin)
+        if (VbusSense is { } vbusPin)
         {
             CheckDistinctAndPart(vbusPin, "VBUS");
             if (ReferenceEquals(vbusPin.Part, Part))
@@ -559,9 +500,9 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 $"USB device '{Name}' ({Instance.Name}) NVIC priority ({IrqPriority}) must be within kernel-safe range 8..15.");
         }
 
-        if (Phy == UsbPhyKind.EmbeddedFs)
+        if (PhyKind == UsbPhyKind.EmbeddedFs)
         {
-            if (Clock.HasZeroDivider())
+            if (clockPlan.HasZeroDivider())
             {
                 ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                     $"USB device '{Name}' cannot compute 48 MHz USB clock because the clock plan contains a zero divider.");
@@ -570,8 +511,8 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             {
                 try
                 {
-                    Clock.Plan.Validate();
-                    uint usbHz = Clock.Plan.UsbKernelHz(Instance);
+                    clockPlan.Validate();
+                    uint usbHz = clockPlan.UsbKernelHz(Instance);
                     if (!Stm32H7ClockPlan.IsUsbHzInRange(usbHz))
                     {
                         ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -580,7 +521,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                 }
                 catch (InvalidDataException ex)
                 {
-                    ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                    ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
                 }
             }
         }
@@ -597,129 +538,6 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             return 0u;
         }
     }
-}
-
-public static class Stm32H7UsbDev
-{
-    public static Stm32H7UsbDevNode CreateFs(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        USBPeripheral instance,
-        ChipPin dm,
-        ChipPin dp,
-        UsbDeviceIdentity identity,
-        bool vbusSensing = false,
-        ChipPin? vbusSensePin = null,
-        ChipPin? idPin = null,
-        ChipPin? sofPin = null,
-        TransportMode transport = TransportMode.Irq,
-        uint ep0BufBytes = UsbDevFamily.DefaultEp0BufBytes,
-        byte msOs20VendorCode = UsbDescriptorLimits.DefaultMsOs20VendorCode,
-        string? bufferMemoryDomain = null,
-        byte irqPriority = 8,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "")
-    {
-        ArgumentNullException.ThrowIfNull(dm);
-        ArgumentNullException.ThrowIfNull(dp);
-
-        return new Stm32H7UsbDevNode(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            phy: UsbPhyKind.EmbeddedFs,
-            transport: transport,
-            identity: identity,
-            dm: dm,
-            dp: dp,
-            idPin: idPin,
-            sofPin: sofPin,
-            vbusSensePin: vbusSensePin,
-            vbusSensing: vbusSensing,
-            ep0BufBytes: ep0BufBytes,
-            msOs20VendorCode: msOs20VendorCode,
-            bufferMemoryDomain: bufferMemoryDomain,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-    }
-
-    public static Stm32H7UsbDevNode CreateUlpiHs(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        USBPeripheral instance,
-        ChipPin ck,
-        ChipPin stp,
-        ChipPin dir,
-        ChipPin nxt,
-        ChipPin d0,
-        ChipPin d1,
-        ChipPin d2,
-        ChipPin d3,
-        ChipPin d4,
-        ChipPin d5,
-        ChipPin d6,
-        ChipPin d7,
-        UsbDeviceIdentity identity,
-        bool vbusSensing = false,
-        ChipPin? vbusSensePin = null,
-        TransportMode transport = TransportMode.Dma,
-        uint ep0BufBytes = UsbDevFamily.DefaultEp0BufBytes,
-        byte msOs20VendorCode = UsbDescriptorLimits.DefaultMsOs20VendorCode,
-        string? bufferMemoryDomain = null,
-        byte irqPriority = 8,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "")
-    {
-        ArgumentNullException.ThrowIfNull(ck);
-        ArgumentNullException.ThrowIfNull(stp);
-        ArgumentNullException.ThrowIfNull(dir);
-        ArgumentNullException.ThrowIfNull(nxt);
-        ArgumentNullException.ThrowIfNull(d0);
-        ArgumentNullException.ThrowIfNull(d1);
-        ArgumentNullException.ThrowIfNull(d2);
-        ArgumentNullException.ThrowIfNull(d3);
-        ArgumentNullException.ThrowIfNull(d4);
-        ArgumentNullException.ThrowIfNull(d5);
-        ArgumentNullException.ThrowIfNull(d6);
-        ArgumentNullException.ThrowIfNull(d7);
-
-        return new Stm32H7UsbDevNode(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            phy: UsbPhyKind.ExternalUlpiHs,
-            transport: transport,
-            identity: identity,
-            ulpiCk: ck,
-            ulpiStp: stp,
-            ulpiDir: dir,
-            ulpiNxt: nxt,
-            ulpiD0: d0,
-            ulpiD1: d1,
-            ulpiD2: d2,
-            ulpiD3: d3,
-            ulpiD4: d4,
-            ulpiD5: d5,
-            ulpiD6: d6,
-            ulpiD7: d7,
-            vbusSensePin: vbusSensePin,
-            vbusSensing: vbusSensing,
-            ep0BufBytes: ep0BufBytes,
-            msOs20VendorCode: msOs20VendorCode,
-            bufferMemoryDomain: bufferMemoryDomain,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-    }
 
     public static DriverSupport Support(
         uint maxDevices = 1,
@@ -728,7 +546,7 @@ public static class Stm32H7UsbDev
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         UsbDevFamily.Support(
-            Stm32H7UsbDevNode.DriverRef,
+            DriverRef,
             maxDevices,
             transport,
             storageBytes,

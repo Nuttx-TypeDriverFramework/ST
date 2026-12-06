@@ -1,7 +1,16 @@
+using System.Runtime.CompilerServices;
+
 namespace ST.STM32.STM32H7.STM32H723;
 
 public sealed class H723ClockPlan : Stm32H7ClockPlan
 {
+    public H723ClockPlan(
+        [CallerFilePath] string callerFile = "",
+        [CallerMemberName] string callerMember = "")
+        : base(callerFile, callerMember)
+    {
+    }
+
     public override required uint HseCrystalHz { get; init; }
     public override required Pll1ClockSource Pll1Source { get; init; }
     public override required uint Pll1M { get; init; }

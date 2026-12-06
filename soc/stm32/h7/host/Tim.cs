@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
@@ -13,7 +14,7 @@ public enum TimChannel : byte
     Ch4 = 4
 }
 
-public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
+public sealed record Tim : DeviceNode, IHasChildDevices, IBindableDeviceNode, IStm32H7ClockConsumer
 {
     public const uint ArrMax16Bit = 65_534u;
     public const uint ArrMax32Bit = 0xFFFFFFFEu;
@@ -52,63 +53,86 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
         SupportsDma: false,
         PrivStateType: new CType("stm32h7_tim_priv_storage", TimHeader));
 
-    public string Name { get; }
-    public IDeviceNode? Parent => null;
-    public FamilyRef Family => NoneFamily.Ref;
-    public DriverRef Driver => DriverRef;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.SocInfra;
-
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter Clock { get; }
-    public TIMPeripheral Instance { get; }
-    public ulong InitialPeriodNs { get; }
-    public PwmPeriodPolicy PeriodPolicy { get; }
-    public bool TrgoUpdate { get; }
-    public uint? TriggerSampleHz { get; }
-
-    public IEnumerable<StorageRequest> Storage => [];
-    public CValue FamilyConfig => CNull.Value;
-
-    public Stm32H7TimNode(
+    public Tim(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         TIMPeripheral instance,
-        ulong periodNs,
-        PwmPeriodPolicy periodPolicy = PwmPeriodPolicy.Fixed,
-        bool trgoUpdate = false,
-        uint? triggerSampleHz = null,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-
-        Name = name;
-        Part = part;
-        Clock = clockPlan;
         Instance = instance;
-        InitialPeriodNs = periodNs;
-        PeriodPolicy = periodPolicy;
-        TrgoUpdate = trgoUpdate;
-        TriggerSampleHz = triggerSampleHz;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
+
+    [SetsRequiredMembers]
+    private Tim(
+        string name,
+        TIMPeripheral instance,
+        ulong periodNs,
+        uint sampleHz,
+        string callerFile,
+        string callerMember)
+        : base(name, callerFile, callerMember)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        Instance = instance;
+        PeriodNs = periodNs;
+        PeriodPolicy = PwmPeriodPolicy.Fixed;
+        TrgoUpdate = true;
+        TriggerSampleHz = sampleHz;
+    }
+
+    public TIMPeripheral Instance { get; init; }
+    public required ulong PeriodNs { get; init; }
+    public ulong InitialPeriodNs => PeriodNs;
+    public PwmPeriodPolicy PeriodPolicy { get; init; } = PwmPeriodPolicy.Fixed;
+    public bool TrgoUpdate { get; init; }
+    public uint? TriggerSampleHz { get; init; }
+    public IReadOnlyList<Pwm> Channels { get; init; } = [];
+
+    IEnumerable<IDeviceNode> IHasChildDevices.ChildDevices => Channels;
+
+    private bool HadNestedChannels { get; init; }
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+
+    public override FamilyRef Family => NoneFamily.Ref;
+    public override DriverRef Driver => DriverRef;
+    public override InitLevel Level => InitLevel.SocInfra;
+    public override CValue FamilyConfig => CNull.Value;
+
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        if (ctx.IsRemapOnly)
+            return this with { };
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        bool hasNestedChannels = Channels is { Count: > 0 };
+        return this with
+        {
+            BoundPart = part,
+            BoundClock = clock,
+            HadNestedChannels = hasNestedChannels,
+            Channels = []
+        };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public uint KernelClockHz
     {
         get
         {
-            if (Clock.HasZeroDivider() || Instance.ApbBus is not (1 or 2))
+            var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+            if (clockPlan.HasZeroDivider() || Instance.ApbBus is not (1 or 2))
                 return 0u;
             try
             {
-                return Clock.Plan.TimKernelHz(Instance);
+                return clockPlan.TimKernelHz(Instance);
             }
             catch (Exception ex) when (ex is InvalidDataException or DivideByZeroException)
             {
@@ -130,7 +154,7 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
         }
     }
 
-    public IEnumerable<ResourceUse> Resources
+    public override IEnumerable<ResourceUse> Resources
     {
         get
         {
@@ -151,11 +175,11 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
         }
     }
 
-    public CValue HwConfig
+    public override CValue HwConfig
     {
         get
         {
-            var (psc, arr) = SolvedTiming;
+            var (psc, arr) = BoundClock is null ? (0u, 1u) : SolvedTiming;
             return new CStruct(
                 Driver.ConfigType,
                 [
@@ -273,6 +297,7 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         if (Instance.ApbBus is not (1 or 2))
             return;
 
@@ -284,7 +309,7 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
             return;
         }
 
-        uint devTimHz = Clock.HasZeroDivider() ? fwTimHz : Clock.Plan.TimKernelHz(Instance);
+        uint devTimHz = clk.HasZeroDivider() ? fwTimHz : clk.TimKernelHz(Instance);
         if (devTimHz != fwTimHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -304,9 +329,10 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
         }
     }
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
@@ -328,16 +354,35 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
                 $"TIM '{Name}' ({Instance.Name}) periodPolicy ({PeriodPolicy}) is not a valid PwmPeriodPolicy value.");
         }
 
-        if (TrgoUpdate && PeriodPolicy == PwmPeriodPolicy.Mutable)
+        if (TrgoUpdate)
         {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"TIM '{Name}' ({Instance.Name}) TRGO trigger host must use PwmPeriodPolicy.Fixed.");
-        }
+            if (HadNestedChannels || Channels is { Count: > 0 })
+            {
+                ctx.Error(Source, "OSCFG_TOPOLOGY",
+                    $"TIM '{Name}' ({Instance.Name}) TRGO-only trigger timer must not declare PWM Channels.");
+            }
 
-        if (TrgoUpdate && !Instance.HasTrgo)
-        {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"TIM '{Name}' ({Instance.Name}) does not support TRGO master trigger output on '{Part.Part}'.");
+            if (PeriodPolicy == PwmPeriodPolicy.Mutable)
+            {
+                ctx.Error(Source, "OSCFG_TOPOLOGY",
+                    $"TIM '{Name}' ({Instance.Name}) TRGO trigger host must use PwmPeriodPolicy.Fixed.");
+            }
+
+            if (!Instance.HasTrgo)
+            {
+                ctx.Error(Source, "OSCFG_TOPOLOGY",
+                    $"TIM '{Name}' ({Instance.Name}) does not support TRGO master trigger output on '{Part.Part}'.");
+            }
+
+            if (TriggerSampleHz is { } trigHz && trigHz > 0u)
+            {
+                ulong expectedNs = 1_000_000_000UL / trigHz;
+                if (PeriodNs != expectedNs)
+                {
+                    ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                        $"TIM '{Name}' ({Instance.Name}) TRGO PeriodNs ({PeriodNs}) does not match TriggerSampleHz ({trigHz} Hz -> {expectedNs} ns).");
+                }
+            }
         }
 
         if (TriggerSampleHz is 0u)
@@ -354,7 +399,7 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
             return;
         }
 
-        if (Clock.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"TIM '{Name}' ({Instance.Name}) cannot compute timer kernel frequency because the clock plan contains a zero divider.");
@@ -364,12 +409,12 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
         uint clkHz;
         try
         {
-            Clock.Plan.Validate();
-            clkHz = Clock.Plan.TimKernelHz(Instance);
+            clockPlan.Validate();
+            clkHz = clockPlan.TimKernelHz(Instance);
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             return;
         }
 
@@ -381,52 +426,18 @@ public sealed class Stm32H7TimNode : IDeviceNode, IStm32H7ClockConsumer
                 $"TIM '{Name}' ({Instance.Name}): {reason}");
         }
     }
-}
 
-public static class Stm32H7Tim
-{
-    public static Stm32H7TimNode Create(
+    public static Tim Trigger(
         string name,
-        PartSelection chip,
-        Stm32H7ClockPlanAdapter clock,
-        TIMPeripheral tim,
-        ulong periodNs,
-        PwmPeriodPolicy periodPolicy = PwmPeriodPolicy.Fixed,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: chip,
-            clockPlan: clock,
-            instance: tim,
-            periodNs: periodNs,
-            periodPolicy: periodPolicy,
-            trgoUpdate: false,
-            triggerSampleHz: null,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static Stm32H7TimNode CreateTrigger(
-        string name,
-        PartSelection chip,
-        Stm32H7ClockPlanAdapter clock,
         TIMPeripheral tim,
         uint sampleHz,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>
         new(
             name: name,
-            part: chip,
-            clockPlan: clock,
             instance: tim,
             periodNs: sampleHz > 0u ? (1_000_000_000UL / sampleHz) : 0UL,
-            periodPolicy: PwmPeriodPolicy.Fixed,
-            trgoUpdate: true,
-            triggerSampleHz: sampleHz,
-            source: source,
+            sampleHz: sampleHz,
             callerFile: callerFile,
             callerMember: callerMember);
 
@@ -435,21 +446,21 @@ public static class Stm32H7Tim
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         new(
-            Driver: Stm32H7TimNode.DriverRef,
+            Driver: DriverRef,
             MaxDevices: devices,
             Source: new SourceRef(file, member));
 
     public static DriverSupport Support(
-        int maxDevices = 1,
+        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
-        if (maxDevices <= 0)
-            throw new ArgumentOutOfRangeException(nameof(maxDevices), "Stm32H7Tim Support maxDevices must be greater than 0.");
+        if (maxDevices == 0u)
+            throw new ArgumentOutOfRangeException(nameof(maxDevices), "Tim Support maxDevices must be greater than 0.");
 
         return new DriverSupport(
-            Driver: Stm32H7TimNode.DriverRef,
-            MaxDevices: (uint)maxDevices,
+            Driver: DriverRef,
+            MaxDevices: maxDevices,
             Source: new SourceRef(file, member));
     }
 }

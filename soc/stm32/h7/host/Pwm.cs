@@ -4,7 +4,7 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed class Stm32H7PwmNode : PwmChannelNodeBase
+public sealed record Pwm : PwmChannelNodeBase
 {
     private const string PwmHeader = "<arch/chip/stm32h7_pwm.h>";
 
@@ -26,53 +26,64 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
         SupportsDma: false,
         PrivStateType: new CType("stm32h7_pwm_priv_storage", PwmHeader));
 
-    public Stm32H7TimNode ParentTim { get; }
-    public TimChannel Channel { get; }
-    public ChipPin Pin { get; }
-    public PinSpeed Speed { get; }
-
-    public string ChannelSignal => $"{ParentTim.Instance.Name}_CH{(byte)Channel}";
-
-    public Stm32H7PwmNode(
+    public Pwm(
         string name,
-        Stm32H7TimNode parent,
         TimChannel channel,
         ChipPin pin,
-        PwmPolarity polarity = PwmPolarity.ActiveHigh,
-        PwmIdleLevel idleLevel = PwmIdleLevel.Low,
-        uint initialDutyPpm = 0,
-        PinSpeed speed = PinSpeed.High,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name: name,
-            parent: parent ?? throw new ArgumentNullException(nameof(parent)),
-            initialPeriodNs: parent.InitialPeriodNs,
-            initialDutyPpm: initialDutyPpm,
-            polarity: polarity,
-            idleLevel: idleLevel,
-            periodPolicy: parent.PeriodPolicy,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember)
+        : base(name, null, callerFile, callerMember)
     {
         ArgumentNullException.ThrowIfNull(pin);
-
-        ParentTim = parent;
         Channel = channel;
         Pin = pin;
-        Speed = speed;
     }
 
-    public override DriverRef Driver => DriverRef;
+    public Tim? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
 
+    public TimChannel Channel { get; init; }
+    public ChipPin Pin { get; init; }
+    public PinSpeed Speed { get; init; } = PinSpeed.High;
+
+    public string ChannelSignal => Parent is not null ? $"{Parent.Instance.Name}_CH{(byte)Channel}" : string.Empty;
+
+    public override ulong InitialPeriodNs => Parent?.InitialPeriodNs ?? 0UL;
+    public override PwmPeriodPolicy PeriodPolicy => Parent?.PeriodPolicy ?? PwmPeriodPolicy.Fixed;
+    public override DriverRef Driver => DriverRef;
     public override InitLevel Level => InitLevel.Bus;
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (Pwm)base.Bind(ctx);
+        var effectiveParent = ctx.AssignedParent ?? (IDeviceNode?)Parent;
+        if (effectiveParent is null)
+        {
+            if (!ctx.IsRemapOnly)
+                ctx.Error(Source, "OSCFG_TOPOLOGY", $"PWM '{Name}' requires a parent Tim device.");
+            return clone;
+        }
+
+        if (effectiveParent is not Tim timParent)
+        {
+            if (!ctx.IsRemapOnly)
+                ctx.Error(Source, "OSCFG_TOPOLOGY", $"PWM '{Name}' requires a parent Tim device, got '{effectiveParent.GetType().Name}'.");
+            return clone;
+        }
+
+        var resolved = ctx.Resolve(timParent);
+        return clone with { Parent = resolved };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override IEnumerable<ResourceUse> Resources
     {
         get
         {
+            if (Parent is null || Pin is null)
+                yield break;
+
             uint af = TryLookupAf(Pin, ChannelSignal);
             var pinSpec = Stm32H7Providers.BuildPinSpec(
                 Pin,
@@ -99,19 +110,31 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
     {
         base.Validate(ctx);
 
-        var tim = ParentTim.Instance;
+        if (Parent is null)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY", $"PWM '{Name}' requires a parent Tim device.");
+            return;
+        }
+
+        if (Pin is null)
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", $"PWM '{Name}' requires a non-null pin.");
+            return;
+        }
+
+        var tim = Parent.Instance;
 
         if (tim.MaxChannels == 0)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"PWM '{Name}' cannot attach to basic timer '{tim.Name}' (has 0 capture/compare channels; use Stm32H7Tim.CreateTrigger for TRGO only).");
+                $"PWM '{Name}' cannot attach to basic timer '{tim.Name}' (has 0 capture/compare channels; use Tim.Trigger for TRGO only).");
             return;
         }
 
-        if (ParentTim.TrgoUpdate)
+        if (Parent.TrgoUpdate)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"PWM '{Name}' cannot attach to TRGO-only trigger timer '{ParentTim.Name}' ({tim.Name}).");
+                $"PWM '{Name}' cannot attach to TRGO-only trigger timer '{Parent.Name}' ({tim.Name}).");
             return;
         }
 
@@ -129,7 +152,7 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
                 "OSCFG_RESOURCE_CONFLICT");
         }
 
-        if (ParentTim.PeriodPolicy == PwmPeriodPolicy.Mutable)
+        if (Parent.PeriodPolicy == PwmPeriodPolicy.Mutable)
         {
             ctx.Claim(
                 new ResourceKey("tim-mutable-exclusive", tim.Name),
@@ -144,17 +167,17 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
                 $"PWM '{Name}' speed ({Speed}) is not a valid PinSpeed value.");
         }
 
-        if (!ReferenceEquals(Pin.Part, ParentTim.Part))
+        if (!ReferenceEquals(Pin.Part, Parent.Part))
         {
             ctx.Error(Source, "OSCFG_PIN_CONFLICT",
-                $"PWM '{Name}' pin '{Pin.Name}' belongs to '{Pin.Part.Part}', expected '{ParentTim.Part.Part}'.");
+                $"PWM '{Name}' pin '{Pin.Name}' belongs to '{Pin.Part.Part}', expected '{Parent.Part.Part}'.");
             return;
         }
 
         if (!Pin.Signals.Contains(ChannelSignal))
         {
             ctx.Error(Source, "OSCFG_PIN_CONFLICT",
-                $"PWM '{Name}' pin '{Pin.Name}' does not support signal '{ChannelSignal}' on {ParentTim.Part.Part} ({ParentTim.Part.Package}).");
+                $"PWM '{Name}' pin '{Pin.Name}' does not support signal '{ChannelSignal}' on {Parent.Part.Part} ({Parent.Part.Package}).");
             return;
         }
 
@@ -164,7 +187,7 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
         }
     }
 
@@ -179,38 +202,10 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
             return 0u;
         }
     }
-}
-
-public static class Stm32H7Pwm
-{
-    public static Stm32H7PwmNode Create(
-        string name,
-        Stm32H7TimNode parent,
-        TimChannel channel,
-        ChipPin pin,
-        PwmPolarity polarity = PwmPolarity.ActiveHigh,
-        PwmIdleLevel idleLevel = PwmIdleLevel.Low,
-        uint initialDutyPpm = 0,
-        PinSpeed speed = PinSpeed.High,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            parent: parent,
-            channel: channel,
-            pin: pin,
-            polarity: polarity,
-            idleLevel: idleLevel,
-            initialDutyPpm: initialDutyPpm,
-            speed: speed,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
 
     public static DriverSupport Support(
-        int maxDevices = 1,
+        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        PwmFamily.Support(Stm32H7PwmNode.DriverRef, maxDevices, file, member);
+        PwmFamily.Support(DriverRef, maxDevices, file, member);
 }

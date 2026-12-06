@@ -36,7 +36,7 @@ public sealed class Stm32H7FirmwareClockContext
 }
 
 /// <summary>
-/// Implemented by STM32H7 LTDC display nodes so <see cref="Stm32H7ClockPlanAdapter"/>
+/// Implemented by STM32H7 LTDC display nodes so <see cref="Stm32H7ClockPlan"/>
 /// can automatically joint-solve a single shared PLL3 VCO3 across mainboard and derived boards.
 /// </summary>
 public interface IStm32H7Pll3PixelClockConsumer
@@ -48,7 +48,7 @@ public interface IStm32H7Pll3PixelClockConsumer
 
 /// <summary>
 /// Implemented by STM32H7 peripheral device nodes that consume firmware-compiled RCC clocks,
-/// inverting per-peripheral clock checks out of <see cref="Stm32H7ClockPlanAdapter"/>.
+/// inverting per-peripheral clock checks out of <see cref="Stm32H7ClockPlan"/>.
 /// </summary>
 public interface IStm32H7ClockConsumer
 {
@@ -69,15 +69,15 @@ internal static class Stm32H7AlsoSupportClockRegistry
     private static readonly IReadOnlyDictionary<string, Action<Stm32H7FirmwareClockContext, SourceRef, ValidationContext>> Validators =
         new Dictionary<string, Action<Stm32H7FirmwareClockContext, SourceRef, ValidationContext>>(StringComparer.Ordinal)
         {
-            [Stm32H7SdmmcNode.DriverRef.ConfigSymbol] = Stm32H7SdmmcNode.ValidateAlsoSupportClock,
-            [Stm32H7FmcSdramNode.DriverRef.ConfigSymbol] = Stm32H7FmcSdramNode.ValidateAlsoSupportClock,
-            [Stm32H7OspiFlashNode.DriverRef.ConfigSymbol] = Stm32H7OspiFlashNode.ValidateAlsoSupportClock,
-            [Stm32H7UsbDevNode.DriverRef.ConfigSymbol] = Stm32H7UsbDevNode.ValidateAlsoSupportClock,
-            [Stm32H7I2cNode.DriverRef.ConfigSymbol] = Stm32H7I2cNode.ValidateAlsoSupportClock,
-            [Stm32H7TimNode.DriverRef.ConfigSymbol] = Stm32H7TimNode.ValidateAlsoSupportClock,
-            [Stm32H7AdcNode.DriverRef.ConfigSymbol] = Stm32H7AdcNode.ValidateAlsoSupportClock,
-            [Stm32H7AdcStreamNode.DriverRef.ConfigSymbol] = Stm32H7AdcStreamNode.ValidateAlsoSupportClock,
-            [Stm32H7FdcanNode.DriverRef.ConfigSymbol] = Stm32H7FdcanNode.ValidateAlsoSupportClock,
+            [Sdmmc.DriverRef.ConfigSymbol] = Sdmmc.ValidateAlsoSupportClock,
+            [FmcSdram.DriverRef.ConfigSymbol] = FmcSdram.ValidateAlsoSupportClock,
+            [OspiFlash.DriverRef.ConfigSymbol] = OspiFlash.ValidateAlsoSupportClock,
+            [UsbDev.DriverRef.ConfigSymbol] = UsbDev.ValidateAlsoSupportClock,
+            [I2c.DriverRef.ConfigSymbol] = I2c.ValidateAlsoSupportClock,
+            [Tim.DriverRef.ConfigSymbol] = Tim.ValidateAlsoSupportClock,
+            [Adc.DriverRef.ConfigSymbol] = Adc.ValidateAlsoSupportClock,
+            [AdcStream.DriverRef.ConfigSymbol] = AdcStream.ValidateAlsoSupportClock,
+            [Fdcan.DriverRef.ConfigSymbol] = Fdcan.ValidateAlsoSupportClock,
         };
 
     public static void Validate(
@@ -92,4 +92,34 @@ internal static class Stm32H7AlsoSupportClockRegistry
         if (Validators.TryGetValue(sym, out var validator))
             validator(fwClock, source, ctx);
     }
+}
+
+internal static class Stm32H7BindHelpers
+{
+    public static PartSelection? BindPart(NodeBindContext ctx, SourceRef source, string name)
+    {
+        if (ctx.Chip is PartSelection part)
+            return part;
+
+        ctx.Error(source, "OSCFG_TOPOLOGY",
+            $"Device '{name}' requires an STM32H7 PartSelection chip, got '{ctx.Chip.Name}'.");
+        return null;
+    }
+
+    public static Stm32H7ClockPlan? BindClock(NodeBindContext ctx, SourceRef source, string name)
+    {
+        if (ctx.Clock is Stm32H7ClockPlan plan)
+            return plan;
+
+        if (ctx.Clock is not null)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Device '{name}' requires an Stm32H7ClockPlan, got '{ctx.Clock.GetType().Name}'.");
+        }
+        return null;
+    }
+
+    public static Stm32H7ClockPlan RequireClock(Stm32H7ClockPlan? boundClock, string name) =>
+        boundClock ?? throw new InvalidOperationException(
+            $"Device '{name}' is not bound to a clock plan. Load via HardwareProfile.From(board) or call node.Bind(chip, clock) in unit tests.");
 }

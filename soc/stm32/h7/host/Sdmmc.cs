@@ -4,7 +4,7 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
+public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
 {
     public const uint MaxSdmmcKernelHz = 200_000_000u;
     public const uint IdentCeilingHz = 400_000u;
@@ -14,8 +14,6 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
     private const string SdmmcHeader = "<arch/chip/stm32h7_sdmmc.h>";
     private const string HalHeader = Stm32H7Providers.HalHeader;
     private const string LlBusHeader = Stm32H7Providers.LlBusHeader;
-
-    private readonly string? bounceMemoryDomain;
 
     private static readonly CStruct SdmmcDriverConfigSchema = new(
         new CType("stm32h7_sdmmc_driver_config_t", SdmmcHeader),
@@ -46,108 +44,63 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         SupportedMasterMask: (1UL << (int)PartSelection.Sdmmc1IdmaMasterId) | (1UL << (int)PartSelection.Sdmmc2IdmaMasterId),
         PrivStateType: new CType("stm32h7_sdmmc_priv_storage", SdmmcHeader));
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter Clock { get; }
-    public SDMMCPeripheral Instance { get; }
-    public ChipPin Ck { get; }
-    public ChipPin Cmd { get; }
-    public ChipPin D0 { get; }
-    public ChipPin? D1 { get; }
-    public ChipPin? D2 { get; }
-    public ChipPin? D3 { get; }
-    public ChipPin? D4 { get; }
-    public ChipPin? D5 { get; }
-    public ChipPin? D6 { get; }
-    public ChipPin? D7 { get; }
-    public ChipPin? Cd { get; }
-    public bool CdActiveLow { get; }
-    public ChipPin? Wp { get; }
-    public bool WpActiveLow { get; }
-    public PinPull BusPull { get; }
-    public PinSpeed PinSpeed { get; }
-    public byte IrqPriority { get; }
-
-    public Stm32H7SdmmcNode(
+    public Sdmmc(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         SDMMCPeripheral instance,
-        ChipPin ck,
-        ChipPin cmd,
-        ChipPin d0,
-        ChipPin? d1 = null,
-        ChipPin? d2 = null,
-        ChipPin? d3 = null,
-        ChipPin? d4 = null,
-        ChipPin? d5 = null,
-        ChipPin? d6 = null,
-        ChipPin? d7 = null,
-        uint maxHz = MaxSd3v3HighSpeedHz,
-        SdmmcBusWidth busWidth = SdmmcBusWidth.Width4Bit,
-        SdmmcMediaPolicy media = SdmmcMediaPolicy.Auto,
-        bool removable = true,
-        ChipPin? cd = null,
-        bool cdActiveLow = true,
-        ChipPin? wp = null,
-        bool wpActiveLow = false,
-        TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
-        string? bounceMemoryDomain = null,
-        string? vfsPath = null,
-        PinPull busPull = PinPull.Up,
-        PinSpeed pinSpeed = PinSpeed.VeryHigh,
-        byte irqPriority = 8,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name,
-            maxHz,
-            busWidth,
-            media,
-            removable,
-            supports1v8Signaling: false,
-            transport,
-            bounceSectors,
-            vfsPath,
-            source,
-            callerFile,
-            callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(ck);
-        ArgumentNullException.ThrowIfNull(cmd);
-        ArgumentNullException.ThrowIfNull(d0);
-
-        Part = part;
-        Clock = clockPlan;
         Instance = instance;
-        Ck = ck;
-        Cmd = cmd;
-        D0 = d0;
-        D1 = d1;
-        D2 = d2;
-        D3 = d3;
-        D4 = d4;
-        D5 = d5;
-        D6 = d6;
-        D7 = d7;
-        Cd = cd;
-        CdActiveLow = cdActiveLow;
-        Wp = wp;
-        WpActiveLow = wpActiveLow;
-        BusPull = busPull;
-        PinSpeed = pinSpeed;
-        IrqPriority = irqPriority;
-        this.bounceMemoryDomain = bounceMemoryDomain;
     }
 
+    public SDMMCPeripheral Instance { get; init; }
+    public required ChipPin Ck { get; init; }
+    public required ChipPin Cmd { get; init; }
+    public required IReadOnlyList<ChipPin> Data { get; init; }
+    public PinSignal<ChipPin>? CardDetect { get; init; }
+    public PinSignal<ChipPin>? WriteProtect { get; init; }
+    public InternalIo Transfer { get; init; } = Io.Dma();
+    public PinPull BusPull { get; init; } = PinPull.Up;
+    public PinSpeed PinSpeed { get; init; } = PinSpeed.VeryHigh;
+    public byte IrqPriority { get; init; } = 8;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+
+    public ChipPin? Cd => CardDetect?.Pin;
+    public bool CdActiveLow => CardDetect?.IsActiveLow ?? true;
+    public ChipPin? Wp => WriteProtect?.Pin;
+    public bool WpActiveLow => WriteProtect?.IsActiveLow ?? false;
+
+    public override TransportMode Transport => Transfer.Mode;
+    public override SdmmcBusWidth BusWidth => Data?.Count switch
+    {
+        1 => SdmmcBusWidth.Width1Bit,
+        8 => SdmmcBusWidth.Width8Bit,
+        _ => SdmmcBusWidth.Width4Bit
+    };
+
     protected override IChip Chip => Part;
-    protected override string? BounceMemoryDomain => bounceMemoryDomain;
     protected override uint? IdmaMasterId => Instance.IdmaMasterId > 0u ? Instance.IdmaMasterId : null;
     public override DriverRef Driver => DriverRef;
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (Sdmmc)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return clone with { BoundPart = part, BoundClock = clock };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override IEnumerable<ResourceUse> Resources
     {
@@ -168,60 +121,45 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                     new ResourceKey("clock-gate", $"{Instance.BusGroupVal}:0x{Instance.BusPeriphVal:X}")
                 ]);
 
-            var pins = new List<CValue>(12)
+            if (Ck is not null && Cmd is not null && Data is { Count: 1 or 4 or 8 } && Data.All(static p => p is not null))
             {
-                BuildCkPinSpec(),
-                BuildBusPinSpec(Cmd, Instance.Name + "_CMD"),
-                BuildBusPinSpec(D0, Instance.Name + "_D0")
-            };
-            var pinKeys = new List<ResourceKey>(12)
-            {
-                new("pin", Ck.GpioName),
-                new("pin", Cmd.GpioName),
-                new("pin", D0.GpioName)
-            };
-
-            void AddBusPin(ChipPin? pin, string suffix)
-            {
-                if (pin is null)
-                    return;
-                pins.Add(BuildBusPinSpec(pin, Instance.Name + suffix));
-                pinKeys.Add(new ResourceKey("pin", pin.GpioName));
-            }
-
-            if (BusWidth is SdmmcBusWidth.Width4Bit or SdmmcBusWidth.Width8Bit)
-            {
-                AddBusPin(D1, "_D1");
-                AddBusPin(D2, "_D2");
-                AddBusPin(D3, "_D3");
-            }
-
-            if (BusWidth == SdmmcBusWidth.Width8Bit)
-            {
-                AddBusPin(D4, "_D4");
-                AddBusPin(D5, "_D5");
-                AddBusPin(D6, "_D6");
-                AddBusPin(D7, "_D7");
-            }
-
-            if (Cd is { } cdPin)
-            {
-                pins.Add(BuildDetectPinSpec(cdPin, CdActiveLow));
-                pinKeys.Add(new ResourceKey("pin", cdPin.GpioName));
-                if (Removable)
+                var pins = new List<CValue>(12)
                 {
-                    pinKeys.Add(new ResourceKey("exti-line", $"EXTI{cdPin.Line}"));
+                    BuildCkPinSpec(),
+                    BuildBusPinSpec(Cmd, Instance.Name + "_CMD"),
+                };
+                var pinKeys = new List<ResourceKey>(12)
+                {
+                    new("pin", Ck.GpioName),
+                    new("pin", Cmd.GpioName),
+                };
+
+                for (int i = 0; i < Data.Count; i++)
+                {
+                    var dp = Data[i];
+                    pins.Add(BuildBusPinSpec(dp, $"{Instance.Name}_D{i}"));
+                    pinKeys.Add(new ResourceKey("pin", dp.GpioName));
                 }
-            }
 
-            if (Wp is { } wpPin)
-            {
-                pins.Add(BuildDetectPinSpec(wpPin, WpActiveLow));
-                pinKeys.Add(new ResourceKey("pin", wpPin.GpioName));
-            }
+                if (Cd is { } cdPin)
+                {
+                    pins.Add(BuildDetectPinSpec(cdPin, CdActiveLow));
+                    pinKeys.Add(new ResourceKey("pin", cdPin.GpioName));
+                    if (Removable)
+                    {
+                        pinKeys.Add(new ResourceKey("exti-line", $"EXTI{cdPin.Line}"));
+                    }
+                }
 
-            var pinCfg = Stm32H7Providers.BuildGpioConfig(pins);
-            yield return new ResourceUse(Stm32H7Providers.Gpio, pinCfg, pinKeys);
+                if (Wp is { } wpPin)
+                {
+                    pins.Add(BuildDetectPinSpec(wpPin, WpActiveLow));
+                    pinKeys.Add(new ResourceKey("pin", wpPin.GpioName));
+                }
+
+                var pinCfg = Stm32H7Providers.BuildGpioConfig(pins);
+                yield return new ResourceUse(Stm32H7Providers.Gpio, pinCfg, pinKeys);
+            }
 
             if (Transport != TransportMode.Poll)
             {
@@ -260,6 +198,7 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         uint fwSdmmcHz = plan.SdmmcKernelHz(Instance);
         if (fwSdmmcHz == 0u)
         {
@@ -267,7 +206,7 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                 $"SDMMC '{Name}' ({Instance.Name}) requires an enabled firmware SDMMC kernel clock (SdmmcSource = Pll1Q or Pll2R), got 0 Hz.");
             return;
         }
-        uint devSdmmcHz = Clock.HasZeroDivider() ? fwSdmmcHz : Clock.Plan.SdmmcKernelHz(Instance);
+        uint devSdmmcHz = clk.HasZeroDivider() ? fwSdmmcHz : clk.SdmmcKernelHz(Instance);
         if (devSdmmcHz != fwSdmmcHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -290,6 +229,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
@@ -304,38 +245,29 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                 $"SDMMC peripheral '{Instance.Name}' is not routable on '{Part.Part}'.");
         }
 
-        switch (BusWidth)
+        if (Ck is null || Cmd is null)
         {
-            case SdmmcBusWidth.Width1Bit:
-                if (D1 is not null || D2 is not null || D3 is not null ||
-                    D4 is not null || D5 is not null || D6 is not null || D7 is not null)
-                {
-                    ctx.Error(Source, "OSCFG_TOPOLOGY",
-                        $"SDMMC slot '{Name}' is configured as 1-bit and must not specify D1..D7 pins.");
-                }
-                break;
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                $"SDMMC slot '{Name}' requires non-null Ck and Cmd pins.");
+        }
 
-            case SdmmcBusWidth.Width4Bit:
-                if (D1 is null || D2 is null || D3 is null)
-                {
-                    ctx.Error(Source, "OSCFG_TOPOLOGY",
-                        $"SDMMC slot '{Name}' is configured as 4-bit and requires D1, D2, and D3 pins.");
-                }
-                if (D4 is not null || D5 is not null || D6 is not null || D7 is not null)
-                {
-                    ctx.Error(Source, "OSCFG_TOPOLOGY",
-                        $"SDMMC slot '{Name}' is configured as 4-bit and must not specify D4..D7 pins.");
-                }
-                break;
+        bool validDataList = Data is { Count: 1 or 4 or 8 } && Data.All(static p => p is not null);
+        if (!validDataList)
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                $"SDMMC slot '{Name}' Data pin list must contain 1, 4, or 8 non-null pins (got {Data?.Count ?? 0}).");
+        }
 
-            case SdmmcBusWidth.Width8Bit:
-                if (D1 is null || D2 is null || D3 is null ||
-                    D4 is null || D5 is null || D6 is null || D7 is null)
-                {
-                    ctx.Error(Source, "OSCFG_TOPOLOGY",
-                        $"SDMMC slot '{Name}' is configured as 8-bit and requires all D0..D7 pins.");
-                }
-                break;
+        if (CardDetect is { Pin: null })
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                $"SDMMC slot '{Name}' CardDetect signal must not have a null pin.");
+        }
+
+        if (WriteProtect is { Pin: null })
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT",
+                $"SDMMC slot '{Name}' WriteProtect signal must not have a null pin.");
         }
 
         var seenGpioLines = new HashSet<string>(StringComparer.Ordinal);
@@ -384,25 +316,18 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
         ValidateAfBusPin(Ck, "_CK");
         ValidateAfBusPin(Cmd, "_CMD");
-        ValidateAfBusPin(D0, "_D0");
-        if (BusWidth is SdmmcBusWidth.Width4Bit or SdmmcBusWidth.Width8Bit)
+        if (validDataList && Data is not null)
         {
-            ValidateAfBusPin(D1, "_D1");
-            ValidateAfBusPin(D2, "_D2");
-            ValidateAfBusPin(D3, "_D3");
-        }
-        if (BusWidth == SdmmcBusWidth.Width8Bit)
-        {
-            ValidateAfBusPin(D4, "_D4");
-            ValidateAfBusPin(D5, "_D5");
-            ValidateAfBusPin(D6, "_D6");
-            ValidateAfBusPin(D7, "_D7");
+            for (int i = 0; i < Data.Count; i++)
+            {
+                ValidateAfBusPin(Data[i], $"_D{i}");
+            }
         }
 
         if (Cd is { } cdPin)
@@ -437,7 +362,7 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                 $"SDMMC slot '{Name}' ({Instance.Name}) NVIC priority ({IrqPriority}) must be within kernel-safe range 8..15.");
         }
 
-        if (Clock.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"SDMMC slot '{Name}' cannot compute kernel frequency because the clock plan contains a zero divider.");
@@ -446,8 +371,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         {
             try
             {
-                Clock.Plan.Validate();
-                uint kernelHz = Clock.Plan.SdmmcKernelHz(Instance);
+                clockPlan.Validate();
+                uint kernelHz = clockPlan.SdmmcKernelHz(Instance);
                 if (kernelHz == 0u)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -475,7 +400,7 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
     }
@@ -521,201 +446,6 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             return 0u;
         }
     }
-}
-
-public static class Stm32H7Sdmmc
-{
-    public static Stm32H7SdmmcNode Create1Bit(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        SDMMCPeripheral instance,
-        ChipPin ck,
-        ChipPin cmd,
-        ChipPin d0,
-        uint maxHz = SdmmcSlotNodeBase.MaxSd3v3HighSpeedHz,
-        SdmmcMediaPolicy media = SdmmcMediaPolicy.Auto,
-        bool removable = true,
-        ChipPin? cd = null,
-        bool cdActiveLow = true,
-        ChipPin? wp = null,
-        bool wpActiveLow = false,
-        TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
-        string? bounceMemoryDomain = null,
-        string? vfsPath = null,
-        PinPull busPull = PinPull.Up,
-        PinSpeed pinSpeed = PinSpeed.VeryHigh,
-        byte irqPriority = 8,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            ck: ck,
-            cmd: cmd,
-            d0: d0,
-            maxHz: maxHz,
-            busWidth: SdmmcBusWidth.Width1Bit,
-            media: media,
-            removable: removable,
-            cd: cd,
-            cdActiveLow: cdActiveLow,
-            wp: wp,
-            wpActiveLow: wpActiveLow,
-            transport: transport,
-            bounceSectors: bounceSectors,
-            bounceMemoryDomain: bounceMemoryDomain,
-            vfsPath: vfsPath,
-            busPull: busPull,
-            pinSpeed: pinSpeed,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-
-    public static Stm32H7SdmmcNode Create4Bit(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        SDMMCPeripheral instance,
-        ChipPin ck,
-        ChipPin cmd,
-        ChipPin d0,
-        ChipPin d1,
-        ChipPin d2,
-        ChipPin d3,
-        uint maxHz = SdmmcSlotNodeBase.MaxSd3v3HighSpeedHz,
-        SdmmcMediaPolicy media = SdmmcMediaPolicy.Auto,
-        bool removable = true,
-        ChipPin? cd = null,
-        bool cdActiveLow = true,
-        ChipPin? wp = null,
-        bool wpActiveLow = false,
-        TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
-        string? bounceMemoryDomain = null,
-        string? vfsPath = null,
-        PinPull busPull = PinPull.Up,
-        PinSpeed pinSpeed = PinSpeed.VeryHigh,
-        byte irqPriority = 8,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "")
-    {
-        ArgumentNullException.ThrowIfNull(d1);
-        ArgumentNullException.ThrowIfNull(d2);
-        ArgumentNullException.ThrowIfNull(d3);
-
-        return new(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            ck: ck,
-            cmd: cmd,
-            d0: d0,
-            d1: d1,
-            d2: d2,
-            d3: d3,
-            maxHz: maxHz,
-            busWidth: SdmmcBusWidth.Width4Bit,
-            media: media,
-            removable: removable,
-            cd: cd,
-            cdActiveLow: cdActiveLow,
-            wp: wp,
-            wpActiveLow: wpActiveLow,
-            transport: transport,
-            bounceSectors: bounceSectors,
-            bounceMemoryDomain: bounceMemoryDomain,
-            vfsPath: vfsPath,
-            busPull: busPull,
-            pinSpeed: pinSpeed,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-    }
-
-    public static Stm32H7SdmmcNode Create8Bit(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        SDMMCPeripheral instance,
-        ChipPin ck,
-        ChipPin cmd,
-        ChipPin d0,
-        ChipPin d1,
-        ChipPin d2,
-        ChipPin d3,
-        ChipPin d4,
-        ChipPin d5,
-        ChipPin d6,
-        ChipPin d7,
-        uint maxHz = SdmmcSlotNodeBase.MaxEmmc3v3HighSpeedHz,
-        SdmmcMediaPolicy media = SdmmcMediaPolicy.EmmcOnly,
-        bool removable = false,
-        ChipPin? cd = null,
-        bool cdActiveLow = true,
-        ChipPin? wp = null,
-        bool wpActiveLow = false,
-        TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
-        string? bounceMemoryDomain = null,
-        string? vfsPath = null,
-        PinPull busPull = PinPull.Up,
-        PinSpeed pinSpeed = PinSpeed.VeryHigh,
-        byte irqPriority = 8,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "")
-    {
-        ArgumentNullException.ThrowIfNull(d1);
-        ArgumentNullException.ThrowIfNull(d2);
-        ArgumentNullException.ThrowIfNull(d3);
-        ArgumentNullException.ThrowIfNull(d4);
-        ArgumentNullException.ThrowIfNull(d5);
-        ArgumentNullException.ThrowIfNull(d6);
-        ArgumentNullException.ThrowIfNull(d7);
-
-        return new(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            ck: ck,
-            cmd: cmd,
-            d0: d0,
-            d1: d1,
-            d2: d2,
-            d3: d3,
-            d4: d4,
-            d5: d5,
-            d6: d6,
-            d7: d7,
-            maxHz: maxHz,
-            busWidth: SdmmcBusWidth.Width8Bit,
-            media: media,
-            removable: removable,
-            cd: cd,
-            cdActiveLow: cdActiveLow,
-            wp: wp,
-            wpActiveLow: wpActiveLow,
-            transport: transport,
-            bounceSectors: bounceSectors,
-            bounceMemoryDomain: bounceMemoryDomain,
-            vfsPath: vfsPath,
-            busPull: busPull,
-            pinSpeed: pinSpeed,
-            irqPriority: irqPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
-    }
 
     public static DriverSupport Support(
         uint maxDevices = 1,
@@ -724,7 +454,7 @@ public static class Stm32H7Sdmmc
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         SdmmcSlotNodeBase.Support(
-            Stm32H7SdmmcNode.DriverRef,
+            DriverRef,
             maxDevices,
             transport,
             bounceSectors,

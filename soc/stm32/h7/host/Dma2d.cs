@@ -4,7 +4,7 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed class Stm32H7Dma2dNode : Gfx2dNodeBase
+public sealed record Dma2d : Gfx2dNodeBase
 {
     public const byte MinNvicPriority = 8;
     public const byte MaxNvicPriority = 15;
@@ -36,39 +36,37 @@ public sealed class Stm32H7Dma2dNode : Gfx2dNodeBase
         SupportedMasterMask: 1UL << (int)PartSelection.Dma2dMasterId,
         PrivStateType: new CType("stm32h7_dma2d_priv_storage", Dma2dHeader));
 
-    public PartSelection Part { get; }
-    public DMA2DPeripheral Instance { get; }
-    public byte DeadTimeCycles { get; }
-    public byte NvicPriority { get; }
-
-    public Stm32H7Dma2dNode(
+    public Dma2d(
         string name,
-        PartSelection part,
         DMA2DPeripheral instance,
-        byte deadTimeCycles = 0,
-        byte nvicPriority = DefaultNvicPriority,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name: name,
-            parent: null,
-            flags: 0u,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        ArgumentNullException.ThrowIfNull(part);
         ArgumentNullException.ThrowIfNull(instance);
-
-        Part = part;
         Instance = instance;
-        DeadTimeCycles = deadTimeCycles;
-        NvicPriority = nvicPriority;
     }
 
+    public DMA2DPeripheral Instance { get; init; }
+    public byte DeadTimeCycles { get; init; } = 0;
+    public byte NvicPriority { get; init; } = DefaultNvicPriority;
+
+    private PartSelection? BoundPart { get; init; }
+    public PartSelection Part => BoundPart ?? Instance.Part;
+
     public override DriverRef Driver => DriverRef;
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (Dma2d)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        return clone with { BoundPart = part };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override IEnumerable<ResourceUse> Resources
     {
@@ -132,7 +130,7 @@ public sealed class Stm32H7Dma2dNode : Gfx2dNodeBase
                 $"DMA2D peripheral '{Instance.Name}' is not routable on '{Part.Part}'.");
         }
 
-        ctx.Claim(new ResourceKey("peripheral", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
+        ctx.Claim(new ResourceKey("dma2d", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
 
         if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
         {
@@ -140,32 +138,10 @@ public sealed class Stm32H7Dma2dNode : Gfx2dNodeBase
                 $"DMA2D '{Name}' nvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
         }
     }
-}
-
-public static class Stm32H7Dma2d
-{
-    public static Stm32H7Dma2dNode Create(
-        string name,
-        PartSelection chip,
-        DMA2DPeripheral instance,
-        byte deadTimeCycles = 0,
-        byte nvicPriority = Stm32H7Dma2dNode.DefaultNvicPriority,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: chip,
-            instance: instance,
-            deadTimeCycles: deadTimeCycles,
-            nvicPriority: nvicPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
 
     public static DriverSupport Support(
         uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        Gfx2dFamily.Support(Stm32H7Dma2dNode.DriverRef, maxDevices, file: file, member: member);
+        Gfx2dFamily.Support(DriverRef, maxDevices, file: file, member: member);
 }

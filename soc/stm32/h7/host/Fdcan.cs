@@ -5,7 +5,7 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
+public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
 {
     public const uint MaxMessageRamWords = 2559u; // 2560 - 1 guard for ST HAL L6161 off-by-one bug
     public const ushort DefaultStdFilters = 32;
@@ -70,111 +70,92 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         SupportsDma: false,
         PrivStateType: new CType("stm32h7_fdcan_priv_storage", FdcanHeader));
 
-    private ushort compiledMessageRamOffset;
-    private ushort compiledMessageRamWords;
+    // Self-tagged tuple prevents stale layout carryover across record 'with' clones without hand-written copy ctors.
+    private (Fdcan Owner, ushort Offset, ushort Words)? compiledMessageRam;
     private StorageRequest? stdFilterShadowStorage;
     private StorageRequest? extFilterShadowStorage;
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter ClockPlan { get; }
-    public FDCANPeripheral Instance { get; }
-    public ChipPin Tx { get; }
-    public ChipPin Rx { get; }
-    public uint NominalSamplePointPermille { get; }
-    public uint DataSamplePointPermille { get; }
-    public byte HwRxFifo0Depth { get; }
-    public byte HwTxFifoDepth { get; }
-    public bool IsoMode { get; }
-    public bool AutoRetransmit { get; }
-    public byte NvicPriority { get; }
-
-    public ushort MessageRamOffset => compiledMessageRamOffset;
-    public ushort MessageRamWords => compiledMessageRamWords != 0 ? compiledMessageRamWords : ComputeMessageRamWords();
-
-    public Stm32H7FdcanNode(
+    public Fdcan(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         FDCANPeripheral instance,
-        ChipPin tx,
-        ChipPin rx,
-        uint nominalBps = 500_000,
-        uint? dataBps = null,
-        uint nominalSamplePointPermille = 800,
-        uint dataSamplePointPermille = 750,
-        byte maxPayloadBytes = 64,
-        ushort stdFilters = DefaultStdFilters,
-        ushort extFilters = DefaultExtFilters,
-        byte hwRxFifo0Depth = 32,
-        byte hwTxFifoDepth = 16,
-        ushort swRxRingFrames = CanFamily.DefaultSwRxRingFrames,
-        CanMode mode = CanMode.Normal,
-        CanTxMode txMode = CanTxMode.Fifo,
-        bool isoMode = true,
-        bool autoRetransmit = true,
-        bool? fdEnabled = null,
-        bool? brsEnabled = null,
-        TransportMode transport = TransportMode.Irq,
-        byte nvicPriority = 8,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name: name,
-            nominalBps: nominalBps,
-            dataBps: dataBps ?? nominalBps,
-            stdFilterCapacity: stdFilters,
-            extFilterCapacity: extFilters,
-            swRxRingFrames: swRxRingFrames,
-            maxPayloadBytes: maxPayloadBytes,
-            initialMode: mode,
-            txMode: txMode,
-            fdEnabled: ResolveFdEnabled(fdEnabled, brsEnabled, maxPayloadBytes, nominalBps, dataBps),
-            brsEnabled: ResolveBrsEnabled(fdEnabled, brsEnabled, maxPayloadBytes, nominalBps, dataBps),
-            transport: transport,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(tx);
-        ArgumentNullException.ThrowIfNull(rx);
-
-        Part = part;
-        ClockPlan = clockPlan;
         Instance = instance;
-        Tx = tx;
-        Rx = rx;
-        NominalSamplePointPermille = nominalSamplePointPermille;
-        DataSamplePointPermille = dataSamplePointPermille;
-        HwRxFifo0Depth = hwRxFifo0Depth;
-        HwTxFifoDepth = hwTxFifoDepth;
-        IsoMode = isoMode;
-        AutoRetransmit = autoRetransmit;
-        NvicPriority = nvicPriority;
-        compiledMessageRamWords = ComputeMessageRamWords();
     }
+
+    public FDCANPeripheral Instance { get; init; }
+    public required ChipPin Tx { get; init; }
+    public required ChipPin Rx { get; init; }
+    public CanBitRate BitRate { get; init; } = CanBitRate.Fd(500_000);
+    public byte HwRxFifo0Depth { get; init; } = 32;
+    public byte HwTxFifoDepth { get; init; } = 16;
+    public bool IsoMode { get; init; } = true;
+    public bool AutoRetransmit { get; init; } = true;
+    public PollOrIrq Transfer { get; init; } = Io.Irq;
+    public byte NvicPriority { get; init; } = 8;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+
+    public override uint NominalBps => BitRate?.NominalBps ?? 0u;
+    public override uint DataBps => BitRate?.DataBps ?? 0u;
+    public uint NominalSamplePointPermille => BitRate?.NominalSamplePointPermille ?? 800u;
+    public uint DataSamplePointPermille => BitRate?.DataSamplePointPermille ?? 750u;
+    public override byte MaxPayloadBytes => BitRate?.MaxPayloadBytes ?? 8;
+    public override bool FdEnabled => BitRate?.FdEnabled ?? false;
+    public override bool BrsEnabled => BitRate?.BrsEnabled ?? false;
+    public override TransportMode Transport => Transfer.Mode;
+
+    public ushort EffectiveMessageRamOffset =>
+        compiledMessageRam is { } m && ReferenceEquals(m.Owner, this) ? m.Offset : (ushort)0;
+
+    public ushort EffectiveMessageRamWords =>
+        compiledMessageRam is { } m && ReferenceEquals(m.Owner, this) && m.Words != 0
+            ? m.Words
+            : ComputeMessageRamWords();
+
+    public ushort MessageRamOffset => EffectiveMessageRamOffset;
+    public ushort MessageRamWords => EffectiveMessageRamWords;
 
     public override DriverRef Driver => DriverRef;
 
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (Fdcan)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        var bound = clone with { BoundPart = part, BoundClock = clock };
+        bound.compiledMessageRam = null;
+        return bound;
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
     public uint EffectiveStdFilterShadowBytes =>
-        StdFilterCapacity > 0
-            ? AlignShadowBytes(checked((uint)StdFilterCapacity * StdFilterWordBytes))
+        StdFilters > 0
+            ? AlignShadowBytes(checked((uint)StdFilters * StdFilterWordBytes))
             : 0u;
 
     public uint EffectiveExtFilterShadowBytes =>
-        checked((uint)ExtFilterCapacity * ExtFilterWordBytes);
+        checked((uint)ExtFilters * ExtFilterWordBytes);
 
     private StorageRequest? StdFilterShadowStorage =>
         EffectiveStdFilterShadowBytes > 0u
-            ? (stdFilterShadowStorage ??= new StorageRequest($"{Name}_std_filters", EffectiveStdFilterShadowBytes, FilterShadowAlign, RxRingMemoryDomain))
+            ? StorageRequest.GetOrRebuild(ref stdFilterShadowStorage, $"{Name}_std_filters", EffectiveStdFilterShadowBytes, FilterShadowAlign, RxRingMemoryDomain)
             : null;
 
     private StorageRequest? ExtFilterShadowStorage =>
         EffectiveExtFilterShadowBytes > 0u
-            ? (extFilterShadowStorage ??= new StorageRequest($"{Name}_ext_filters", EffectiveExtFilterShadowBytes, FilterShadowAlign, RxRingMemoryDomain))
+            ? StorageRequest.GetOrRebuild(ref extFilterShadowStorage, $"{Name}_ext_filters", EffectiveExtFilterShadowBytes, FilterShadowAlign, RxRingMemoryDomain)
             : null;
 
     public override IEnumerable<StorageRequest> Storage
@@ -197,8 +178,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
     {
         uint payloadWords = MaxPayloadBytes / 4u;
         uint elemWords = 2u + payloadWords;
-        ulong total = (ulong)StdFilterCapacity * 1UL +
-                      (ulong)ExtFilterCapacity * 2UL +
+        ulong total = (ulong)StdFilters * 1UL +
+                      (ulong)ExtFilters * 2UL +
                       (ulong)HwRxFifo0Depth * elemWords +
                       (ulong)HwTxFifoDepth * elemWords;
         return total > ushort.MaxValue ? ushort.MaxValue : (ushort)total;
@@ -206,8 +187,10 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
 
     internal void SetCompiledMessageRamLayout(uint offsetWords, uint lengthWords)
     {
-        compiledMessageRamOffset = (ushort)Math.Min(offsetWords, ushort.MaxValue);
-        compiledMessageRamWords = (ushort)Math.Min(lengthWords, ushort.MaxValue);
+        compiledMessageRam = (
+            this,
+            (ushort)Math.Min(offsetWords, ushort.MaxValue),
+            (ushort)Math.Min(lengthWords, ushort.MaxValue));
     }
 
     public bool TrySolveTiming(out Stm32H7FdcanBitTimingSolution solution, out string error, out string category)
@@ -216,7 +199,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         error = string.Empty;
         category = "OSCFG_CLOCK_CONFLICT";
 
-        if (ClockPlan.HasZeroDivider())
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+        if (clockPlan.HasZeroDivider())
         {
             error = $"FDCAN '{Name}' cannot solve bit timing because the clock plan contains a zero divider.";
             return false;
@@ -225,11 +209,11 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         uint kerHz;
         try
         {
-            kerHz = ClockPlan.Plan.FdcanKernelHz(Instance);
+            kerHz = clockPlan.FdcanKernelHz(Instance);
         }
         catch (InvalidDataException ex)
         {
-            error = Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message);
+            error = Stm32H7ClockPlan.StripOscfgPrefix(ex.Message);
             return false;
         }
 
@@ -265,18 +249,21 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                 clockCfg,
                 [new ResourceKey("clock-gate", $"{Instance.BusGroupVal}:0x{Instance.BusPeriphVal:X}")]);
 
-            var pinCfg = Stm32H7Providers.BuildGpioConfig(
-            [
-                BuildCanPinSpec(Tx, Instance.Name + "_TX", pull: PinPull.None),
-                BuildCanPinSpec(Rx, Instance.Name + "_RX", pull: PinPull.Up)
-            ]);
-            yield return new ResourceUse(
-                Stm32H7Providers.Gpio,
-                pinCfg,
+            if (Tx is not null && Rx is not null)
+            {
+                var pinCfg = Stm32H7Providers.BuildGpioConfig(
                 [
-                    new ResourceKey("pin", Tx.GpioName),
-                    new ResourceKey("pin", Rx.GpioName)
+                    BuildCanPinSpec(Tx, Instance.Name + "_TX", pull: PinPull.None),
+                    BuildCanPinSpec(Rx, Instance.Name + "_RX", pull: PinPull.Up)
                 ]);
+                yield return new ResourceUse(
+                    Stm32H7Providers.Gpio,
+                    pinCfg,
+                    [
+                        new ResourceKey("pin", Tx.GpioName),
+                        new ResourceKey("pin", Rx.GpioName)
+                    ]);
+            }
 
             if (Transport != TransportMode.Poll)
             {
@@ -299,7 +286,7 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
     {
         get
         {
-            Stm32H7FdcanBitTimingSolution timing = TrySolveTiming(out var solved, out _, out _)
+            Stm32H7FdcanBitTimingSolution timing = BoundClock is not null && TrySolveTiming(out var solved, out _, out _)
                 ? solved
                 : new Stm32H7FdcanBitTimingSolution(1, 127, 32, 32, NominalBps, 0.0, 800, 1, 11, 4, 4, DataBps, 0.0, 750, false, 0, 0);
 
@@ -327,8 +314,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                     new CField("frame_format", frameFormatIdent),
                     new CField("tx_fifo_queue_mode", txModeIdent),
                     new CField("elmt_size_code", elmtSizeIdent),
-                    new CField("msg_ram_offset", new CInt(compiledMessageRamOffset, CIntKind.U16)),
-                    new CField("msg_ram_words", new CInt(MessageRamWords, CIntKind.U16)),
+                    new CField("msg_ram_offset", new CInt(EffectiveMessageRamOffset, CIntKind.U16)),
+                    new CField("msg_ram_words", new CInt(EffectiveMessageRamWords, CIntKind.U16)),
                     new CField("nominal_prescaler", new CInt(timing.NominalPrescaler, CIntKind.U16)),
                     new CField("nominal_tseg1", new CInt(timing.NominalTimeSeg1, CIntKind.U16)),
                     new CField("nominal_tseg2", new CInt(timing.NominalTimeSeg2, CIntKind.U16)),
@@ -339,8 +326,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                     new CField("data_sjw", new CInt(timing.DataSyncJumpWidth, CIntKind.U8)),
                     new CField("tdc_offset", new CInt(timing.TdcOffset, CIntKind.U8)),
                     new CField("tdc_filter", new CInt(timing.TdcFilter, CIntKind.U8)),
-                    new CField("std_filters", new CInt(Math.Min(StdFilterCapacity, (ushort)byte.MaxValue), CIntKind.U8)),
-                    new CField("ext_filters", new CInt(Math.Min(ExtFilterCapacity, (ushort)byte.MaxValue), CIntKind.U8)),
+                    new CField("std_filters", new CInt(Math.Min(StdFilters, (ushort)byte.MaxValue), CIntKind.U8)),
+                    new CField("ext_filters", new CInt(Math.Min(ExtFilters, (ushort)byte.MaxValue), CIntKind.U8)),
                     new CField("hw_rx_fifo0_depth", new CInt(HwRxFifo0Depth, CIntKind.U8)),
                     new CField("hw_tx_fifo_depth", new CInt(HwTxFifoDepth, CIntKind.U8)),
                     new CField("max_payload_bytes", new CInt(MaxPayloadBytes, CIntKind.U8)),
@@ -357,6 +344,7 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         uint fwKerHz = plan.FdcanKernelHz(Instance);
         if (plan.FdcanSource == FdcanClockSource.None || fwKerHz == 0u)
         {
@@ -373,14 +361,14 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
             return;
         }
 
-        if (ClockPlan.Plan.FdcanSource != plan.FdcanSource)
+        if (clk.FdcanSource != plan.FdcanSource)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                $"FDCAN '{Name}' ({Instance.Name}) selects FdcanSource={ClockPlan.Plan.FdcanSource}, conflicting with firmware FdcanSource={plan.FdcanSource} compiled from main board.");
+                $"FDCAN '{Name}' ({Instance.Name}) selects FdcanSource={clk.FdcanSource}, conflicting with firmware FdcanSource={plan.FdcanSource} compiled from main board.");
             return;
         }
 
-        uint devKerHz = ClockPlan.HasZeroDivider() ? fwKerHz : ClockPlan.Plan.FdcanKernelHz(Instance);
+        uint devKerHz = clk.HasZeroDivider() ? fwKerHz : clk.FdcanKernelHz(Instance);
         if (devKerHz != fwKerHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -422,6 +410,15 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+
+        if (BitRate is null)
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"FDCAN '{Name}' requires a non-null CanBitRate.");
+        }
+
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
@@ -437,6 +434,12 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         }
 
         ctx.Claim(new ResourceKey("can", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
+
+        if (Tx is null || Rx is null)
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", $"FDCAN '{Name}' requires non-null Tx and Rx pins.");
+            return;
+        }
 
         if (Tx.GpioName == Rx.GpioName)
         {
@@ -470,20 +473,20 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
-        if (StdFilterCapacity > MaxStdFilters)
+        if (StdFilters > MaxStdFilters)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"FDCAN '{Name}' stdFilters ({StdFilterCapacity}) exceeds STM32H7 hardware limit ({MaxStdFilters}).");
+                $"FDCAN '{Name}' stdFilters ({StdFilters}) exceeds STM32H7 hardware limit ({MaxStdFilters}).");
         }
 
-        if (ExtFilterCapacity > MaxExtFilters)
+        if (ExtFilters > MaxExtFilters)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"FDCAN '{Name}' extFilters ({ExtFilterCapacity}) exceeds STM32H7 hardware limit ({MaxExtFilters}).");
+                $"FDCAN '{Name}' extFilters ({ExtFilters}) exceeds STM32H7 hardware limit ({MaxExtFilters}).");
         }
 
         if (HwRxFifo0Depth is 0 or > MaxHwRxFifo0Depth)
@@ -504,7 +507,7 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                 $"FDCAN '{Name}' NVIC priority ({NvicPriority}) must be within kernel-safe range 8..15.");
         }
 
-        if (ClockPlan.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"FDCAN '{Name}' ({Instance.Name}) cannot solve bit timing because the clock plan contains a zero divider.");
@@ -514,16 +517,16 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         uint kerHz;
         try
         {
-            ClockPlan.Plan.Validate();
-            kerHz = ClockPlan.Plan.FdcanKernelHz(Instance);
+            clockPlan.Validate();
+            kerHz = clockPlan.FdcanKernelHz(Instance);
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             return;
         }
 
-        if (ClockPlan.Plan.FdcanSource == FdcanClockSource.None || kerHz == 0u)
+        if (clockPlan.FdcanSource == FdcanClockSource.None || kerHz == 0u)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"FDCAN '{Name}' ({Instance.Name}) requires ClockPlan.FdcanSource != FdcanClockSource.None (e.g., Pll2Q = 80 MHz).");
@@ -532,12 +535,12 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
 
         ctx.CheckConsistentValue(
             new ResourceKey("clock-mux", "Fdcan"),
-            ClockPlan.Plan.FdcanSource.ToString(),
+            clockPlan.FdcanSource.ToString(),
             Source,
             ownerLabel: $"FDCAN '{Name}'",
             conflictCategory: "OSCFG_CLOCK_CONFLICT");
 
-        if (!Stm32H7FdcanBitTimingSolver.TrySolve(
+        if (BitRate is not null && !Stm32H7FdcanBitTimingSolver.TrySolve(
                 kerHz,
                 NominalBps,
                 DataBps,
@@ -560,7 +563,7 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(ctx);
 
         var nodes = platform.Devices
-            .OfType<Stm32H7FdcanNode>()
+            .OfType<Fdcan>()
             .OrderBy(static n => n.Instance.InstanceNumber)
             .ThenBy(static n => n.Name, StringComparer.Ordinal)
             .ToArray();
@@ -586,33 +589,6 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                 "OSCFG_MEMORY_BUDGET",
                 $"STM32H7 FDCAN shared Message RAM total ({offset} words: {breakdown}) exceeds {MaxMessageRamWords}-word limit (10 KB minus 1-word ST HAL guard).");
         }
-    }
-
-    private static bool ResolveFdEnabled(
-        bool? fdEnabled,
-        bool? brsEnabled,
-        byte maxPayloadBytes,
-        uint nominalBps,
-        uint? dataBps)
-    {
-        if (fdEnabled.HasValue)
-            return fdEnabled.Value;
-        if (brsEnabled == true)
-            return true;
-        return maxPayloadBytes > 8 || (dataBps.HasValue && dataBps.Value != nominalBps);
-    }
-
-    private static bool ResolveBrsEnabled(
-        bool? fdEnabled,
-        bool? brsEnabled,
-        byte maxPayloadBytes,
-        uint nominalBps,
-        uint? dataBps)
-    {
-        if (brsEnabled.HasValue)
-            return brsEnabled.Value;
-        bool fd = ResolveFdEnabled(fdEnabled, brsEnabled, maxPayloadBytes, nominalBps, dataBps);
-        return fd && dataBps.HasValue && dataBps.Value != nominalBps;
     }
 
     private static CIdent MapDataFieldSize(byte payloadBytes) => payloadBytes switch
@@ -646,69 +622,9 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
             speed: PinSpeed.VeryHigh, // 5 Mbps CAN-FD signal integrity
             initialHigh: true);
     }
-}
-
-public static class Stm32H7Fdcan
-{
-    public static Stm32H7FdcanNode Create(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        FDCANPeripheral instance,
-        ChipPin tx,
-        ChipPin rx,
-        uint nominalBps = 500_000,
-        uint? dataBps = null,
-        uint nominalSamplePointPermille = 800,
-        uint dataSamplePointPermille = 750,
-        byte maxPayloadBytes = 64,
-        ushort stdFilters = Stm32H7FdcanNode.DefaultStdFilters,
-        ushort extFilters = Stm32H7FdcanNode.DefaultExtFilters,
-        byte hwRxFifo0Depth = 32,
-        byte hwTxFifoDepth = 16,
-        ushort swRxRingFrames = CanFamily.DefaultSwRxRingFrames,
-        CanMode mode = CanMode.Normal,
-        CanTxMode txMode = CanTxMode.Fifo,
-        bool isoMode = true,
-        bool autoRetransmit = true,
-        bool? fdEnabled = null,
-        bool? brsEnabled = null,
-        TransportMode transport = TransportMode.Irq,
-        byte nvicPriority = 8,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name: name,
-            part: part,
-            clockPlan: clockPlan,
-            instance: instance,
-            tx: tx,
-            rx: rx,
-            nominalBps: nominalBps,
-            dataBps: dataBps,
-            nominalSamplePointPermille: nominalSamplePointPermille,
-            dataSamplePointPermille: dataSamplePointPermille,
-            maxPayloadBytes: maxPayloadBytes,
-            stdFilters: stdFilters,
-            extFilters: extFilters,
-            hwRxFifo0Depth: hwRxFifo0Depth,
-            hwTxFifoDepth: hwTxFifoDepth,
-            swRxRingFrames: swRxRingFrames,
-            mode: mode,
-            txMode: txMode,
-            isoMode: isoMode,
-            autoRetransmit: autoRetransmit,
-            fdEnabled: fdEnabled,
-            brsEnabled: brsEnabled,
-            transport: transport,
-            nvicPriority: nvicPriority,
-            source: source,
-            callerFile: callerFile,
-            callerMember: callerMember);
 
     public static DriverSupport Support(
-        int maxDevices = 1,
+        uint maxDevices = 1,
         uint? swRxRingFrames = null,
         TransportMode transport = TransportMode.Irq,
         uint? stdFilters = null,
@@ -716,27 +632,27 @@ public static class Stm32H7Fdcan
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
-        if (maxDevices <= 0)
+        if (maxDevices == 0u)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(maxDevices),
                 "FDCAN DriverSupport maxDevices must be greater than 0.");
         }
 
-        uint baseFrames = swRxRingFrames ?? checked((uint)maxDevices * CanFamily.DefaultSwRxRingFrames);
-        uint effStd = stdFilters ?? checked((uint)maxDevices * Stm32H7FdcanNode.DefaultStdFilters);
-        uint effExt = extFilters ?? checked((uint)maxDevices * Stm32H7FdcanNode.DefaultExtFilters);
-        uint maxOdd = Math.Min(effStd, (uint)maxDevices);
+        uint baseFrames = swRxRingFrames ?? checked(maxDevices * CanFamily.DefaultSwRxRingFrames);
+        uint effStd = stdFilters ?? checked(maxDevices * DefaultStdFilters);
+        uint effExt = extFilters ?? checked(maxDevices * DefaultExtFilters);
+        uint maxOdd = Math.Min(effStd, maxDevices);
         if (((maxOdd ^ effStd) & 1u) != 0u)
             maxOdd--;
         uint shadowBytes = checked(
-            (effStd + maxOdd) * Stm32H7FdcanNode.StdFilterWordBytes +
-            effExt * Stm32H7FdcanNode.ExtFilterWordBytes);
+            (effStd + maxOdd) * StdFilterWordBytes +
+            effExt * ExtFilterWordBytes);
         uint extraFrames = shadowBytes == 0u
             ? 0u
             : checked((shadowBytes + CanFamily.FrameBytes - 1u) / CanFamily.FrameBytes);
         return CanFamily.Support(
-            Stm32H7FdcanNode.DriverRef,
+            DriverRef,
             maxDevices,
             checked(baseFrames + extraFrames),
             transport,

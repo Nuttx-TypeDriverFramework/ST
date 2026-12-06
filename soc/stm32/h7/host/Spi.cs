@@ -9,7 +9,7 @@ public readonly record struct SpiNvic(byte Spi = 8, byte RxDma = 8, byte TxDma =
     public SpiNvic() : this(8, 8, 8) { }
 }
 
-public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
+public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsumer
 {
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string SpiHeader = "<arch/chip/stm32h7_spi.h>";
@@ -34,72 +34,40 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
                              (1UL << (int)PartSelection.BdmaMasterId),
         PrivStateType: new CType("stm32h7_spi_priv_storage", SpiHeader));
 
-    public PartSelection Part { get; }
-    public Stm32H7ClockPlanAdapter ClockPlan { get; }
-    public SPIPeripheral Instance { get; }
-    public ChipPin Sck { get; }
-    public ChipPin Miso { get; }
-    public ChipPin Mosi { get; }
-    public ChipDmaStream? RxDma { get; }
-    public ChipDmaStream? TxDma { get; }
-    public PinPull PinPull { get; }
-    public PinSpeed PinSpeed { get; }
-    public Stm32H7DmaPriority RxDmaPriority { get; }
-    public Stm32H7DmaPriority TxDmaPriority { get; }
-    public SpiNvic Nvic { get; }
-
-    public Stm32H7SpiNode(
+    public Spi(
         string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
         SPIPeripheral instance,
-        ChipPin sck,
-        ChipPin miso,
-        ChipPin mosi,
-        uint maxHz = 20_000_000,
-        TransportMode transport = TransportMode.Irq,
-        ChipDmaStream? rxDma = null,
-        ChipDmaStream? txDma = null,
-        uint maxSessions = 8,
-        PinPull pinPull = PinPull.None,
-        PinSpeed pinSpeed = PinSpeed.VeryHigh,
-        Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
-        Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
-        SpiNvic? nvic = null,
-        SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name,
-            maxHz,
-            transport,
-            maxSessions,
-            source,
-            callerFile,
-            callerMember)
+        : base(name, null, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(part);
-        ArgumentNullException.ThrowIfNull(clockPlan);
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentNullException.ThrowIfNull(sck);
-        ArgumentNullException.ThrowIfNull(miso);
-        ArgumentNullException.ThrowIfNull(mosi);
-
-        Part = part;
-        ClockPlan = clockPlan;
         Instance = instance;
-        Sck = sck;
-        Miso = miso;
-        Mosi = mosi;
-        RxDma = rxDma;
-        TxDma = txDma;
-        PinPull = pinPull;
-        PinSpeed = pinSpeed;
-        RxDmaPriority = rxDmaPriority;
-        TxDmaPriority = txDmaPriority;
-        Nvic = nvic ?? new SpiNvic(8, 8, 8);
     }
 
+    public SPIPeripheral Instance { get; init; }
+    public required ChipPin Sck { get; init; }
+    public required ChipPin Miso { get; init; }
+    public required ChipPin Mosi { get; init; }
+    public DuplexIo<ChipDmaStream> Transfer { get; init; } = Io.Irq;
+    public PinPull PinPull { get; init; } = PinPull.None;
+    public PinSpeed PinSpeed { get; init; } = PinSpeed.VeryHigh;
+    public Stm32H7DmaPriority RxDmaPriority { get; init; } = Stm32H7DmaPriority.Medium;
+    public Stm32H7DmaPriority TxDmaPriority { get; init; } = Stm32H7DmaPriority.Medium;
+    public SpiNvic Nvic { get; init; } = new(8, 8, 8);
+    public IReadOnlyList<ISpiDeviceNode> Devices { get; init; } = [];
+
+    IEnumerable<IDeviceNode> IHasChildDevices.ChildDevices => Devices;
+
+    private PartSelection? BoundPart { get; init; }
+    private Stm32H7ClockPlan? BoundClock { get; init; }
+
+    public PartSelection Part => BoundPart ?? Instance.Part;
+    public bool IsBound => BoundClock is not null;
+    public ChipDmaStream? RxDma => Transfer.Rx;
+    public ChipDmaStream? TxDma => Transfer.Tx;
+
+    public override TransportMode Transport => Transfer.Mode;
     protected override IChip Chip => Part;
     protected override uint? TxDmaMasterId => Transport == TransportMode.Dma ? TxDma?.Controller.MasterId : null;
     protected override uint? RxDmaMasterId => Transport == TransportMode.Dma ? RxDma?.Controller.MasterId : null;
@@ -108,6 +76,19 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
     protected override uint TxDmaMaxStepBytes => 32768u;
     protected override uint RxDmaMaxStepBytes => 32768u;
     public override DriverRef Driver => DriverRef;
+
+    public override IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = (Spi)base.Bind(ctx);
+        if (ctx.IsRemapOnly)
+            return clone;
+
+        var part = Stm32H7BindHelpers.BindPart(ctx, Source, Name);
+        var clock = Stm32H7BindHelpers.BindClock(ctx, Source, Name);
+        return clone with { BoundPart = part, BoundClock = clock, Devices = [] };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override IEnumerable<ResourceUse> Resources
     {
@@ -128,20 +109,23 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
                     new ResourceKey("clock-gate", $"{Instance.BusGroupVal}:0x{Instance.BusPeriphVal:X}")
                 ]);
 
-            var pinCfg = Stm32H7Providers.BuildGpioConfig(
-            [
-                BuildSpiPinSpec(Sck, Instance.Name + "_SCK"),
-                BuildSpiPinSpec(Miso, Instance.Name + "_MISO"),
-                BuildSpiPinSpec(Mosi, Instance.Name + "_MOSI")
-            ]);
-            yield return new ResourceUse(
-                Stm32H7Providers.Gpio,
-                pinCfg,
+            if (Sck is not null && Miso is not null && Mosi is not null)
+            {
+                var pinCfg = Stm32H7Providers.BuildGpioConfig(
                 [
-                    new ResourceKey("pin", Sck.GpioName),
-                    new ResourceKey("pin", Miso.GpioName),
-                    new ResourceKey("pin", Mosi.GpioName)
+                    BuildSpiPinSpec(Sck, Instance.Name + "_SCK"),
+                    BuildSpiPinSpec(Miso, Instance.Name + "_MISO"),
+                    BuildSpiPinSpec(Mosi, Instance.Name + "_MOSI")
                 ]);
+                yield return new ResourceUse(
+                    Stm32H7Providers.Gpio,
+                    pinCfg,
+                    [
+                        new ResourceKey("pin", Sck.GpioName),
+                        new ResourceKey("pin", Miso.GpioName),
+                        new ResourceKey("pin", Mosi.GpioName)
+                    ]);
+            }
 
             if (Transport != TransportMode.Poll)
             {
@@ -251,6 +235,7 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         uint fwSpiHz = plan.SpiKernelHz(Instance);
         if (fwSpiHz == 0u)
         {
@@ -258,7 +243,7 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
                 $"SPI bus '{Name}' ({Instance.Name}) requires a non-zero firmware SPI kernel clock, got 0 Hz.");
             return;
         }
-        uint devSpiHz = ClockPlan.HasZeroDivider() ? fwSpiHz : ClockPlan.Plan.SpiKernelHz(Instance);
+        uint devSpiHz = clk.HasZeroDivider() ? fwSpiHz : clk.SpiKernelHz(Instance);
         if (devSpiHz != fwSpiHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
@@ -268,12 +253,20 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
 
     public override void Validate(ValidationContext ctx)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         base.Validate(ctx);
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"SPI peripheral '{Instance.Name}' belongs to '{Instance.Part.Part}', expected '{Part.Part}'.");
+        }
+
+        if (Sck is null || Miso is null || Mosi is null)
+        {
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", $"SPI bus '{Name}' requires non-null Sck, Miso, and Mosi pins.");
+            return;
         }
 
         if (Sck.GpioName == Miso.GpioName || Sck.GpioName == Mosi.GpioName || Miso.GpioName == Mosi.GpioName)
@@ -309,7 +302,7 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -374,7 +367,7 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
             }
         }
 
-        if (ClockPlan.HasZeroDivider())
+        if (clockPlan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"SPI bus '{Name}' cannot compute kernel frequency because the clock plan contains a zero divider.");
@@ -383,8 +376,8 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
         {
             try
             {
-                ClockPlan.Plan.Validate();
-                uint kernelHz = ClockPlan.Plan.SpiKernelHz(Instance);
+                clockPlan.Validate();
+                uint kernelHz = clockPlan.SpiKernelHz(Instance);
                 uint maxKernelHz = Instance.Name is "SPI1" or "SPI2" or "SPI3" ? 250_000_000u : 125_000_000u;
                 if (kernelHz == 0u || kernelHz > maxKernelHz)
                 {
@@ -403,7 +396,7 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlanAdapter.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
         }
     }
@@ -436,57 +429,11 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
             pull: PinPull,
             speed: PinSpeed);
     }
-}
-
-public static class Stm32H7Spi
-{
-    public static Stm32H7SpiNode Create(
-        string name,
-        PartSelection part,
-        Stm32H7ClockPlanAdapter clockPlan,
-        SPIPeripheral instance,
-        ChipPin sck,
-        ChipPin miso,
-        ChipPin mosi,
-        uint maxHz = 20_000_000,
-        TransportMode transport = TransportMode.Irq,
-        ChipDmaStream? rxDma = null,
-        ChipDmaStream? txDma = null,
-        uint maxSessions = 8,
-        PinPull pinPull = PinPull.None,
-        PinSpeed pinSpeed = PinSpeed.VeryHigh,
-        Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
-        Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
-        SpiNvic? nvic = null,
-        SourceRef? source = null,
-        [CallerFilePath] string callerFile = "",
-        [CallerMemberName] string callerMember = "") =>
-        new(
-            name,
-            part,
-            clockPlan,
-            instance,
-            sck,
-            miso,
-            mosi,
-            maxHz,
-            transport,
-            rxDma,
-            txDma,
-            maxSessions,
-            pinPull,
-            pinSpeed,
-            rxDmaPriority,
-            txDmaPriority,
-            nvic,
-            source,
-            callerFile,
-            callerMember);
 
     public static DriverSupport Support(
         uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        SpiFamily.Support(Stm32H7SpiNode.DriverRef, maxDevices, transport, file, member);
+        SpiFamily.Support(DriverRef, maxDevices, transport, file, member);
 }
