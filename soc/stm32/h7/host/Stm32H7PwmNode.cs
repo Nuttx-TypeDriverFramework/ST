@@ -29,7 +29,7 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
     public Stm32H7TimNode ParentTim { get; }
     public TimChannel Channel { get; }
     public ChipPin Pin { get; }
-    public Stm32H7GpioSpeed Speed { get; }
+    public PinSpeed Speed { get; }
 
     public string ChannelSignal => $"{ParentTim.Instance.Name}_CH{(byte)Channel}";
 
@@ -41,7 +41,7 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
         PwmPolarity polarity = PwmPolarity.ActiveHigh,
         PwmIdleLevel idleLevel = PwmIdleLevel.Low,
         uint initialDutyPpm = 0,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.High,
+        PinSpeed speed = PinSpeed.High,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
@@ -78,8 +78,8 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
                 Pin,
                 alternate: af,
                 mode: Stm32H7GpioPinMode.AlternatePushPull,
-                pullKind: 0, // GPIO_NOPULL
-                speedKind: (int)Speed,
+                pull: PinPull.None,
+                speed: Speed,
                 initialHigh: IdleLevel == PwmIdleLevel.High);
 
             yield return new ResourceUse(
@@ -141,7 +141,7 @@ public sealed class Stm32H7PwmNode : PwmChannelNodeBase
         if (!Enum.IsDefined(Speed))
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"PWM '{Name}' speed ({Speed}) is not a valid Stm32H7GpioSpeed value.");
+                $"PWM '{Name}' speed ({Speed}) is not a valid PinSpeed value.");
         }
 
         if (!ReferenceEquals(Pin.Part, ParentTim.Part))
@@ -191,7 +191,7 @@ public static class Stm32H7Pwm
         PwmPolarity polarity = PwmPolarity.ActiveHigh,
         PwmIdleLevel idleLevel = PwmIdleLevel.Low,
         uint initialDutyPpm = 0,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.High,
+        PinSpeed speed = PinSpeed.High,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>

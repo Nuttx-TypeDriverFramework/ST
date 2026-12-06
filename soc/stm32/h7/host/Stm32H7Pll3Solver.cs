@@ -61,7 +61,8 @@ public static class Stm32H7Pll3Solver
         uint manualPll3N = 0u,
         uint manualPll3P = 0u,
         uint manualPll3Q = 0u,
-        uint manualPll3R = 0u)
+        uint manualPll3R = 0u,
+        bool requireUniformPll3R = false)
     {
         solution = default;
         error = string.Empty;
@@ -104,6 +105,7 @@ public static class Stm32H7Pll3Solver
             return TryValidateManual(
                 pllSourceHz, constraints, maxWideVcoHz, requireUsb48MHz, usbHostMode,
                 manualPll3M, manualPll3N, manualPll3P, manualPll3Q, manualPll3R,
+                requireUniformPll3R,
                 out solution, out error);
         }
 
@@ -168,18 +170,28 @@ public static class Stm32H7Pll3Solver
                 double maxRelErr = 0.0;
                 double sumRelErr = 0.0;
 
-                for (int i = 0; i < constraints.Count; i++)
+                if (requireUniformPll3R && constraints.Count > 1)
                 {
-                    var c = constraints[i];
-                    if (!TryFindBestPanelDivider(vco, c, out uint r, out uint actualHz, out double relErr))
+                    if (!TryFindBestUniformPanelDivider(vco, constraints, scratchDivs, out maxRelErr, out sumRelErr))
                     {
                         allPanelsOk = false;
-                        break;
                     }
+                }
+                else
+                {
+                    for (int i = 0; i < constraints.Count; i++)
+                    {
+                        var c = constraints[i];
+                        if (!TryFindBestPanelDivider(vco, c, out uint r, out uint actualHz, out double relErr))
+                        {
+                            allPanelsOk = false;
+                            break;
+                        }
 
-                    scratchDivs[i] = new Stm32H7Pll3PanelDivider(c.Label, r, actualHz, relErr);
-                    if (relErr > maxRelErr) maxRelErr = relErr;
-                    sumRelErr += relErr;
+                        scratchDivs[i] = new Stm32H7Pll3PanelDivider(c.Label, r, actualHz, relErr);
+                        if (relErr > maxRelErr) maxRelErr = relErr;
+                        sumRelErr += relErr;
+                    }
                 }
 
                 if (!allPanelsOk)
@@ -223,9 +235,18 @@ public static class Stm32H7Pll3Solver
             string panelSummary = string.Join(", ", constraints.Select(c =>
                 string.Create(CultureInfo.InvariantCulture,
                     $"{c.Label}[{c.PclkMinHz / 1e6:F2}..{c.PclkMaxHz / 1e6:F2} MHz, typ {c.PclkTypHz / 1e6:F2} MHz]")));
-            string usbSuffix = requireUsb48MHz ? " + 48 MHz USB PLL3Q" : string.Empty;
-            error = string.Create(CultureInfo.InvariantCulture,
-                $"No shared STM32H7 PLL3 VCO3 satisfies all LTDC pixel clock constraints from {pllSourceHz} Hz source{usbSuffix}: {panelSummary}.");
+            if (requireUniformPll3R && constraints.Count > 1)
+            {
+                string usbTag = requireUsb48MHz ? " while PLL3Q is locked for USB 48 MHz" : string.Empty;
+                error = string.Create(CultureInfo.InvariantCulture,
+                    $"No shared STM32H7 PLL3 VCO3 with a single uniform PLL3R divider satisfies all LTDC panels{usbTag} (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT): {panelSummary}. Use UsbSource=Hsi48 or UsbSource=Pll1Q, or panels sharing a single PLL3R.");
+            }
+            else
+            {
+                string usbSuffix = requireUsb48MHz ? " + 48 MHz USB PLL3Q" : string.Empty;
+                error = string.Create(CultureInfo.InvariantCulture,
+                    $"No shared STM32H7 PLL3 VCO3 satisfies all LTDC pixel clock constraints from {pllSourceHz} Hz source{usbSuffix}: {panelSummary}.");
+            }
             return false;
         }
 
@@ -254,6 +275,7 @@ public static class Stm32H7Pll3Solver
         uint manualP,
         uint manualQ,
         uint manualR,
+        bool requireUniformPll3R,
         out Stm32H7Pll3Solution solution,
         out string error)
     {
@@ -329,35 +351,68 @@ public static class Stm32H7Pll3Solver
         var divs = new Stm32H7Pll3PanelDivider[constraints.Count];
         double maxRelErr = 0.0;
 
-        for (int i = 0; i < constraints.Count; i++)
+        if (requireUniformPll3R && constraints.Count > 1)
         {
-            var c = constraints[i];
-            uint r;
-            uint actualHz;
-            double relErr;
-
-            if (i == 0 && manualR != 0u)
+            if (manualR != 0u)
             {
-                r = manualR;
-                ulong actual64 = vco / r;
-                if (actual64 < c.PclkMinHz || actual64 > c.PclkMaxHz)
+                ulong actual64 = vco / manualR;
+                for (int i = 0; i < constraints.Count; i++)
                 {
-                    error = string.Create(CultureInfo.InvariantCulture,
-                        $"Manual PLL3R={r} produces {actual64} Hz for '{c.Label}', outside allowed range [{c.PclkMinHz}..{c.PclkMaxHz}] Hz.");
-                    return false;
+                    var c = constraints[i];
+                    if (actual64 < c.PclkMinHz || actual64 > c.PclkMaxHz)
+                    {
+                        error = string.Create(CultureInfo.InvariantCulture,
+                            $"Manual PLL3R={manualR} ({actual64} Hz) cannot satisfy '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz while PLL3Q is locked for USB 48 MHz (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT).");
+                        return false;
+                    }
+                    uint actualHz = (uint)actual64;
+                    double relErr = Math.Abs((double)actualHz - c.PclkTypHz) / c.PclkTypHz;
+                    divs[i] = new Stm32H7Pll3PanelDivider(c.Label, manualR, actualHz, relErr);
+                    if (relErr > maxRelErr) maxRelErr = relErr;
                 }
-                actualHz = (uint)actual64;
-                relErr = Math.Abs((double)actualHz - c.PclkTypHz) / c.PclkTypHz;
             }
-            else if (!TryFindBestPanelDivider(vco, c, out r, out actualHz, out relErr))
+            else if (!TryFindBestUniformPanelDivider(vco, constraints, divs, out maxRelErr, out _))
             {
+                string panelSummary = string.Join(", ", constraints.Select(c =>
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"{c.Label}[{c.PclkMinHz / 1e6:F2}..{c.PclkMaxHz / 1e6:F2} MHz]")));
                 error = string.Create(CultureInfo.InvariantCulture,
-                    $"Manual PLL3 VCO3 ({vco} Hz) has no integer PLL3R in 1..128 hitting '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz.");
+                    $"Manual PLL3 VCO3 ({vco} Hz) has no single uniform PLL3R in 1..128 satisfying all LTDC panels while PLL3Q is locked for USB 48 MHz (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT): {panelSummary}.");
                 return false;
             }
+        }
+        else
+        {
+            for (int i = 0; i < constraints.Count; i++)
+            {
+                var c = constraints[i];
+                uint r;
+                uint actualHz;
+                double relErr;
 
-            divs[i] = new Stm32H7Pll3PanelDivider(c.Label, r, actualHz, relErr);
-            if (relErr > maxRelErr) maxRelErr = relErr;
+                if (i == 0 && manualR != 0u)
+                {
+                    r = manualR;
+                    ulong actual64 = vco / r;
+                    if (actual64 < c.PclkMinHz || actual64 > c.PclkMaxHz)
+                    {
+                        error = string.Create(CultureInfo.InvariantCulture,
+                            $"Manual PLL3R={r} produces {actual64} Hz for '{c.Label}', outside allowed range [{c.PclkMinHz}..{c.PclkMaxHz}] Hz.");
+                        return false;
+                    }
+                    actualHz = (uint)actual64;
+                    relErr = Math.Abs((double)actualHz - c.PclkTypHz) / c.PclkTypHz;
+                }
+                else if (!TryFindBestPanelDivider(vco, c, out r, out actualHz, out relErr))
+                {
+                    error = string.Create(CultureInfo.InvariantCulture,
+                        $"Manual PLL3 VCO3 ({vco} Hz) has no integer PLL3R in 1..128 hitting '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz.");
+                    return false;
+                }
+
+                divs[i] = new Stm32H7Pll3PanelDivider(c.Label, r, actualHz, relErr);
+                if (relErr > maxRelErr) maxRelErr = relErr;
+            }
         }
 
         solution = new Stm32H7Pll3Solution(
@@ -395,6 +450,78 @@ public static class Stm32H7Pll3Solver
             }
         }
         return bestQ != 0u;
+    }
+
+    private static bool TryFindBestUniformPanelDivider(
+        ulong vco,
+        IReadOnlyList<Stm32H7PixelClockConstraint> constraints,
+        Stm32H7Pll3PanelDivider[] destDivs,
+        out double bestMaxRelErr,
+        out double bestSumRelErr)
+    {
+        bestMaxRelErr = double.PositiveInfinity;
+        bestSumRelErr = double.PositiveInfinity;
+
+        ulong rMin = MinPll3Div;
+        ulong rMax = MaxPll3Div;
+        for (int i = 0; i < constraints.Count; i++)
+        {
+            var c = constraints[i];
+            ulong cMin = Math.Max(MinPll3Div, (vco + c.PclkMaxHz - 1UL) / c.PclkMaxHz);
+            ulong cMax = Math.Min(MaxPll3Div, vco / c.PclkMinHz);
+            if (cMin > rMin) rMin = cMin;
+            if (cMax < rMax) rMax = cMax;
+            if (rMin > rMax)
+                return false;
+        }
+
+        uint bestR = 0u;
+        uint bestActualHz = 0u;
+        double bestScore = double.PositiveInfinity;
+
+        for (ulong rCand = rMin; rCand <= rMax; rCand++)
+        {
+            ulong actual64 = vco / rCand;
+            bool ok = true;
+            double maxErr = 0.0;
+            double sumErr = 0.0;
+            for (int i = 0; i < constraints.Count; i++)
+            {
+                var c = constraints[i];
+                if (actual64 < c.PclkMinHz || actual64 > c.PclkMaxHz)
+                {
+                    ok = false;
+                    break;
+                }
+                double relErr = Math.Abs((double)actual64 - c.PclkTypHz) / c.PclkTypHz;
+                if (relErr > maxErr) maxErr = relErr;
+                sumErr += relErr;
+            }
+            if (!ok)
+                continue;
+
+            double score = maxErr + 0.25 * (sumErr / constraints.Count);
+            if (bestR == 0u || score < bestScore - 1e-12 ||
+                (Math.Abs(score - bestScore) <= 1e-12 && rCand < bestR))
+            {
+                bestR = (uint)rCand;
+                bestActualHz = (uint)actual64;
+                bestScore = score;
+                bestMaxRelErr = maxErr;
+                bestSumRelErr = sumErr;
+            }
+        }
+
+        if (bestR == 0u)
+            return false;
+
+        for (int i = 0; i < constraints.Count; i++)
+        {
+            var c = constraints[i];
+            double relErr = Math.Abs((double)bestActualHz - c.PclkTypHz) / c.PclkTypHz;
+            destDivs[i] = new Stm32H7Pll3PanelDivider(c.Label, bestR, bestActualHz, relErr);
+        }
+        return true;
     }
 
     private static bool TryFindBestPanelDivider(

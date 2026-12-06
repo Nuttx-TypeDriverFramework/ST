@@ -101,8 +101,8 @@ Check(hsiPlan.CpuHz == 64_000_000 && hsiPlan.SpiKernelHz(z.SPI1) == 64_000_000 &
 foreach (var property in typeof(PartSelection).GetProperties().Where(p => p.PropertyType == typeof(SPIPeripheral)))
 {
     var spi = (SPIPeripheral)property.GetValue(z)!;
-    string rx = spi.HasDmaRequests ? spi.RxDmaRequestNumber.ToString() : "none";
-    string tx = spi.HasDmaRequests ? spi.TxDmaRequestNumber.ToString() : "none";
+    string rx = spi.HasDmaRequests ? $"{spi.RxDmaRequestMacro}={spi.RxDmaRequestNumber}" : "none";
+    string tx = spi.HasDmaRequests ? $"{spi.TxDmaRequestMacro}={spi.TxDmaRequestNumber}" : "none";
     Console.WriteLine($"SPI {spi.InstanceNumber} {spi.Name} 0x{spi.RegisterBase:x8} {spi.InterruptNumber} {rx} {tx}");
 }
 foreach (var sdmmc in new[] { z.SDMMC1, z.SDMMC2 })
@@ -116,7 +116,7 @@ foreach (var ((pin, sig), af) in H723PinAfData.Signals.Where(kv => kv.Key.Signal
 """)
     output = run()
     rows = re.findall(r"^UART (\d+) (\w+) (0x[0-9a-f]+) (\d+) (\d+) (\d+) (true|false)$", output, re.M)
-    spis = re.findall(r"^SPI (\d+) (\w+) (0x[0-9a-f]+) (\d+) (\w+) (\w+)$", output, re.M)
+    spis = re.findall(r"^SPI (\d+) (\w+) (0x[0-9a-f]+) (\d+) (\S+) (\S+)$", output, re.M)
     sdmmcs = re.findall(r"^SDMMC (\d+) (\w+) (0x[0-9a-f]+) (\d+) (0x[0-9a-f]+) (0x[0-9a-f]+)$", output, re.M)
     sdmmc_afs = re.findall(r"^SDMMC_AF (\w+) (SDMMC[12]_\w+) (\d+)$", output, re.M)
     streams = re.findall(r"^STREAM (\w+) (\d+)$", output, re.M)
@@ -128,7 +128,12 @@ foreach (var ((pin, sig), af) in H723PinAfData.Signals.Where(kv => kv.Key.Signal
                       f'DMA_REQUEST_{name}_RX == {rx} && DMA_REQUEST_{name}_TX == {tx} && '
                       f'RCC_{bus}ENR_{name}EN, "{name}");')
     for number, name, reg_base, irq, rx, tx in spis:
-        dma_expr = "1" if rx == "none" else f"DMA_REQUEST_{name}_RX == {rx} && DMA_REQUEST_{name}_TX == {tx}"
+        if rx == "none":
+            dma_expr = "1"
+        else:
+            rx_macro, rx_num = rx.split("=", 1)
+            tx_macro, tx_num = tx.split("=", 1)
+            dma_expr = f"{rx_macro} == {rx_num} && {tx_macro} == {tx_num}"
         checks.append(f'_Static_assert({name}_BASE == {reg_base}u && {name}_IRQn == {irq} && {dma_expr}, "{name}");')
     for number, name, reg_base, irq, bus_mask, periph_clk in sdmmcs:
         ahb = "AHB3" if name == "SDMMC1" else "AHB2"

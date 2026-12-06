@@ -9,28 +9,28 @@ internal sealed class ResourceLayer(Dictionary<Device, Mapping> mappings, string
     private void Touch(Device device, string source)
     {
         if (!Enum.IsDefined(device) || string.IsNullOrWhiteSpace(source) || !touched.Add(device))
-            throw new InvalidDataException($"OSCFG_REFERENCE: {scope}: unknown or contradictory change to {device} ({source})");
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {scope}: unknown or contradictory change to {device} ({source})");
     }
 
     public void Add(Device device, string instanceMacro, string source)
     {
         Touch(device, source);
         if (string.IsNullOrWhiteSpace(instanceMacro) || !mappings.TryAdd(device, new(instanceMacro, source)))
-            throw new InvalidDataException($"OSCFG_REFERENCE: {scope}: add cannot apply to {device} ({source})");
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {scope}: add cannot apply to {device} ({source})");
     }
 
     public void Disable(Device device, string source)
     {
         Touch(device, source);
         if (!mappings.Remove(device))
-            throw new InvalidDataException($"OSCFG_REFERENCE: {scope}: disable cannot apply to {device} ({source})");
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {scope}: disable cannot apply to {device} ({source})");
     }
 
     public void Override(Device device, string instanceMacro, string source)
     {
         Touch(device, source);
         if (string.IsNullOrWhiteSpace(instanceMacro) || !mappings.ContainsKey(device))
-            throw new InvalidDataException($"OSCFG_REFERENCE: {scope}: override cannot apply to {device} ({source})");
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {scope}: override cannot apply to {device} ({source})");
         mappings[device] = new(instanceMacro, source);
     }
 }

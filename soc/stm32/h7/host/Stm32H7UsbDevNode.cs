@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families.Usb;
-using ST.STM32.STM32H7.STM32H723;
 
 namespace ST.STM32.STM32H7.Host;
 
@@ -44,7 +43,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
         SupportsPoll: false,
         SupportsIrq: true,
         SupportsDma: true,
-        SupportedMasterMask: 1UL << (int)PartSelection.Usb1OtgHsDmaMasterId,
+        SupportedMasterMask: 1UL << (int)PartSelection.UsbOtgDmaMasterId,
         PrivStateType: new CType("stm32h7_usb_device_priv_storage", UsbDeviceHeader));
 
     private readonly string? bufferMemoryDomain;
@@ -266,7 +265,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             var pinSpecs = new List<CValue>(16);
             var pinKeys = new List<ResourceKey>(16);
 
-            void AddAfPin(ChipPin? pin, string signalSuffix, int pullKind = 0)
+            void AddAfPin(ChipPin? pin, string signalSuffix, PinPull pull = PinPull.None)
             {
                 if (pin is null)
                     return;
@@ -276,8 +275,8 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                     pin,
                     alternate: af,
                     mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pullKind: pullKind,
-                    speedKind: 3)); // GPIO_SPEED_FREQ_VERY_HIGH
+                    pull: pull,
+                    speed: PinSpeed.VeryHigh));
                 pinKeys.Add(new ResourceKey("pin", pin.GpioName));
             }
 
@@ -300,7 +299,7 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
             {
                 AddAfPin(Dm, "_DM");
                 AddAfPin(Dp, "_DP");
-                AddAfPin(IdPin, "_ID", pullKind: 1);
+                AddAfPin(IdPin, "_ID", pull: PinPull.Up);
                 AddAfPin(SofPin, "_SOF");
             }
 
@@ -310,8 +309,8 @@ public sealed class Stm32H7UsbDevNode : UsbDevNodeBase, IStm32H7ClockConsumer
                     vbusPin,
                     alternate: 0u,
                     mode: Stm32H7GpioPinMode.Input,
-                    pullKind: 0,
-                    speedKind: 0));
+                    pull: PinPull.None,
+                    speed: PinSpeed.Low));
                 pinKeys.Add(new ResourceKey("pin", vbusPin.GpioName));
             }
 

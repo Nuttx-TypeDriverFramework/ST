@@ -20,7 +20,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public const uint Sdmmc1IdmaMasterId = 6u;
     public const uint Sdmmc2IdmaMasterId = 7u;
     public const uint EthDmaMasterId = 8u;
-    public const uint Usb1OtgHsDmaMasterId = 9u;
+    public const uint UsbOtgDmaMasterId = 9u;
     public const uint LtdcMasterId = 10u;
 
     private const ulong CpuOnlyMask = 0UL;
@@ -31,22 +31,29 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     private const ulong Sdmmc1IdmaMask = 1UL << (int)Sdmmc1IdmaMasterId;
     private const ulong Sdmmc2IdmaMask = 1UL << (int)Sdmmc2IdmaMasterId;
     private const ulong EthDmaMask = 1UL << (int)EthDmaMasterId;
-    private const ulong Usb1OtgHsDmaMask = 1UL << (int)Usb1OtgHsDmaMasterId;
+    private const ulong UsbOtgDmaMask = 1UL << (int)UsbOtgDmaMasterId;
     private const ulong LtdcMask = 1UL << (int)LtdcMasterId;
 
-    private const ulong FlashMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | Usb1OtgHsDmaMask | LtdcMask;
-    private const ulong AxiSramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | EthDmaMask | Usb1OtgHsDmaMask | LtdcMask;
-    private const ulong D2SramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc2IdmaMask | EthDmaMask | Usb1OtgHsDmaMask | LtdcMask;
+    private const ulong FlashMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | UsbOtgDmaMask | LtdcMask;
+    private const ulong AxiSramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | EthDmaMask | UsbOtgDmaMask | LtdcMask;
+    private const ulong D2SramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc2IdmaMask | EthDmaMask | UsbOtgDmaMask | LtdcMask;
     private const ulong D3SramMastersMask = BdmaMask | MdmaMask;
 
     public static ulong FmcMastersMask => AxiSramMastersMask;
     public static ulong SdramHeapMastersMask =>
-        Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | Usb1OtgHsDmaMask | LtdcMask;
+        Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | UsbOtgDmaMask | LtdcMask;
 
     private IReadOnlyDictionary<string, string>? identity;
     private IReadOnlyList<MemoryWindow>? memoryWindows;
+    private IReadOnlyList<string>? socCompileDefinitions;
 
     public string Name => Part;
+    public string ArchConfigSymbol => "ARCH_ARM";
+    public int AddressBits => 32;
+    public IReadOnlyList<string> SocCompileDefinitions => socCompileDefinitions ??=
+        [NuttxPart.Length >= 9 ? NuttxPart[..9] + "xx" : NuttxPart + "xx"];
+    public string? LinkerEntrySymbol => "start";
+    public string LinkerFlashEndSymbol => "_eronly";
 
     public IReadOnlyDictionary<string, string> Identity => identity ??= BuildIdentity();
 
@@ -131,7 +138,6 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public IReadOnlyList<NuttXConfigSymbol> GetConfigSymbols(BoardDefinition board)
     {
         ArgumentNullException.ThrowIfNull(board);
-        string archUpper = Architecture.ToUpperInvariant();
         string boardSymbol = "ARCH_BOARD_" + board.Name.ToUpperInvariant().Replace('-', '_');
         uint cpuHz = (uint)Math.Min(uint.MaxValue, board.Clock.SystemClockHz);
         uint cpuKhz = Math.Max(1u, cpuHz / 1000u);
@@ -140,7 +146,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
         return
         [
             new("ARCH", NuttXSymbolType.String, Architecture, "board.cs"),
-            new("ARCH_" + archUpper, NuttXSymbolType.Bool, "y", "board.cs"),
+            new(ArchConfigSymbol, NuttXSymbolType.Bool, "y", "board.cs"),
             new("ARCH_FAMILY", NuttXSymbolType.String, "armv7-m", "board.cs"),
             new("ARCH_CHIP", NuttXSymbolType.String, "stm32h7", "board.cs"),
             new("ARCH_BOARD", NuttXSymbolType.String, board.Name, "board.cs"),
@@ -198,7 +204,6 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
 
     private IReadOnlyDictionary<string, string> BuildIdentity()
     {
-        string cmsisPartDefine = NuttxPart.Length >= 9 ? NuttxPart[..9] + "xx" : NuttxPart + "xx";
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["part"] = Part,
@@ -209,7 +214,6 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
             ["arch_family"] = "armv7-m",
             ["chip_id"] = "stm32h7",
             ["cpu_flags"] = "-mcpu=cortex-m7 -mthumb",
-            ["cmsis_part_define"] = cmsisPartDefine,
             ["flash_base"] = $"0x{FlashBase:x8}",
             ["flash_bytes"] = FlashBytes.ToString(CultureInfo.InvariantCulture),
             ["ram_base"] = $"0x{AxiSramBase:x8}",

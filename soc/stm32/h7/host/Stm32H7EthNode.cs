@@ -169,8 +169,8 @@ public sealed class Stm32H7EthNode : EthMacNodeBase, IDmaRegionConsumer
                     pin,
                     alternate: af,
                     mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pullKind: 0,
-                    speedKind: 3); // GPIO_SPEED_FREQ_VERY_HIGH
+                    pull: PinPull.None,
+                    speed: PinSpeed.VeryHigh);
                 pinClaims[i] = new ResourceKey("pin", pin.GpioName);
             }
 

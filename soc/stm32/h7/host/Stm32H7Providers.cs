@@ -12,6 +12,21 @@ public enum Stm32H7GpioPinMode
     Analog = 5
 }
 
+public enum PinPull : byte
+{
+    None = 0,
+    Up = 1,
+    Down = 2
+}
+
+public enum PinSpeed : byte
+{
+    Low = 0,
+    Medium = 1,
+    High = 2,
+    VeryHigh = 3
+}
+
 public sealed record Stm32H7ProviderNode(string Symbol, string Header, ResourceKind Kind, CValue? ConfigSchema = null) : IProviderNode
 {
     public CType ConfigType => new($"{Symbol}_config_t", Header);
@@ -109,18 +124,18 @@ public static class Stm32H7Providers
             (false, true) => Stm32H7GpioPinMode.OutputOpenDrain
         });
 
-    internal static (string Macro, ulong Value) GpioPullIdent(int pullKind) => pullKind switch
+    internal static (string Macro, ulong Value) GpioPullIdent(PinPull pull) => pull switch
     {
-        0 => ("GPIO_NOPULL", 0UL),
-        2 => ("GPIO_PULLDOWN", 2UL),
+        PinPull.None => ("GPIO_NOPULL", 0UL),
+        PinPull.Down => ("GPIO_PULLDOWN", 2UL),
         _ => ("GPIO_PULLUP", 1UL)
     };
 
-    internal static (string Macro, ulong Value) GpioSpeedIdent(int speedKind) => speedKind switch
+    internal static (string Macro, ulong Value) GpioSpeedIdent(PinSpeed speed) => speed switch
     {
-        0 => ("GPIO_SPEED_FREQ_LOW", 0UL),
-        1 => ("GPIO_SPEED_FREQ_MEDIUM", 1UL),
-        2 => ("GPIO_SPEED_FREQ_HIGH", 2UL),
+        PinSpeed.Low => ("GPIO_SPEED_FREQ_LOW", 0UL),
+        PinSpeed.Medium => ("GPIO_SPEED_FREQ_MEDIUM", 1UL),
+        PinSpeed.High => ("GPIO_SPEED_FREQ_HIGH", 2UL),
         _ => ("GPIO_SPEED_FREQ_VERY_HIGH", 3UL)
     };
 
@@ -136,11 +151,11 @@ public static class Stm32H7Providers
         ChipPin pin,
         uint alternate,
         Stm32H7GpioPinMode mode,
-        int pullKind,
-        int speedKind,
+        PinPull pull,
+        PinSpeed speed,
         bool initialHigh = false,
         bool? closeAnalogSwitch = null) =>
-        new(Stm32H7PinSpec.Pack(pin, alternate, mode, pullKind, speedKind, initialHigh, closeAnalogSwitch),
+        new(Stm32H7PinSpec.Pack(pin, alternate, mode, pull, speed, initialHigh, closeAnalogSwitch),
             CIntKind.Hex32);
 
     public static CInt BuildPinSpec(
@@ -148,8 +163,8 @@ public static class Stm32H7Providers
         uint alternate,
         bool alternateFunction,
         bool openDrain,
-        int pullKind,
-        int speedKind,
+        PinPull pull,
+        PinSpeed speed,
         bool initialHigh = false,
         bool? closeAnalogSwitch = null) =>
         BuildPinSpec(
@@ -162,8 +177,8 @@ public static class Stm32H7Providers
                 (false, false) => Stm32H7GpioPinMode.OutputPushPull,
                 (false, true) => Stm32H7GpioPinMode.OutputOpenDrain
             },
-            pullKind,
-            speedKind,
+            pull,
+            speed,
             initialHigh,
             closeAnalogSwitch);
 

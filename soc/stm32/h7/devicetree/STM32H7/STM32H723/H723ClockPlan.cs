@@ -15,17 +15,14 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
     public override required uint Apb3Divider { get; init; }
     public override required uint Apb4Divider { get; init; }
 
+    public override Stm32H7LineProfile LineProfile => H723HalRoutes.LineProfile;
+
     protected override string ChipFamilyTag => "H723";
-    protected override string Usart16HalKey => "Usart16910ClockSelection";
-    protected override string Usart16Pclk2Macro => "RCC_USART16910CLKSOURCE_D2PCLK2";
-    protected override string Usart16HsiMacro => "RCC_USART16910CLKSOURCE_HSI";
-    protected override string Usart16KernelHzKey => "Usart16910KernelHz";
-    protected override string Usart234578Pclk1Macro => "RCC_USART234578CLKSOURCE_PCLK1";
 
     protected override void ValidateVariantSources()
     {
         if (!Enum.IsDefined(OspiSource))
-            throw new InvalidDataException("OSCFG_CLOCK: invalid H723 clock source enum");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: invalid H723 clock source enum");
     }
 
     protected override void ValidateVariantPll1()
@@ -36,22 +33,18 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
             PllSourceHz % Pll1M != 0 || PllSourceHz / Pll1M is < 2_000_000 or >= 4_000_000 ||
             VcoHz is < 192_000_000 or > 836_000_000 || VcoHz % Pll1P != 0 ||
             VcoHz / Pll1P > 550_000_000)
-            throw new InvalidDataException("OSCFG_CLOCK: PLL1 requires a 2 to <4 MHz input, wide VCO, and legal H723 PLL1P output");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL1 requires a 2 to <4 MHz input, wide VCO, and legal H723 PLL1P output");
     }
 
     protected override void ValidateVariantPll3()
     {
         if (UsbSource == UsbClockSource.Pll3Q && (Pll3P is < 2 or > 128 || Pll3R is < 2 or > 128))
-            throw new InvalidDataException("OSCFG_CLOCK: PLL3P and PLL3R must be within 2..128 to prevent RCC PLL3DIVR underflow");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3P and PLL3R must be within 2..128 to prevent RCC PLL3DIVR underflow");
         if (UsesPll3RForPeriphs && Pll3R is < 2 or > 128)
-            throw new InvalidDataException("OSCFG_CLOCK: PLL3R must be within 2..128 when I2C uses PLL3R");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3R must be within 2..128 when I2C uses PLL3R");
         if (Pll3P != 0 && Pll3P is < 2 or > 128)
-            throw new InvalidDataException("OSCFG_CLOCK: PLL3P must be within 2..128");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3P must be within 2..128");
     }
-
-    protected override bool IsUartOnApb2(UartPeripheral instance) =>
-        H723HalRoutes.Uarts.TryGetValue(instance.Name, out var uart) ? uart.Apb2 :
-            throw new InvalidDataException($"OSCFG_CLOCK: unsupported H723 UART kernel clock for {instance.Name}");
 
     public override uint UsbKernelHz(USBPeripheral instance)
     {
@@ -59,7 +52,7 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
         return instance.Name switch
         {
             "USB1_OTG_HS" => UsbKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported H723 USB kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported H723 USB kernel clock for {instance.Name}")
         };
     }
 
@@ -69,7 +62,7 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
         return instance.Name switch
         {
             "OCTOSPI1" or "OCTOSPI2" => OspiKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported H723 OCTOSPI kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported H723 OCTOSPI kernel clock for {instance.Name}")
         };
     }
 
@@ -80,7 +73,7 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
         {
             "I2C1" or "I2C2" or "I2C3" or "I2C5" => I2c1235KerHz,
             "I2C4" => I2c4KerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported H723 I2C kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported H723 I2C kernel clock for {instance.Name}")
         };
     }
 
@@ -90,7 +83,7 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
         return instance.Name switch
         {
             "FDCAN1" or "FDCAN2" or "FDCAN3" => FdcanKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported H723 FDCAN kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported H723 FDCAN kernel clock for {instance.Name}")
         };
     }
 }

@@ -18,23 +18,7 @@ public sealed record OspiNorProfile(
     byte SectorEraseCmd,
     byte BlockEraseCmd,
     bool VolatileQeWrite,
-    uint MaxHz)
-{
-    public static OspiNorProfile W25Q512JV { get; } = new(
-        Name: "W25Q512JV",
-        ExpectedJedecId: 0x00EF4020u,
-        TotalBytes: 64u * 1024u * 1024u,
-        EraseSize: 4096u,
-        BlockEraseSize: 65536u,
-        PageSize: 256u,
-        QuadReadCmd: 0x6C,
-        QuadReadDummy: 8,
-        QuadProgCmd: 0x34,
-        SectorEraseCmd: 0x21,
-        BlockEraseCmd: 0xDC,
-        VolatileQeWrite: true,
-        MaxHz: 104_000_000u);
-}
+    uint MaxHz);
 
 public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor, IStm32H7ClockConsumer
 {
@@ -59,7 +43,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
             new CField("erase_size", new CInt(4096u, CIntKind.U32)),
             new CField("block_erase_size", new CInt(65536u, CIntKind.U32)),
             new CField("page_size", new CInt(256u, CIntKind.U32)),
-            new CField("expected_jedec_id", new CInt(0x00EF4020UL, CIntKind.Hex32)),
+            new CField("expected_jedec_id", new CInt(0x00000000UL, CIntKind.Hex32)),
             new CField("clock_prescaler", new CInt(2u, CIntKind.U32)),
             new CField("io_port", new CInt(1u, CIntKind.U8)),
             new CField("mpu_region", new CIdent("MPU_REGION_NUMBER12", HalHeader, 12UL, CIntKind.U8)),
@@ -329,8 +313,8 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
                     pin,
                     alternate: af,
                     mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pullKind: 0, // GPIO_NOPULL
-                    speedKind: 3 // GPIO_SPEED_FREQ_VERY_HIGH
+                    pull: PinPull.None,
+                    speed: PinSpeed.VeryHigh
                 );
                 pinClaims[i] = new ResourceKey("pin", pin.GpioName);
             }
@@ -445,7 +429,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
 
         if (NvicPriority is < 8 or > 15)
         {
-            ctx.Error(Source, "OSCFG_IRQ_PRIORITY",
+            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
                 $"OCTOSPI flash '{Name}' nvicPriority ({NvicPriority}) must be within kernel-allowed range 8..15.");
         }
 
@@ -564,7 +548,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
                         else if (actualHz > MaxSdrClockHz)
                         {
                             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                                $"OCTOSPI flash '{Name}' actual clock ({actualHz} Hz) exceeds STM32H723 SDR limit ({MaxSdrClockHz} Hz).");
+                                $"OCTOSPI flash '{Name}' actual clock ({actualHz} Hz) exceeds {Part.LineProfile.LineName} SDR limit ({MaxSdrClockHz} Hz).");
                         }
                     }
                 }

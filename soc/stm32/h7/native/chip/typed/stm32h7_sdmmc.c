@@ -27,6 +27,8 @@
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_sdmmc.h>
 
+#include "stm32h7_res_helpers.h"
+
 #define STM32H7_SDMMC_MAX_KER_HZ      200000000u
 #define STM32H7_SDMMC_IDENT_MAX_HZ    400000u
 #define STM32H7_SDMMC_MAX_CLKDIV      0x3FFu
@@ -133,21 +135,6 @@ static void sdmmc_unlink_port(stm32h7_sdmmc_port *port)
     }
 }
 
-static inline bool deadline_expired(os_deadline deadline)
-{
-  if (deadline.monotonic_ns == 0u)
-    {
-      return true;
-    }
-
-  if (deadline.monotonic_ns == UINT64_MAX)
-    {
-      return false;
-    }
-
-  return os_typed_now_ns() >= deadline.monotonic_ns;
-}
-
 static bool extract_pin_port_line(stm32h7_pin_spec spec,
                                   uint8_t *out_port,
                                   uint8_t *out_line)
@@ -179,75 +166,6 @@ static bool extract_pin_port_line(stm32h7_pin_spec spec,
   return true;
 }
 
-static const struct stm32h7_gpio_config *find_gpio_config(const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_PIN &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_gpio_config))
-        {
-          return (const struct stm32h7_gpio_config *)(uintptr_t)
-                 dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
-static const struct stm32h7_rcc_config *find_rcc_config(const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_CLOCK &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_rcc_config))
-        {
-          return (const struct stm32h7_rcc_config *)(uintptr_t)
-                 dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
-static const struct stm32h7_irq_config *find_irq_config(const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          return (const struct stm32h7_irq_config *)(uintptr_t)
-                 dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
 static uint32_t read_sdmmc_kernel_hz(const os_device_desc *dev)
 {
   uint64_t rate_hz = 0u;
@@ -273,10 +191,8 @@ static void wait_sdmmc_rxfifo_empty_locked(SDMMC_TypeDef *sdmmcx)
 
   for (spins = 0u; spins < 8192u; spins++)
     {
-      uint32_t sta = sdmmcx->STA;
-
-      if ((sta & SDMMC_FLAG_RXFIFOE) != 0u ||
-          (sta & STM32H7_SDMMC_DATA_ERR_FLAGS) != 0u)
+      if (__SDMMC_GET_FLAG(sdmmcx,
+                           SDMMC_FLAG_RXFIFOE | STM32H7_SDMMC_DATA_ERR_FLAGS))
         {
           return;
         }
@@ -289,11 +205,22 @@ static void wait_sdmmc_dpsm_idle_locked(SDMMC_TypeDef *sdmmcx)
 
   for (spins = 0u; spins < 8192u; spins++)
     {
-      if ((sdmmcx->STA & SDMMC_FLAG_DPSMACT) == 0u)
+      if (!__SDMMC_GET_FLAG(sdmmcx, SDMMC_FLAG_DPSMACT))
         {
           return;
         }
     }
+}
+
+/* ST ll_sdmmc.h omits DPSM-reset and IDMACTRL APIs; RM0468 §55.9.16 requires
+ * DPSMACT == 0 before clearing IDMAEN.
+ */
+static void quiesce_dpsm_idma_locked(SDMMC_TypeDef *sdmmcx)
+{
+  WRITE_REG(sdmmcx->DLEN, 0u);
+  WRITE_REG(sdmmcx->DCTRL, 0u);
+  wait_sdmmc_dpsm_idle_locked(sdmmcx);
+  WRITE_REG(sdmmcx->IDMACTRL, SDMMC_DISABLE_IDMA);
 }
 
 /* Silicon Law 6 & [B4-4]: Atomic CMD=0u halt, DLEN/DCTRL/FIFORST reset BEFORE
@@ -567,7 +494,7 @@ static os_result send_cmd_and_wait_resp(SDMMC_TypeDef *sdmmcx,
           return SDMMC_HW_RES(OS_CANCELLED);
         }
 
-      if (deadline_expired(deadline))
+      if (os_typed_deadline_expired(deadline))
         {
           WRITE_REG(sdmmcx->CMD, 0u);
           __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_STATIC_CMD_FLAGS | SDMMC_FLAG_DABORT);
@@ -837,7 +764,8 @@ static os_result stm32h7_sdmmc_set_bus(os_sdmmc_hc_backend *hc,
   /* [EXP-16]: Bounded wait for CPSM/DPSM idle before modifying CLKCR */
   {
     uint64_t idle_until_ns = os_typed_now_ns() + UINT64_C(5000000);
-    while ((port->sdmmcx->STA & (SDMMC_FLAG_CMDACT | SDMMC_FLAG_DPSMACT)) != 0u)
+    while (__SDMMC_GET_FLAG(port->sdmmcx,
+                            SDMMC_FLAG_CMDACT | SDMMC_FLAG_DPSMACT))
       {
         if (os_typed_now_ns() >= idle_until_ns)
           {
@@ -854,13 +782,12 @@ static os_result stm32h7_sdmmc_set_bus(os_sdmmc_hc_backend *hc,
   init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_ENABLE;
   init.ClockDiv            = clkdiv;
   (void)SDMMC_Init(port->sdmmcx, init);
+  /* SDMMC_Init() clears CLKCR.BUSSPEED via CLKCR_CLEAR_MASK (SDMMC_InitTypeDef
+   * has no BusSpeed field); set BUSSPEED directly only when > 50 MHz.
+   */
   if (actual_hz > 50000000u)
     {
       SET_BIT(port->sdmmcx->CLKCR, SDMMC_CLKCR_BUSSPEED);
-    }
-  else
-    {
-      CLEAR_BIT(port->sdmmcx->CLKCR, SDMMC_CLKCR_BUSSPEED);
     }
 
   port->bus_hz = actual_hz;
@@ -971,7 +898,7 @@ static os_result stm32h7_sdmmc_wait_busy(os_sdmmc_hc_backend *hc,
           return OS_RESULT_OK;
         }
 
-      if (deadline_expired(deadline))
+      if (os_typed_deadline_expired(deadline))
         {
           return SDMMC_HW_RES(OS_TIMEOUT);
         }
@@ -998,7 +925,7 @@ static os_result stm32h7_sdmmc_wait_busy(os_sdmmc_hc_backend *hc,
               return OS_RESULT_OK;
             }
 
-          if (deadline_expired(deadline))
+          if (os_typed_deadline_expired(deadline))
             {
               return SDMMC_HW_RES(OS_TIMEOUT);
             }
@@ -1102,10 +1029,7 @@ static os_result stm32h7_sdmmc_xfer_poll(os_sdmmc_hc_backend *hc,
       return SDMMC_HW_RES(OS_INVALID_ARGUMENT);
     }
 
-  WRITE_REG(sdmmcx->DLEN, 0u);
-  WRITE_REG(sdmmcx->DCTRL, 0u);
-  wait_sdmmc_dpsm_idle_locked(sdmmcx);
-  WRITE_REG(sdmmcx->IDMACTRL, SDMMC_DISABLE_IDMA);
+  quiesce_dpsm_idma_locked(sdmmcx);
   __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_STATIC_FLAGS);
 
   config_block_dpsm(sdmmcx, port->bus_hz, data_timeout_ms,
@@ -1154,8 +1078,8 @@ static os_result stm32h7_sdmmc_xfer_poll(os_sdmmc_hc_backend *hc,
               progressed = true;
             }
 
-          sta = sdmmcx->STA;
-          if ((sta & (STM32H7_SDMMC_DATA_ERR_FLAGS | SDMMC_FLAG_DATAEND)) != 0u)
+          if (__SDMMC_GET_FLAG(sdmmcx,
+                               STM32H7_SDMMC_DATA_ERR_FLAGS | SDMMC_FLAG_DATAEND))
             {
               while (offset < byte_len &&
                      !__SDMMC_GET_FLAG(sdmmcx, SDMMC_FLAG_RXFIFOE))
@@ -1176,7 +1100,7 @@ static os_result stm32h7_sdmmc_xfer_poll(os_sdmmc_hc_backend *hc,
                   return SDMMC_HW_RES(OS_CANCELLED);
                 }
 
-              if (deadline_expired(deadline))
+              if (os_typed_deadline_expired(deadline))
                 {
                   reset_poll_dpsm(sdmmcx);
                   return SDMMC_HW_RES(OS_TIMEOUT);
@@ -1215,8 +1139,8 @@ static os_result stm32h7_sdmmc_xfer_poll(os_sdmmc_hc_backend *hc,
               progressed = true;
             }
 
-          sta = sdmmcx->STA;
-          if ((sta & (STM32H7_SDMMC_DATA_ERR_FLAGS | SDMMC_FLAG_DATAEND)) != 0u)
+          if (__SDMMC_GET_FLAG(sdmmcx,
+                               STM32H7_SDMMC_DATA_ERR_FLAGS | SDMMC_FLAG_DATAEND))
             {
               break;
             }
@@ -1229,7 +1153,7 @@ static os_result stm32h7_sdmmc_xfer_poll(os_sdmmc_hc_backend *hc,
                   return SDMMC_HW_RES(OS_CANCELLED);
                 }
 
-              if (deadline_expired(deadline))
+              if (os_typed_deadline_expired(deadline))
                 {
                   reset_poll_dpsm(sdmmcx);
                   return SDMMC_HW_RES(OS_TIMEOUT);
@@ -1294,10 +1218,7 @@ static os_result stm32h7_sdmmc_xfer_irq(os_sdmmc_hc_backend *hc,
   port->xfer_len = byte_len;
   port->xfer_offset = 0u;
   __SDMMC_DISABLE_IT(sdmmcx, STM32H7_SDMMC_ALL_XFER_IT);
-  WRITE_REG(sdmmcx->DLEN, 0u);
-  WRITE_REG(sdmmcx->DCTRL, 0u);
-  wait_sdmmc_dpsm_idle_locked(sdmmcx);
-  WRITE_REG(sdmmcx->IDMACTRL, SDMMC_DISABLE_IDMA);
+  quiesce_dpsm_idma_locked(sdmmcx);
   __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_STATIC_FLAGS);
   spin_unlock_irqrestore(&port->lock, flags);
 
@@ -1378,10 +1299,7 @@ static os_result stm32h7_sdmmc_xfer_dma(os_sdmmc_hc_backend *hc,
   port->xfer_len = byte_len;
   port->xfer_offset = 0u;
   __SDMMC_DISABLE_IT(sdmmcx, STM32H7_SDMMC_ALL_XFER_IT);
-  WRITE_REG(sdmmcx->DLEN, 0u);
-  WRITE_REG(sdmmcx->DCTRL, 0u);
-  wait_sdmmc_dpsm_idle_locked(sdmmcx);
-  WRITE_REG(sdmmcx->IDMACTRL, SDMMC_DISABLE_IDMA);
+  quiesce_dpsm_idma_locked(sdmmcx);
   __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_STATIC_FLAGS);
   spin_unlock_irqrestore(&port->lock, flags);
 
@@ -1389,7 +1307,8 @@ static os_result stm32h7_sdmmc_xfer_dma(os_sdmmc_hc_backend *hc,
                     byte_len, dblocksize, is_rx);
 
   /* Match ST HAL HAL_SD_ReadBlocks_DMA/WriteBlocks_DMA ordering: enable
-   * CMDTRANS before programming IDMABASE0 & IDMAEN, then issue data command.
+   * CMDTRANS before programming IDMABASE0 & IDMAEN (no ST LL API exists for
+   * IDMA registers), then issue data command.
    */
   __SDMMC_CMDTRANS_ENABLE(sdmmcx);
   WRITE_REG(sdmmcx->IDMABASE0, (uint32_t)safe_dma_addr);
@@ -1573,10 +1492,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
                                  SDMMC_IT_TXFIFOHE | SDMMC_IT_IDMABTC  |
                                  STM32H7_SDMMC_IT_IDMATE);
               WRITE_REG(sdmmcx->CMD, 0u);
-              WRITE_REG(sdmmcx->DLEN, 0u);
-              WRITE_REG(sdmmcx->DCTRL, 0u);
-              wait_sdmmc_dpsm_idle_locked(sdmmcx);
-              WRITE_REG(sdmmcx->IDMACTRL, SDMMC_DISABLE_IDMA);
+              quiesce_dpsm_idma_locked(sdmmcx);
               __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_STATIC_DATA_FLAGS);
               (void)READ_REG(sdmmcx->IDMACTRL);
               __DSB();
@@ -1842,7 +1758,7 @@ static bool validate_hw_config(const os_device_desc *dev,
       return false;
     }
 
-  rcc_cfg = find_rcc_config(dev);
+  rcc_cfg = stm32h7_find_rcc_config(dev);
   if (rcc_cfg == NULL ||
       rcc_cfg->hal_periph_clk != RCC_PERIPHCLK_SDMMC ||
       cfg->irq_priority < 8u || cfg->irq_priority > 15u ||
@@ -1853,7 +1769,8 @@ static bool validate_hw_config(const os_device_desc *dev,
 
   if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
     {
-      const struct stm32h7_irq_config *irq_cfg = find_irq_config(dev);
+      const struct stm32h7_irq_config *irq_cfg =
+          stm32h7_find_irq_config(dev, 0u);
       if (irq_cfg == NULL ||
           irq_cfg->irqn != expected_irqn ||
           irq_cfg->priority < 8u || irq_cfg->priority > 15u)
@@ -1875,7 +1792,7 @@ static bool validate_hw_config(const os_device_desc *dev,
       return false;
     }
 
-  pin_cfg = find_gpio_config(dev);
+  pin_cfg = stm32h7_find_gpio_config(dev);
   if (pin_cfg == NULL || pin_cfg->pins == NULL ||
       pin_cfg->pin_count < 2u + (uint32_t)cfg->bus_width ||
       !extract_pin_port_line(pin_cfg->pins[1], out_cmd_port, out_cmd_line))

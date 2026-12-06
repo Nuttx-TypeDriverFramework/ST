@@ -1,13 +1,10 @@
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
-using ST.STM32.STM32H7.Hal;
 
 namespace ST.STM32.STM32H7.Host;
 
-public enum UartPinPull { None, Up, Down }
 public enum UartPinDrive { PushPull, OpenDrain }
-public enum UartPinSpeed { Low = 0, Medium = 1, High = 2, VeryHigh = 3 }
 public enum Stm32H7DmaPriority { Low = 0, Medium = 1, High = 2, VeryHigh = 3 }
 
 public readonly record struct UartNvic(byte Uart = 8, byte RxDma = 8, byte TxDma = 8)
@@ -51,9 +48,9 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
     public ChipDmaStream? TxDma { get; }
     public UartClockSource KernelSource { get; }
     public uint? ExpectedKernelHz { get; }
-    public UartPinPull PinPull { get; }
+    public PinPull PinPull { get; }
     public UartPinDrive PinDrive { get; }
-    public UartPinSpeed PinSpeed { get; }
+    public PinSpeed PinSpeed { get; }
     public Stm32H7DmaPriority RxDmaPriority { get; }
     public Stm32H7DmaPriority TxDmaPriority { get; }
     public UartNvic Nvic { get; }
@@ -73,9 +70,9 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
         ChipDmaStream? txDma = null,
         UartClockSource? kernelSource = null,
         uint? expectedKernelHz = null,
-        UartPinPull pinPull = UartPinPull.Up,
+        PinPull pinPull = PinPull.Up,
         UartPinDrive pinDrive = UartPinDrive.PushPull,
-        UartPinSpeed pinSpeed = UartPinSpeed.VeryHigh,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Low,
         Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Low,
         UartNvic? nvic = null,
@@ -105,7 +102,7 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
         Rx = rx;
         RxDma = rxDma;
         TxDma = txDma;
-        KernelSource = kernelSource ?? (IsApb2Uart(instance.Name) ? UartClockSource.Pclk2 : UartClockSource.Pclk1);
+        KernelSource = kernelSource ?? (instance.IsApb2 ? UartClockSource.Pclk2 : UartClockSource.Pclk1);
         ExpectedKernelHz = expectedKernelHz;
         PinPull = pinPull;
         PinDrive = pinDrive;
@@ -142,11 +139,9 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
             return null;
         }
 
-        var (busGroupMacro, busGroupVal, busPeriphMacro, busPeriphVal, periphClkMacro, periphClkVal) =
-            ResolveUartBusClock(Instance.Name);
         var (modeMacro, modeVal) = Stm32H7Providers.GpioModeIdent(alternateFunction: true, openDrain: PinDrive == UartPinDrive.OpenDrain);
-        var (pullMacro, pullVal) = Stm32H7Providers.GpioPullIdent(MapPullKind(PinPull));
-        var (speedMacro, speedVal) = Stm32H7Providers.GpioSpeedIdent((int)PinSpeed);
+        var (pullMacro, pullVal) = Stm32H7Providers.GpioPullIdent(PinPull);
+        var (speedMacro, speedVal) = Stm32H7Providers.GpioSpeedIdent(PinSpeed);
 
         var value = new CStruct(
             EarlyUartConfigType,
@@ -154,9 +149,9 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
                 new CField("enabled", new CBool(true)),
                 new CField("register_base", new CIdent(Instance.InstanceMacro + "_BASE", HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
                 new CField("baudrate", new CInt(Line.Baudrate, CIntKind.U32)),
-                new CField("bus_group", new CIdent(busGroupMacro, VariantHeader, busGroupVal, CIntKind.U32)),
-                new CField("ll_bus_periph", new CIdent(busPeriphMacro, LlBusHeader, busPeriphVal, CIntKind.U32)),
-                new CField("hal_periph_clk", new CIdent(periphClkMacro, HalHeader, periphClkVal, CIntKind.U64)),
+                new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
+                new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
+                new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64)),
                 new CField("tx_port_index", new CInt(Tx.PortIndex, CIntKind.U32)),
                 new CField("tx_pin_mask", new CIdent("GPIO_PIN_" + Tx.Line, HalHeader, 1UL << (int)Tx.Line, CIntKind.U32)),
                 new CField("tx_pin_id", new CInt(Tx.PinId, CIntKind.U32)),
@@ -173,21 +168,19 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
     {
         get
         {
-            var (busGroupMacro, busGroupVal, busPeriphMacro, busPeriphVal, periphClkMacro, periphClkVal) =
-                ResolveUartBusClock(Instance.Name);
             var clockCfg = new CStruct(
                 Stm32H7Providers.Rcc.ConfigType,
                 [
-                    new CField("bus_group", new CIdent(busGroupMacro, VariantHeader, busGroupVal, CIntKind.U32)),
-                    new CField("ll_bus_periph", new CIdent(busPeriphMacro, LlBusHeader, busPeriphVal, CIntKind.U32)),
-                    new CField("hal_periph_clk", new CIdent(periphClkMacro, HalHeader, periphClkVal, CIntKind.U64))
+                    new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
+                    new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.U32)),
+                    new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.U64))
                 ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Rcc,
                 clockCfg,
                 [
                     new ResourceKey("clock", Instance.Name),
-                    new ResourceKey("clock-gate", $"{busGroupVal}:0x{busPeriphVal:X}")
+                    new ResourceKey("clock-gate", $"{Instance.BusGroupVal}:0x{Instance.BusPeriphVal:X}")
                 ]);
 
             var pinCfg = Stm32H7Providers.BuildGpioConfig(
@@ -267,29 +260,31 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
         ArgumentNullException.ThrowIfNull(ctx);
 
         string inst = Instance.Name;
-        if (inst == "LPUART1")
+        switch (Instance.ClockMuxGroup)
         {
-            if (KernelSource != fwClock.Lpuart1Mux)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"UART '{Name}' ({inst}) selects kernel clock '{KernelSource}', which conflicts with firmware LPUART1 mux '{fwClock.Lpuart1Mux}' compiled from the main board.");
-            }
-        }
-        else if (IsApb2Uart(inst))
-        {
-            if (KernelSource != fwClock.Usart16910Mux)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"UART '{Name}' ({inst}) selects kernel clock '{KernelSource}', which conflicts with firmware Usart16910 mux '{fwClock.Usart16910Mux}' compiled from the main board.");
-            }
-        }
-        else
-        {
-            if (KernelSource != fwClock.Usart234578Mux)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"UART '{Name}' ({inst}) selects kernel clock '{KernelSource}', which conflicts with firmware Usart234578 mux '{fwClock.Usart234578Mux}' compiled from the main board.");
-            }
+            case UartClockMuxGroup.Lpuart1:
+                if (KernelSource != fwClock.Lpuart1Mux)
+                {
+                    ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                        $"UART '{Name}' ({inst}) selects kernel clock '{KernelSource}', which conflicts with firmware LPUART1 mux '{fwClock.Lpuart1Mux}' compiled from the main board.");
+                }
+                break;
+
+            case UartClockMuxGroup.Usart16910:
+                if (KernelSource != fwClock.Usart16910Mux)
+                {
+                    ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                        $"UART '{Name}' ({inst}) selects kernel clock '{KernelSource}', which conflicts with firmware Usart16910 mux '{fwClock.Usart16910Mux}' compiled from the main board.");
+                }
+                break;
+
+            default:
+                if (KernelSource != fwClock.Usart234578Mux)
+                {
+                    ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                        $"UART '{Name}' ({inst}) selects kernel clock '{KernelSource}', which conflicts with firmware Usart234578 mux '{fwClock.Usart234578Mux}' compiled from the main board.");
+                }
+                break;
         }
 
         if (!fwClock.HasZeroDivider)
@@ -330,8 +325,7 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
 
         try
         {
-            var initLine = Line.Baudrate > 0 ? Line : Line with { Baudrate = 115200 };
-            Part.ValidateUart(Instance, Tx, Rx, ToUartInit(initLine));
+            Part.ValidateUart(Instance, Tx, Rx);
             if (afOk)
                 _ = Part.UartAlternateFunction(Instance, Tx, Rx);
         }
@@ -344,7 +338,7 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
             else
             {
                 bool usesAnyDma = TxTransport == TransportMode.Dma || (IsRxEnabled && RxTransport == TransportMode.Dma);
-                string category = ex.Message.StartsWith("OSCFG_CLOCK:", StringComparison.Ordinal)
+                string category = ex.Message.StartsWith("OSCFG_CLOCK_CONFLICT:", StringComparison.Ordinal)
                     ? "OSCFG_CLOCK_CONFLICT"
                     : ex.Message.Contains("LPUART1", StringComparison.Ordinal)
                         ? (usesAnyDma ? "OSCFG_DMA_EXHAUSTED" : "OSCFG_CLOCK_CONFLICT")
@@ -416,9 +410,12 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
                 $"UART '{Name}' RX and TX must use distinct DMA streams.");
         }
 
-        string muxGroup = Instance.Name == "LPUART1"
-            ? "Lpuart1"
-            : IsApb2Uart(Instance.Name) ? "Usart16910" : "Usart234578";
+        string muxGroup = Instance.ClockMuxGroup switch
+        {
+            UartClockMuxGroup.Lpuart1 => "Lpuart1",
+            UartClockMuxGroup.Usart16910 => "Usart16910",
+            _ => "Usart234578"
+        };
         ctx.CheckConsistentValue(
             new ResourceKey("clock-mux", muxGroup),
             KernelSource.ToString(),
@@ -480,8 +477,8 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
             af,
             alternateFunction: true,
             openDrain: PinDrive == UartPinDrive.OpenDrain,
-            pullKind: MapPullKind(PinPull),
-            speedKind: (int)PinSpeed);
+            pull: PinPull,
+            speed: PinSpeed);
     }
 
     private CStruct BuildDmaConfig(ChipDmaStream stream, bool isRx, int requestNumber, Stm32H7DmaPriority priority, byte irqPriority) =>
@@ -497,65 +494,6 @@ public sealed class Stm32H7UartNode : UartNodeBase, IDeviceNode, IStm32H7ClockCo
         try { return isRx ? Instance.RxDmaRequestNumber : Instance.TxDmaRequestNumber; }
         catch (InvalidDataException) { return 0; }
     }
-
-    private static int MapPullKind(UartPinPull pull) => pull switch
-    {
-        UartPinPull.None => 0,
-        UartPinPull.Down => 2,
-        _ => 1
-    };
-
-    private static bool IsApb2Uart(string instance) =>
-        instance is "USART1" or "USART6" or "UART9" or "USART10";
-
-    private static (string BusGroupMacro, ulong BusGroupVal, string BusPeriphMacro, ulong BusPeriphVal, string PeriphClkMacro, ulong PeriphClkVal)
-        ResolveUartBusClock(string instanceName) => instanceName switch
-        {
-            "USART1"  => ("STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_USART1",  1UL << 4,  "RCC_PERIPHCLK_USART1",  1UL),
-            "USART6"  => ("STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_USART6",  1UL << 5,  "RCC_PERIPHCLK_USART6",  1UL),
-            "UART9"   => ("STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_UART9",   1UL << 6,  "RCC_PERIPHCLK_UART9",   1UL),
-            "USART10" => ("STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_USART10", 1UL << 7,  "RCC_PERIPHCLK_USART10", 1UL),
-            "USART2"  => ("STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_USART2",  1UL << 17, "RCC_PERIPHCLK_USART2",  2UL),
-            "USART3"  => ("STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_USART3",  1UL << 18, "RCC_PERIPHCLK_USART3",  2UL),
-            "UART4"   => ("STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_UART4",   1UL << 19, "RCC_PERIPHCLK_UART4",   2UL),
-            "UART5"   => ("STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_UART5",   1UL << 20, "RCC_PERIPHCLK_UART5",   2UL),
-            "UART7"   => ("STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_UART7",   1UL << 30, "RCC_PERIPHCLK_UART7",   2UL),
-            "UART8"   => ("STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_UART8",   1UL << 31, "RCC_PERIPHCLK_UART8",   2UL),
-            "LPUART1" => ("STM32H7_LL_BUS_APB4_GRP1", 9UL, "LL_APB4_GRP1_PERIPH_LPUART1", 1UL << 3,  "RCC_PERIPHCLK_LPUART1", 4UL),
-            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: Unsupported STM32H7 UART instance '{instanceName}'.")
-        };
-
-    private static UartInit ToUartInit(UartLineConfig line) => new()
-    {
-        BaudRate = line.Baudrate,
-        WordLength = line.DataBits switch
-        {
-            7 when line.Parity == UartParity.None => UartWordLengthChoice.UART_WORDLENGTH_7B,
-            7 => UartWordLengthChoice.UART_WORDLENGTH_8B,
-            8 when line.Parity == UartParity.None => UartWordLengthChoice.UART_WORDLENGTH_8B,
-            8 => UartWordLengthChoice.UART_WORDLENGTH_9B,
-            _ => UartWordLengthChoice.UART_WORDLENGTH_8B
-        },
-        StopBits = line.StopHalfBits switch
-        {
-            1 => UartStopBitsChoice.UART_STOPBITS_0_5,
-            2 => UartStopBitsChoice.UART_STOPBITS_1,
-            3 => UartStopBitsChoice.UART_STOPBITS_1_5,
-            4 => UartStopBitsChoice.UART_STOPBITS_2,
-            _ => UartStopBitsChoice.UART_STOPBITS_1
-        },
-        Parity = line.Parity switch
-        {
-            UartParity.Even => UartParityChoice.UART_PARITY_EVEN,
-            UartParity.Odd => UartParityChoice.UART_PARITY_ODD,
-            _ => UartParityChoice.UART_PARITY_NONE
-        },
-        Mode = UartModeChoice.UART_MODE_TX_RX,
-        HwFlowCtl = UartHwFlowCtlChoice.UART_HWCONTROL_NONE,
-        OverSampling = UartOverSamplingChoice.UART_OVERSAMPLING_16,
-        OneBitSampling = UartOneBitSamplingChoice.UART_ONE_BIT_SAMPLE_DISABLE,
-        ClockPrescaler = UartClockPrescalerChoice.UART_PRESCALER_DIV1
-    };
 }
 
 public static class Stm32H7Uart
@@ -575,9 +513,9 @@ public static class Stm32H7Uart
         ChipDmaStream? txDma = null,
         UartClockSource? kernelSource = null,
         uint? expectedKernelHz = null,
-        UartPinPull pinPull = UartPinPull.Up,
+        PinPull pinPull = PinPull.Up,
         UartPinDrive pinDrive = UartPinDrive.PushPull,
-        UartPinSpeed pinSpeed = UartPinSpeed.VeryHigh,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Low,
         Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Low,
         UartNvic? nvic = null,

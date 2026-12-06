@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 
@@ -70,19 +69,40 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         out string error)
     {
         ArgumentNullException.ThrowIfNull(constraints);
-        return Stm32H7Pll3Solver.TrySolve(
-            pllSourceHz: Plan.PllSourceHz,
-            constraints: constraints,
-            out solution,
-            out error,
-            maxWideVcoHz: Plan.MaxPll3WideVcoHz,
-            requireUsb48MHz: Plan.UsbSource == UsbClockSource.Pll3Q,
-            usbHostMode: Plan.UsbHostClockRequired,
-            manualPll3M: Plan.Pll3M,
-            manualPll3N: Plan.Pll3N,
-            manualPll3P: Plan.Pll3P,
-            manualPll3Q: Plan.Pll3Q,
-            manualPll3R: Plan.Pll3R);
+        bool requireUsb = Plan.UsbSource == UsbClockSource.Pll3Q;
+        bool requireUniformR = requireUsb && constraints.Count > 1;
+        if (!Stm32H7Pll3Solver.TrySolve(
+                pllSourceHz: Plan.PllSourceHz,
+                constraints: constraints,
+                out solution,
+                out error,
+                maxWideVcoHz: Plan.MaxPll3WideVcoHz,
+                requireUsb48MHz: requireUsb,
+                usbHostMode: Plan.UsbHostClockRequired,
+                manualPll3M: Plan.Pll3M,
+                manualPll3N: Plan.Pll3N,
+                manualPll3P: Plan.Pll3P,
+                manualPll3Q: Plan.Pll3Q,
+                manualPll3R: Plan.Pll3R,
+                requireUniformPll3R: requireUniformR))
+        {
+            return false;
+        }
+
+        // Enforce runtime stm32h7_ltdc.c OS_CONFIG_CONFLICT guard at Host build time:
+        // when UsbSource=Pll3Q locks PLL3Q, every board's LTDC must share the single Stage 0 PLL3R.
+        uint primaryR = solution.Pll3R;
+        if (requireUsb && solution.PanelDividers.Any(d => d.Pll3R != primaryR))
+        {
+            string divs = string.Join(", ", solution.PanelDividers.Select(d => $"{d.Label}=R{d.Pll3R}"));
+            error = $"UsbSource=Pll3Q locks PLL3 for USB 48 MHz and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), " +
+                    $"but LTDC panels require divergent PLL3R dividers ({divs}; primary R={primaryR}). " +
+                    $"Use UsbSource=Hsi48 or UsbSource=Pll1Q, or select panels sharing one PLL3R.";
+            solution = default;
+            return false;
+        }
+
+        return true;
     }
 
     public Stm32H7Pll3Solution SolvePll3ForPixelClocks(
@@ -216,12 +236,9 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         AdcClockSource adcSrc = Enum.IsDefined(Plan.AdcSource) ? Plan.AdcSource : AdcClockSource.None;
         FdcanClockSource fdcanSrc = Enum.IsDefined(Plan.FdcanSource) ? Plan.FdcanSource : FdcanClockSource.None;
         bool usbCrsSync = Plan.UsbCrsSync;
-        string pllSrcMacro = "RCC_PLLSOURCE_HSI";
-        ulong pllSrcVal = 0UL;
-        string sysSrcMacro = "RCC_SYSCLKSOURCE_HSI";
-        ulong sysSrcVal = 0UL;
-        string vosMacro = "PWR_REGULATOR_VOLTAGE_SCALE0";
-        ulong vosVal = 0UL;
+        CIdent pllSrcIdent = new("RCC_PLLSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
+        CIdent sysSrcIdent = new("RCC_SYSCLKSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
+        CIdent vosIdent = new("PWR_REGULATOR_VOLTAGE_SCALE0", HalPwrExHeader, 0UL, CIntKind.U32);
 
         if (!zeroDivider)
         {
@@ -229,30 +246,24 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
             {
                 cpuHz = Plan.CpuHz;
                 hclkHz = Plan.HclkHz;
-                var hal = Plan.HalFields([]);
-                if (hal.TryGetValue("PLLM", out var sM) && uint.TryParse(sM, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint m))
-                    pllM = m;
-                if (hal.TryGetValue("PLLN", out var sN) && uint.TryParse(sN, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint n))
-                    pllN = n;
-                if (hal.TryGetValue("PLLP", out var sP) && uint.TryParse(sP, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint p))
-                    pllP = p;
+                pllM = Plan.Pll1M;
+                pllN = Plan.Pll1N;
+                pllP = Plan.Pll1P;
                 if (Plan.SystemSource == SystemClockSource.Pll1P)
                     pll1Q = Plan.EffectivePll1Q;
-                if (hal.TryGetValue("PLLSource", out var ps))
+                pllSrcIdent = Plan.Pll1Source == Pll1ClockSource.HseCrystal
+                    ? new CIdent("RCC_PLLSOURCE_HSE", HalRccHeader, 2UL, CIntKind.U32)
+                    : new CIdent("RCC_PLLSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
+                sysSrcIdent = Plan.SystemSource == SystemClockSource.Pll1P
+                    ? new CIdent("RCC_SYSCLKSOURCE_PLLCLK", HalRccHeader, 3UL, CIntKind.U32)
+                    : new CIdent("RCC_SYSCLKSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
+                vosIdent = Plan.VosScale switch
                 {
-                    pllSrcMacro = ps;
-                    pllSrcVal = MapPllSourceValue(ps);
-                }
-                if (hal.TryGetValue("SYSCLKSource", out var ss))
-                {
-                    sysSrcMacro = ss;
-                    sysSrcVal = MapSysclkSourceValue(ss);
-                }
-                if (hal.TryGetValue("VosScale", out var vs))
-                {
-                    vosMacro = vs;
-                    vosVal = MapVosScaleValue(vs);
-                }
+                    Stm32H7VosScale.Scale1 => new CIdent("PWR_REGULATOR_VOLTAGE_SCALE1", HalPwrExHeader, 49152UL, CIntKind.U32),
+                    Stm32H7VosScale.Scale2 => new CIdent("PWR_REGULATOR_VOLTAGE_SCALE2", HalPwrExHeader, 32768UL, CIntKind.U32),
+                    Stm32H7VosScale.Scale3 => new CIdent("PWR_REGULATOR_VOLTAGE_SCALE3", HalPwrExHeader, 16384UL, CIntKind.U32),
+                    _ => new CIdent("PWR_REGULATOR_VOLTAGE_SCALE0", HalPwrExHeader, 0UL, CIntKind.U32)
+                };
             }
             catch (Exception ex) when (ex is InvalidDataException or DivideByZeroException)
             {
@@ -364,8 +375,8 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 new CField("pll3_p", new CInt(pll3P, CIntKind.U32)),
                 new CField("pll3_q", new CInt(pll3Q, CIntKind.U32)),
                 new CField("pll3_r", new CInt(pll3R, CIntKind.U32)),
-                new CField("pll_source", new CIdent(pllSrcMacro, HalRccHeader, pllSrcVal, CIntKind.U32)),
-                new CField("sysclk_source", new CIdent(sysSrcMacro, HalRccHeader, sysSrcVal, CIntKind.U32)),
+                new CField("pll_source", pllSrcIdent),
+                new CField("sysclk_source", sysSrcIdent),
                 new CField("sdmmc_source", sdmmcSrcVal),
                 new CField("usb_source", usbSrcVal),
                 new CField("fmc_source", fmcSrcVal),
@@ -374,7 +385,7 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 new CField("i2c4_source", i2c4SrcVal),
                 new CField("adc_source", adcSrcVal),
                 new CField("fdcan_source", fdcanSrcVal),
-                new CField("vos_scale", new CIdent(vosMacro, HalPwrExHeader, vosVal, CIntKind.U32)),
+                new CField("vos_scale", vosIdent),
                 new CField("mux_flags", muxVal),
                 new CField("usb_crs_sync", new CBool(usbCrsSync)),
                 new CField("supply_mode", supplyModeVal),
@@ -402,42 +413,43 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 continue;
 
             string loc = FormatDeviceLoc(uart.Source);
-            string inst = uart.Instance.Name;
-            if (inst == "LPUART1")
+            switch (uart.Instance.ClockMuxGroup)
             {
-                if (lpuart1Src is { } prev && prev != uart.KernelSource)
-                {
-                    if (enforceConsistency)
-                        throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: LPUART1 kernel clock sources conflict ('{prev}' vs '{uart.KernelSource}').");
-                }
-                else
-                {
-                    lpuart1Src = uart.KernelSource;
-                }
-            }
-            else if (inst is "USART1" or "USART6" or "UART9" or "USART10")
-            {
-                if (usart16910Src is { } prev && prev != uart.KernelSource)
-                {
-                    if (enforceConsistency)
-                        throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart16910 must select the same kernel clock source ('{prev}' vs '{uart.KernelSource}').");
-                }
-                else
-                {
-                    usart16910Src = uart.KernelSource;
-                }
-            }
-            else
-            {
-                if (usart234578Src is { } prev && prev != uart.KernelSource)
-                {
-                    if (enforceConsistency)
-                        throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart234578 must select the same kernel clock source ('{prev}' vs '{uart.KernelSource}').");
-                }
-                else
-                {
-                    usart234578Src = uart.KernelSource;
-                }
+                case UartClockMuxGroup.Lpuart1:
+                    if (lpuart1Src is { } prevLp && prevLp != uart.KernelSource)
+                    {
+                        if (enforceConsistency)
+                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: LPUART1 kernel clock sources conflict ('{prevLp}' vs '{uart.KernelSource}').");
+                    }
+                    else
+                    {
+                        lpuart1Src = uart.KernelSource;
+                    }
+                    break;
+
+                case UartClockMuxGroup.Usart16910:
+                    if (usart16910Src is { } prev16 && prev16 != uart.KernelSource)
+                    {
+                        if (enforceConsistency)
+                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart16910 must select the same kernel clock source ('{prev16}' vs '{uart.KernelSource}').");
+                    }
+                    else
+                    {
+                        usart16910Src = uart.KernelSource;
+                    }
+                    break;
+
+                default:
+                    if (usart234578Src is { } prev23 && prev23 != uart.KernelSource)
+                    {
+                        if (enforceConsistency)
+                            throw new InvalidDataException($"{loc} OSCFG_CLOCK_CONFLICT: UARTs sharing RCC mux Usart234578 must select the same kernel clock source ('{prev23}' vs '{uart.KernelSource}').");
+                    }
+                    else
+                    {
+                        usart234578Src = uart.KernelSource;
+                    }
+                    break;
             }
         }
 
@@ -465,6 +477,13 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
         {
             ctx.Error(source, "OSCFG_TOPOLOGY", $"Stm32H7ClockPlan requires an STM32H7 PartSelection chip, got '{chip.Name}'.");
             return;
+        }
+
+        if (Plan.LineProfile is { } planProfile &&
+            !string.Equals(planProfile.LineName, part.LineProfile.LineName, StringComparison.Ordinal))
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Clock plan for '{planProfile.LineName}' does not match chip '{part.Part}' ({part.LineProfile.LineName}).");
         }
 
         if (part.Errata.Count != 0)
@@ -517,29 +536,6 @@ public sealed class Stm32H7ClockPlanAdapter : IClockPlan
                 conflictCategory: "OSCFG_CLOCK_CONFLICT");
         }
     }
-
-    private static ulong MapPllSourceValue(string macro) => macro switch
-    {
-        "RCC_PLLSOURCE_HSE" => 2UL,
-        "RCC_PLLSOURCE_HSI" => 0UL,
-        _ => 0UL
-    };
-
-    private static ulong MapSysclkSourceValue(string macro) => macro switch
-    {
-        "RCC_SYSCLKSOURCE_PLLCLK" => 3UL,
-        "RCC_SYSCLKSOURCE_HSI" => 0UL,
-        _ => 0UL
-    };
-
-    private static ulong MapVosScaleValue(string macro) => macro switch
-    {
-        "PWR_REGULATOR_VOLTAGE_SCALE0" => 0UL,
-        "PWR_REGULATOR_VOLTAGE_SCALE1" => 49152UL,
-        "PWR_REGULATOR_VOLTAGE_SCALE2" => 32768UL,
-        "PWR_REGULATOR_VOLTAGE_SCALE3" => 16384UL,
-        _ => 0UL
-    };
 }
 
 public static class Stm32H7Clock

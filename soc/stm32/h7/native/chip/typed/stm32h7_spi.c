@@ -21,6 +21,8 @@
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_spi.h>
 
+#include "stm32h7_res_helpers.h"
+
 #define STM32H7_SPI_MAX_TSIZE 32768u
 #define SPI_HW_RES(c)         ((os_result){ (c), OS_DOMAIN_SPI, 0u, 0u })
 
@@ -59,19 +61,6 @@ _Static_assert(sizeof(stm32h7_spi_port) <= sizeof(stm32h7_spi_priv_storage),
                "stm32h7_spi_priv_storage too small");
 _Static_assert(_Alignof(stm32h7_spi_port) <= _Alignof(stm32h7_spi_priv_storage),
                "stm32h7_spi_priv_storage alignment insufficient");
-
-static inline bool deadline_expired(os_deadline deadline)
-{
-  if (deadline.monotonic_ns == 0u)
-    {
-      return true;
-    }
-  if (deadline.monotonic_ns == UINT64_MAX)
-    {
-      return false;
-    }
-  return os_typed_now_ns() >= deadline.monotonic_ns;
-}
 
 static void clear_all_spi_flags(SPI_TypeDef *spix)
 {
@@ -159,18 +148,25 @@ static void handle_dma_step_progress(stm32h7_spi_port *port,
 
   if ((events & STM32H7_DMA_EV_ERROR) != 0u)
     {
+      uint32_t step_len = port->step_len;
+
       disable_all_spi_irqs(spix);
       LL_SPI_DisableDMAReq_TX(spix);
       LL_SPI_DisableDMAReq_RX(spix);
-      (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, port->step_len);
-      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, port->step_len);
-      LL_SPI_Disable(spix);
-      clear_all_spi_flags(spix);
       port->xfer_active = false;
       port->active_is_dma = false;
       port->dma_waiting_eot = false;
       finish_status = SPI_HW_RES(OS_IO_ERROR);
       notify_bus = true;
+      spin_unlock_irqrestore(&port->lock, flags);
+
+      /* Drain both DMA streams outside spinlock before disabling SPI & notifying */
+      (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, step_len);
+      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, step_len);
+
+      flags = spin_lock_irqsave(&port->lock);
+      LL_SPI_Disable(spix);
+      clear_all_spi_flags(spix);
       spin_unlock_irqrestore(&port->lock, flags);
 
       if (notify_bus && port->family_bus != NULL)
@@ -312,18 +308,31 @@ static void stm32h7_spi_irq_handler(os_irq_listener *self)
           LL_SPI_IsActiveFlag_FRE(spix) ||
           LL_SPI_IsActiveFlag_MODF(spix))
         {
+          uint32_t step_len = port->step_len;
+
           disable_all_spi_irqs(spix);
           LL_SPI_DisableDMAReq_TX(spix);
           LL_SPI_DisableDMAReq_RX(spix);
-          (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, port->step_len);
-          (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, port->step_len);
-          LL_SPI_Disable(spix);
-          clear_all_spi_flags(spix);
           port->xfer_active = false;
           port->active_is_dma = false;
           port->dma_waiting_eot = false;
           finish_status = SPI_HW_RES(OS_IO_ERROR);
-          notify_bus = true;
+          spin_unlock_irqrestore(&port->lock, flags);
+
+          /* Drain DMA outside spinlock (xfer_active == false blocks stale ISRs) */
+          (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, step_len);
+          (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, step_len);
+
+          flags = spin_lock_irqsave(&port->lock);
+          LL_SPI_Disable(spix);
+          clear_all_spi_flags(spix);
+          spin_unlock_irqrestore(&port->lock, flags);
+
+          if (port->family_bus != NULL)
+            {
+              os_spi_backend_transfer_done(port->family_bus, finish_status);
+            }
+          return;
         }
       else if (port->dma_waiting_eot && LL_SPI_IsActiveFlag_EOT(spix))
         {
@@ -657,7 +666,7 @@ static os_result stm32h7_spi_xfer_poll(os_spi_backend *hw,
                   res = SPI_HW_RES(OS_CANCELLED);
                   goto cleanup;
                 }
-              if (deadline_expired(deadline))
+              if (os_typed_deadline_expired(deadline))
                 {
                   res = SPI_HW_RES(OS_TIMEOUT);
                   goto cleanup;
@@ -680,7 +689,7 @@ static os_result stm32h7_spi_xfer_poll(os_spi_backend *hw,
               res = SPI_HW_RES(OS_CANCELLED);
               goto cleanup;
             }
-          if (deadline_expired(deadline))
+          if (os_typed_deadline_expired(deadline))
             {
               res = SPI_HW_RES(OS_TIMEOUT);
               goto cleanup;
@@ -805,9 +814,9 @@ static os_result stm32h7_spi_xfer_dma(os_spi_backend *hw,
       &port->tx_dma_listener);
   if (res.code != OS_OK)
     {
-      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, len);
       LL_SPI_DisableDMAReq_RX(spix);
       spin_unlock_irqrestore(&port->lock, flags);
+      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, len);
       return res;
     }
 
@@ -830,6 +839,8 @@ static void stm32h7_spi_abort(os_spi_backend *hw)
 {
   stm32h7_spi_port *port = OS_CONTAINER_OF(hw, stm32h7_spi_port, backend);
   SPI_TypeDef *spix = port->hal.Instance;
+  bool was_dma = false;
+  uint32_t step_len = 0u;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&port->lock);
@@ -841,19 +852,33 @@ static void stm32h7_spi_abort(os_spi_backend *hw)
 
   disable_all_spi_irqs(spix);
 #ifdef CONFIG_OS_DMA
-  if (port->active_is_dma)
+  was_dma = port->active_is_dma;
+  step_len = port->step_len;
+  if (was_dma)
     {
       LL_SPI_DisableDMAReq_TX(spix);
       LL_SPI_DisableDMAReq_RX(spix);
-      (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, port->step_len);
-      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, port->step_len);
       port->dma_waiting_eot = false;
     }
 #endif
-  LL_SPI_Disable(spix);
-  clear_all_spi_flags(spix);
   port->xfer_active = false;
   port->active_is_dma = false;
+  spin_unlock_irqrestore(&port->lock, flags);
+
+#ifdef CONFIG_OS_DMA
+  if (was_dma)
+    {
+      (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, step_len);
+      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, step_len);
+    }
+#else
+  (void)was_dma;
+  (void)step_len;
+#endif
+
+  flags = spin_lock_irqsave(&port->lock);
+  LL_SPI_Disable(spix);
+  clear_all_spi_flags(spix);
   spin_unlock_irqrestore(&port->lock, flags);
 }
 
@@ -885,54 +910,6 @@ static const os_spi_backend_ops g_stm32h7_spi_ops =
   .abort     = stm32h7_spi_abort,
   .shutdown  = stm32h7_spi_shutdown
 };
-
-static const struct stm32h7_irq_config *spi_find_irq_config(
-    const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          return (const struct stm32h7_irq_config *)(uintptr_t)
-              dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
-#ifdef CONFIG_OS_DMA
-static uint32_t spi_count_dma_resources(const os_device_desc *dev)
-{
-  uint32_t count = 0u;
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return 0u;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_DMA &&
-          dev->resources[i].config != NULL)
-        {
-          count++;
-        }
-    }
-
-  return count;
-}
-#endif
 
 static os_result stm32h7_spi_probe(
     const os_device_desc *dev,
@@ -975,7 +952,7 @@ static os_result stm32h7_spi_probe(
   if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA ||
       fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
     {
-      if (spi_count_dma_resources(dev) < 2u)
+      if (stm32h7_count_resources(dev, OS_RESOURCE_DMA) < 2u)
         {
           memset(port, 0, sizeof(*port));
           return SPI_HW_RES(OS_CONFIG_CONFLICT);
@@ -1007,7 +984,8 @@ static os_result stm32h7_spi_probe(
       /* H9: roll back IRQ attach on probe failure */
       if (irq_attached)
         {
-          const struct stm32h7_irq_config *irq_cfg = spi_find_irq_config(dev);
+          const struct stm32h7_irq_config *irq_cfg =
+              stm32h7_find_irq_config(dev, 0u);
           if (irq_cfg != NULL)
             {
               stm32h7_irq_detach(irq_cfg->irqn);

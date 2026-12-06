@@ -4,14 +4,6 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public enum Stm32H7GpioSpeed : byte
-{
-    Low = 0,
-    Medium = 1,
-    High = 2,
-    VeryHigh = 3
-}
-
 public sealed class Stm32H7GpioNode : GpioNodeBase
 {
     private const string GpioDriverHeader = "<arch/chip/stm32h7_gpio_driver.h>";
@@ -37,7 +29,7 @@ public sealed class Stm32H7GpioNode : GpioNodeBase
 
     public PartSelection Part { get; }
     public ChipPin Pin { get; }
-    public Stm32H7GpioSpeed Speed { get; }
+    public PinSpeed Speed { get; }
     public byte IrqPriority { get; }
 
     public Stm32H7GpioNode(
@@ -52,7 +44,7 @@ public sealed class Stm32H7GpioNode : GpioNodeBase
         bool enableIrq = false,
         uint debounceMs = 0,
         byte irqPriority = 10,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.Low,
+        PinSpeed speed = PinSpeed.Low,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
@@ -94,12 +86,18 @@ public sealed class Stm32H7GpioNode : GpioNodeBase
             };
 
             bool initialPhysHigh = Direction == GpioDirection.Output && InitialPhysicalHigh;
+            PinPull pinPull = Pull switch
+            {
+                GpioPull.Up => PinPull.Up,
+                GpioPull.Down => PinPull.Down,
+                _ => PinPull.None
+            };
             var pinSpec = Stm32H7Providers.BuildPinSpec(
                 Pin,
                 alternate: 0u,
                 mode: pinMode,
-                pullKind: (int)Pull,
-                speedKind: (int)Speed,
+                pull: pinPull,
+                speed: Speed,
                 initialHigh: initialPhysHigh);
 
             var claims = new List<ResourceKey>(EnableIrq ? 2 : 1)
@@ -144,7 +142,7 @@ public sealed class Stm32H7GpioNode : GpioNodeBase
         if (!Enum.IsDefined(Speed))
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"GPIO '{Name}' speed ({Speed}) is not a valid Stm32H7GpioSpeed value.");
+                $"GPIO '{Name}' speed ({Speed}) is not a valid PinSpeed value.");
         }
 
         if (EnableIrq && IrqPriority is < 8 or > 15)
@@ -165,7 +163,7 @@ public static class Stm32H7Gpio
         GpioPull pull = GpioPull.None,
         bool activeLow = false,
         bool initialActive = false,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.Low,
+        PinSpeed speed = PinSpeed.Low,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>
@@ -193,7 +191,7 @@ public static class Stm32H7Gpio
         GpioPull pull = GpioPull.None,
         bool activeLow = false,
         bool initialActive = false,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.Low,
+        PinSpeed speed = PinSpeed.Low,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>
@@ -216,7 +214,7 @@ public static class Stm32H7Gpio
         ChipPin pin,
         bool activeLow = false,
         bool initialOn = false,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.Low,
+        PinSpeed speed = PinSpeed.Low,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>
@@ -241,7 +239,7 @@ public static class Stm32H7Gpio
         bool assertedInitially = false,
         GpioDrive drive = GpioDrive.PushPull,
         GpioPull pull = GpioPull.None,
-        Stm32H7GpioSpeed speed = Stm32H7GpioSpeed.Low,
+        PinSpeed speed = PinSpeed.Low,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>
@@ -282,7 +280,7 @@ public static class Stm32H7Gpio
             enableIrq: enableIrq,
             debounceMs: debounceMs,
             irqPriority: irqPriority,
-            speed: Stm32H7GpioSpeed.Low,
+            speed: PinSpeed.Low,
             source: source,
             callerFile: callerFile,
             callerMember: callerMember);

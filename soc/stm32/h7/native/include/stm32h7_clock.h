@@ -23,7 +23,6 @@ typedef struct stm32h7_clock_variant_ops_t
   bool (*configure_periph_mux)(const stm32h7_clock_config_t *cfg,
                                bool use_pll1,
                                RCC_PeriphCLKInitTypeDef *periph_init);
-  void (*enable_d2_sram_clocks)(void);
 } stm32h7_clock_variant_ops_t;
 
 extern const stm32h7_clock_variant_ops_t g_stm32h7_clock_variant_ops;

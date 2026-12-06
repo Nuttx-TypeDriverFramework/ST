@@ -1,11 +1,8 @@
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
-using ST.STM32.STM32H7.STM32H723;
 
 namespace ST.STM32.STM32H7.Host;
-
-public enum I2cPinSpeed { Low = 0, Medium = 1, High = 2, VeryHigh = 3 }
 
 public readonly record struct I2cNvic(byte I2c = 8, byte RxDma = 8, byte TxDma = 8)
 {
@@ -53,7 +50,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
     public uint FallTimeNs { get; }
     public bool AnalogFilter { get; }
     public byte Dnf { get; }
-    public I2cPinSpeed PinSpeed { get; }
+    public PinSpeed PinSpeed { get; }
     public ChipDmaStream? RxDma { get; }
     public ChipDmaStream? TxDma { get; }
     public Stm32H7DmaPriority RxDmaPriority { get; }
@@ -79,7 +76,7 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
         uint maxSessions = 8,
         bool analogFilter = true,
         byte dnf = 0,
-        I2cPinSpeed pinSpeed = I2cPinSpeed.High,
+        PinSpeed pinSpeed = PinSpeed.High,
         Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
         Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
         I2cNvic? nvic = null,
@@ -476,13 +473,13 @@ public sealed class Stm32H7I2cNode : I2cBusNodeBase, IStm32H7ClockConsumer
         {
         }
 
-        int pullKind = PullUp == I2cPullUp.InternalWeak ? 1 : 0;
+        PinPull pull = PullUp == I2cPullUp.InternalWeak ? PinPull.Up : PinPull.None;
         return Stm32H7Providers.BuildPinSpec(
             pin,
             alternate: af,
             mode: Stm32H7GpioPinMode.AlternateOpenDrain,
-            pullKind: pullKind,
-            speedKind: (int)PinSpeed,
+            pull: pull,
+            speed: PinSpeed,
             initialHigh: true);
     }
 }
@@ -507,7 +504,7 @@ public static class Stm32H7I2c
         uint maxSessions = 8,
         bool analogFilter = true,
         byte dnf = 0,
-        I2cPinSpeed pinSpeed = I2cPinSpeed.High,
+        PinSpeed pinSpeed = PinSpeed.High,
         Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
         Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
         I2cNvic? nvic = null,

@@ -2,44 +2,15 @@ using System.Collections.Frozen;
 
 namespace ST.STM32.STM32H7.STM32H723;
 
-// Pin alternate-function table imported from ST STM32_open_pin_data,
-// mcu/IP/GPIO-STM32H72_gpio_v1_0_Modes.xml
+// STM32H723 alternate-function deltas (133 entries) merged over Stm32H7BasePinAfData.CommonSignals (333 entries).
+// Imported from ST STM32_open_pin_data, mcu/IP/GPIO-STM32H72_gpio_v1_0_Modes.xml
 // SHA256 3589056b6537a909d273b6cd2a3acc3fe3faf8c07139ab02f95309ca0ee4c0bd
 public static class H723PinAfData
 {
     public static readonly FrozenDictionary<(string Pin, string Signal), byte> Signals =
-        new KeyValuePair<(string Pin, string Signal), byte>[]
-        {
-            new(("PA11", "UART4_RX"), 6),
-            new(("PA1", "UART4_RX"), 8),
-            new(("PB8", "UART4_RX"), 8),
-            new(("PC11", "UART4_RX"), 8),
-            new(("PD0", "UART4_RX"), 8),
-            new(("PH14", "UART4_RX"), 8),
-            new(("PA12", "UART4_TX"), 6),
-            new(("PA0", "UART4_TX"), 8),
-            new(("PB9", "UART4_TX"), 8),
-            new(("PC10", "UART4_TX"), 8),
-            new(("PD1", "UART4_TX"), 8),
-            new(("PH13", "UART4_TX"), 8),
-            new(("PD2", "UART5_RX"), 8),
-            new(("PB12", "UART5_RX"), 14),
-            new(("PB5", "UART5_RX"), 14),
-            new(("PC12", "UART5_TX"), 8),
-            new(("PB13", "UART5_TX"), 14),
-            new(("PB6", "UART5_TX"), 14),
-            new(("PE7", "UART7_RX"), 7),
-            new(("PF6", "UART7_RX"), 7),
-            new(("PA8", "UART7_RX"), 11),
-            new(("PB3", "UART7_RX"), 11),
-            new(("PE8", "UART7_TX"), 7),
-            new(("PF7", "UART7_TX"), 7),
-            new(("PA15", "UART7_TX"), 11),
-            new(("PB4", "UART7_TX"), 11),
-            new(("PE0", "UART8_RX"), 8),
-            new(("PJ9", "UART8_RX"), 8),
-            new(("PE1", "UART8_TX"), 8),
-            new(("PJ8", "UART8_TX"), 8),
+        Stm32H7BasePinAfData.MergeSignals(
+        [
+            // ===== UART / USART / LPUART =====
             new(("PD14", "UART9_RX"), 11),
             new(("PG0", "UART9_RX"), 11),
             new(("PD15", "UART9_TX"), 11),
@@ -48,255 +19,43 @@ public static class H723PinAfData
             new(("PG11", "USART10_RX"), 4),
             new(("PG12", "USART10_TX"), 4),
             new(("PE3", "USART10_TX"), 11),
-            new(("PB15", "USART1_RX"), 4),
-            new(("PA10", "USART1_RX"), 7),
-            new(("PB7", "USART1_RX"), 7),
-            new(("PB14", "USART1_TX"), 4),
-            new(("PA9", "USART1_TX"), 7),
-            new(("PB6", "USART1_TX"), 7),
-            new(("PA3", "USART2_RX"), 7),
-            new(("PD6", "USART2_RX"), 7),
-            new(("PA2", "USART2_TX"), 7),
-            new(("PD5", "USART2_TX"), 7),
-            new(("PB11", "USART3_RX"), 7),
-            new(("PC11", "USART3_RX"), 7),
-            new(("PD9", "USART3_RX"), 7),
-            new(("PB10", "USART3_TX"), 7),
-            new(("PC10", "USART3_TX"), 7),
-            new(("PD8", "USART3_TX"), 7),
-            new(("PC7", "USART6_RX"), 7),
-            new(("PG9", "USART6_RX"), 7),
-            new(("PC6", "USART6_TX"), 7),
-            new(("PG14", "USART6_TX"), 7),
-            new(("PA9", "LPUART1_TX"), 3),
-            new(("PA10", "LPUART1_RX"), 3),
-            new(("PA11", "LPUART1_CTS"), 3),
-            new(("PA12", "LPUART1_RTS"), 3),
-            new(("PB6", "LPUART1_TX"), 8),
-            new(("PB7", "LPUART1_RX"), 8),
-            new(("PA4", "SPI1_NSS"), 5),
-            new(("PA5", "SPI1_SCK"), 5),
-            new(("PA6", "SPI1_MISO"), 5),
-            new(("PA7", "SPI1_MOSI"), 5),
-            new(("PA15", "SPI1_NSS"), 5),
-            new(("PB3", "SPI1_SCK"), 5),
-            new(("PB4", "SPI1_MISO"), 5),
-            new(("PB5", "SPI1_MOSI"), 5),
-            new(("PD7", "SPI1_MOSI"), 5),
-            new(("PG9", "SPI1_MISO"), 5),
-            new(("PG10", "SPI1_NSS"), 5),
-            new(("PG11", "SPI1_SCK"), 5),
-            new(("PA9", "SPI2_SCK"), 5),
-            new(("PA11", "SPI2_NSS"), 5),
-            new(("PA12", "SPI2_SCK"), 5),
-            new(("PB4", "SPI2_NSS"), 7),
-            new(("PB9", "SPI2_NSS"), 5),
-            new(("PB10", "SPI2_SCK"), 5),
-            new(("PB12", "SPI2_NSS"), 5),
-            new(("PB13", "SPI2_SCK"), 5),
-            new(("PB14", "SPI2_MISO"), 5),
-            new(("PB15", "SPI2_MOSI"), 5),
-            new(("PC1", "SPI2_MOSI"), 5),
-            new(("PC2", "SPI2_MISO"), 5),
-            new(("PC2_C", "SPI2_MISO"), 5),
-            new(("PC3", "SPI2_MOSI"), 5),
-            new(("PC3_C", "SPI2_MOSI"), 5),
-            new(("PD3", "SPI2_SCK"), 5),
-            new(("PI0", "SPI2_NSS"), 5),
-            new(("PI1", "SPI2_SCK"), 5),
-            new(("PI2", "SPI2_MISO"), 5),
-            new(("PI3", "SPI2_MOSI"), 5),
-            new(("PA4", "SPI3_NSS"), 6),
-            new(("PA15", "SPI3_NSS"), 6),
-            new(("PB2", "SPI3_MOSI"), 7),
-            new(("PB3", "SPI3_SCK"), 6),
-            new(("PB4", "SPI3_MISO"), 6),
-            new(("PB5", "SPI3_MOSI"), 7),
-            new(("PC10", "SPI3_SCK"), 6),
-            new(("PC11", "SPI3_MISO"), 6),
-            new(("PC12", "SPI3_MOSI"), 6),
-            new(("PD6", "SPI3_MOSI"), 5),
-            new(("PE2", "SPI4_SCK"), 5),
-            new(("PE4", "SPI4_NSS"), 5),
-            new(("PE5", "SPI4_MISO"), 5),
-            new(("PE6", "SPI4_MOSI"), 5),
-            new(("PE11", "SPI4_NSS"), 5),
-            new(("PE12", "SPI4_SCK"), 5),
-            new(("PE13", "SPI4_MISO"), 5),
-            new(("PE14", "SPI4_MOSI"), 5),
-            new(("PF6", "SPI5_NSS"), 5),
-            new(("PF7", "SPI5_SCK"), 5),
-            new(("PF8", "SPI5_MISO"), 5),
-            new(("PF9", "SPI5_MOSI"), 5),
-            new(("PF11", "SPI5_MOSI"), 5),
-            new(("PH5", "SPI5_NSS"), 5),
-            new(("PH6", "SPI5_SCK"), 5),
-            new(("PH7", "SPI5_MISO"), 5),
-            new(("PJ10", "SPI5_MOSI"), 5),
-            new(("PJ11", "SPI5_MISO"), 5),
-            new(("PK0", "SPI5_SCK"), 5),
-            new(("PK1", "SPI5_NSS"), 5),
+
+            // ===== SPI1..SPI6 =====
             new(("PA0", "SPI6_NSS"), 5),
             new(("PA0_C", "SPI6_NSS"), 5),
-            new(("PA4", "SPI6_NSS"), 8),
-            new(("PA5", "SPI6_SCK"), 8),
-            new(("PA6", "SPI6_MISO"), 8),
-            new(("PA7", "SPI6_MOSI"), 8),
-            new(("PA15", "SPI6_NSS"), 7),
-            new(("PB3", "SPI6_SCK"), 8),
-            new(("PB4", "SPI6_MISO"), 8),
-            new(("PB5", "SPI6_MOSI"), 8),
             new(("PC12", "SPI6_SCK"), 5),
-            new(("PG8", "SPI6_NSS"), 5),
-            new(("PG12", "SPI6_MISO"), 5),
-            new(("PG13", "SPI6_SCK"), 5),
-            new(("PG14", "SPI6_MOSI"), 5),
-            new(("PB8", "SDMMC1_CKIN"), 7),
-            new(("PB9", "SDMMC1_CDIR"), 7),
-            new(("PC6", "SDMMC1_D0DIR"), 8),
-            new(("PC7", "SDMMC1_D123DIR"), 8),
+
+            // ===== SDMMC1 & SDMMC2 =====
             new(("PB13", "SDMMC1_D0"), 12),
-            new(("PC8", "SDMMC1_D0"), 12),
-            new(("PC9", "SDMMC1_D1"), 12),
-            new(("PC10", "SDMMC1_D2"), 12),
-            new(("PC11", "SDMMC1_D3"), 12),
-            new(("PB8", "SDMMC1_D4"), 12),
-            new(("PB9", "SDMMC1_D5"), 12),
-            new(("PC6", "SDMMC1_D6"), 12),
-            new(("PC7", "SDMMC1_D7"), 12),
-            new(("PC12", "SDMMC1_CK"), 12),
-            new(("PD2", "SDMMC1_CMD"), 12),
-            new(("PA0", "SDMMC2_CMD"), 9),
             new(("PA0_C", "SDMMC2_CMD"), 9),
-            new(("PB3", "SDMMC2_D2"), 9),
-            new(("PB4", "SDMMC2_D3"), 9),
-            new(("PB14", "SDMMC2_D0"), 9),
-            new(("PB15", "SDMMC2_D1"), 9),
-            new(("PC1", "SDMMC2_CK"), 9),
-            new(("PB8", "SDMMC2_D4"), 10),
-            new(("PB9", "SDMMC2_D5"), 10),
             new(("PC4", "SDMMC2_CKIN"), 10),
-            new(("PC6", "SDMMC2_D6"), 10),
-            new(("PC7", "SDMMC2_D7"), 10),
-            new(("PG11", "SDMMC2_D2"), 10),
-            new(("PG12", "SDMMC2_D3"), 10),
             new(("PG13", "SDMMC2_D6"), 10),
             new(("PG14", "SDMMC2_D7"), 10),
-            new(("PD6", "SDMMC2_CK"), 11),
-            new(("PD7", "SDMMC2_CMD"), 11),
-            new(("PG9", "SDMMC2_D0"), 11),
-            new(("PG10", "SDMMC2_D1"), 11),
-            // USB1_OTG_HS embedded FS + OTG control signals (exact STM32H723ZGTx.xml names, AF10)
+
+            // ===== USB OTG =====
             new(("PA8", "USB_OTG_HS_SOF"), 10),
             new(("PA10", "USB_OTG_HS_ID"), 10),
             new(("PA11", "USB_OTG_HS_DM"), 10),
             new(("PA12", "USB_OTG_HS_DP"), 10),
-            // USB1_OTG_HS external ULPI PHY signals (all 12 pins, AF10)
-            new(("PA5", "USB_OTG_HS_ULPI_CK"), 10),
-            new(("PC0", "USB_OTG_HS_ULPI_STP"), 10),
-            new(("PC2_C", "USB_OTG_HS_ULPI_DIR"), 10),
-            new(("PC2", "USB_OTG_HS_ULPI_DIR"), 10),
-            new(("PC3_C", "USB_OTG_HS_ULPI_NXT"), 10),
-            new(("PC3", "USB_OTG_HS_ULPI_NXT"), 10),
-            new(("PA3", "USB_OTG_HS_ULPI_D0"), 10),
-            new(("PB0", "USB_OTG_HS_ULPI_D1"), 10),
-            new(("PB1", "USB_OTG_HS_ULPI_D2"), 10),
-            new(("PB10", "USB_OTG_HS_ULPI_D3"), 10),
-            new(("PB11", "USB_OTG_HS_ULPI_D4"), 10),
-            new(("PB12", "USB_OTG_HS_ULPI_D5"), 10),
-            new(("PB13", "USB_OTG_HS_ULPI_D6"), 10),
-            new(("PB5", "USB_OTG_HS_ULPI_D7"), 10),
-            // FMC SDRAM signals (exact STM32H723ZGTx.xml / DS13313 mappings)
-            // Address A0..A12 (AF12)
-            new(("PF0", "FMC_A0"), 12),
-            new(("PF1", "FMC_A1"), 12),
-            new(("PF2", "FMC_A2"), 12),
-            new(("PF3", "FMC_A3"), 12),
-            new(("PF4", "FMC_A4"), 12),
-            new(("PF5", "FMC_A5"), 12),
-            new(("PF12", "FMC_A6"), 12),
-            new(("PF13", "FMC_A7"), 12),
-            new(("PF14", "FMC_A8"), 12),
-            new(("PF15", "FMC_A9"), 12),
-            new(("PG0", "FMC_A10"), 12),
-            new(("PG1", "FMC_A11"), 12),
-            new(("PG2", "FMC_A12"), 12),
-            // Bank Address BA0..BA1 (AF12)
-            new(("PG4", "FMC_BA0"), 12),
-            new(("PG5", "FMC_BA1"), 12),
-            // Data D0..D15 (AF12 standard + H723 AF1 alternates on PC12/PD2/PC0)
-            new(("PD14", "FMC_D0"), 12),
-            new(("PD15", "FMC_D1"), 12),
-            new(("PD0", "FMC_D2"), 12),
-            new(("PD1", "FMC_D3"), 12),
-            new(("PE7", "FMC_D4"), 12),
-            new(("PE8", "FMC_D5"), 12),
-            new(("PE9", "FMC_D6"), 12),
+
+            // ===== FMC SDRAM =====
             new(("PC12", "FMC_D6"), 1),
-            new(("PE10", "FMC_D7"), 12),
             new(("PD2", "FMC_D7"), 1),
             new(("PA4", "FMC_D8"), 12),
-            new(("PE11", "FMC_D8"), 12),
             new(("PA5", "FMC_D9"), 12),
-            new(("PE12", "FMC_D9"), 12),
             new(("PB14", "FMC_D10"), 12),
-            new(("PE13", "FMC_D10"), 12),
             new(("PB15", "FMC_D11"), 12),
-            new(("PE14", "FMC_D11"), 12),
-            new(("PE15", "FMC_D12"), 12),
             new(("PC0", "FMC_D12"), 1),
-            new(("PD8", "FMC_D13"), 12),
-            new(("PD9", "FMC_D14"), 12),
-            new(("PD10", "FMC_D15"), 12),
-            // Byte Masks NBL0..NBL1 (AF12)
-            new(("PE0", "FMC_NBL0"), 12),
-            new(("PE1", "FMC_NBL1"), 12),
-            // SDRAM Control (AF12, including PC2_C/PC3_C analog-switch pads)
-            new(("PG8", "FMC_SDCLK"), 12),
-            new(("PF11", "FMC_SDNRAS"), 12),
-            new(("PG15", "FMC_SDNCAS"), 12),
-            new(("PC0", "FMC_SDNWE"), 12),
             new(("PA7", "FMC_SDNWE"), 12),
-            new(("PC2_C", "FMC_SDNE0"), 12),
-            new(("PC2", "FMC_SDNE0"), 12),
             new(("PC4", "FMC_SDNE0"), 12),
-            new(("PC3_C", "FMC_SDCKE0"), 12),
-            new(("PC3", "FMC_SDCKE0"), 12),
             new(("PC5", "FMC_SDCKE0"), 12),
-            new(("PB6", "FMC_SDNE1"), 12),
-            new(("PB5", "FMC_SDCKE1"), 12),
-            // I2C1..I2C5 signals (exact STM32H723ZGTx.xml / DS13313 Table 10 mappings)
-            // I2C1 (AF4)
-            new(("PB5", "I2C1_SMBA"), 4),
-            new(("PB6", "I2C1_SCL"), 4),
-            new(("PB7", "I2C1_SDA"), 4),
-            new(("PB8", "I2C1_SCL"), 4),
-            new(("PB9", "I2C1_SDA"), 4),
-            // I2C2 (AF4)
-            new(("PB10", "I2C2_SCL"), 4),
-            new(("PB11", "I2C2_SDA"), 4),
-            new(("PB12", "I2C2_SMBA"), 4),
-            new(("PF0", "I2C2_SDA"), 4),
-            new(("PF1", "I2C2_SCL"), 4),
-            new(("PF2", "I2C2_SMBA"), 4),
-            // I2C3 (AF4)
-            new(("PA8", "I2C3_SCL"), 4),
+
+            // ===== I2C =====
             new(("PA9", "I2C3_SMBA"), 4),
-            new(("PC9", "I2C3_SDA"), 4),
-            // I2C4 (AF4 / AF6 / AF11)
             new(("PD11", "I2C4_SMBA"), 4),
-            new(("PD12", "I2C4_SCL"), 4),
-            new(("PD13", "I2C4_SDA"), 4),
             new(("PF13", "I2C4_SMBA"), 4),
-            new(("PF14", "I2C4_SCL"), 4),
-            new(("PF15", "I2C4_SDA"), 4),
             new(("PB5", "I2C4_SMBA"), 6),
-            new(("PB6", "I2C4_SCL"), 6),
-            new(("PB7", "I2C4_SDA"), 6),
-            new(("PB8", "I2C4_SCL"), 6),
-            new(("PB9", "I2C4_SDA"), 6),
             new(("PB9", "I2C4_SMBA"), 11),
-            // I2C5 (AF4 / AF6, STM32H723/H733 exclusive)
             new(("PC10", "I2C5_SDA"), 4),
             new(("PC11", "I2C5_SCL"), 4),
             new(("PC12", "I2C5_SMBA"), 4),
@@ -306,78 +65,9 @@ public static class H723PinAfData
             new(("PF0", "I2C5_SDA"), 6),
             new(("PF1", "I2C5_SCL"), 6),
             new(("PF2", "I2C5_SMBA"), 6),
-            // TIM1..5, 8, 12..17, 23..24 CH1..CH4 signals (exact STM32H723ZGTx.xml / DS13313 Table 10 mappings)
-            // TIM1 (AF1)
-            new(("PA8", "TIM1_CH1"), 1),
-            new(("PE9", "TIM1_CH1"), 1),
-            new(("PA9", "TIM1_CH2"), 1),
-            new(("PE11", "TIM1_CH2"), 1),
-            new(("PA10", "TIM1_CH3"), 1),
-            new(("PE13", "TIM1_CH3"), 1),
-            new(("PA11", "TIM1_CH4"), 1),
-            new(("PE14", "TIM1_CH4"), 1),
-            // TIM2 (AF1)
-            new(("PA0", "TIM2_CH1"), 1),
-            new(("PA5", "TIM2_CH1"), 1),
-            new(("PA15", "TIM2_CH1"), 1),
-            new(("PA1", "TIM2_CH2"), 1),
-            new(("PB3", "TIM2_CH2"), 1),
-            new(("PA2", "TIM2_CH3"), 1),
-            new(("PB10", "TIM2_CH3"), 1),
-            new(("PA3", "TIM2_CH4"), 1),
-            new(("PB11", "TIM2_CH4"), 1),
-            // TIM3 (AF2)
-            new(("PA6", "TIM3_CH1"), 2),
-            new(("PB4", "TIM3_CH1"), 2),
-            new(("PC6", "TIM3_CH1"), 2),
-            new(("PA7", "TIM3_CH2"), 2),
-            new(("PB5", "TIM3_CH2"), 2),
-            new(("PC7", "TIM3_CH2"), 2),
-            new(("PB0", "TIM3_CH3"), 2),
-            new(("PC8", "TIM3_CH3"), 2),
-            new(("PB1", "TIM3_CH4"), 2),
-            new(("PC9", "TIM3_CH4"), 2),
-            // TIM4 (AF2)
-            new(("PB6", "TIM4_CH1"), 2),
-            new(("PD12", "TIM4_CH1"), 2),
-            new(("PB7", "TIM4_CH2"), 2),
-            new(("PD13", "TIM4_CH2"), 2),
-            new(("PB8", "TIM4_CH3"), 2),
-            new(("PD14", "TIM4_CH3"), 2),
-            new(("PB9", "TIM4_CH4"), 2),
-            new(("PD15", "TIM4_CH4"), 2),
-            // TIM5 (AF2)
-            new(("PA0", "TIM5_CH1"), 2),
-            new(("PA1", "TIM5_CH2"), 2),
-            new(("PA2", "TIM5_CH3"), 2),
-            new(("PA3", "TIM5_CH4"), 2),
-            // TIM8 (AF3)
-            new(("PC6", "TIM8_CH1"), 3),
-            new(("PC7", "TIM8_CH2"), 3),
-            new(("PC8", "TIM8_CH3"), 3),
-            new(("PC9", "TIM8_CH4"), 3),
-            // TIM12 (AF2)
-            new(("PB14", "TIM12_CH1"), 2),
-            new(("PB15", "TIM12_CH2"), 2),
-            // TIM13 (AF9)
-            new(("PA6", "TIM13_CH1"), 9),
-            new(("PF8", "TIM13_CH1"), 9),
-            // TIM14 (AF9)
-            new(("PA7", "TIM14_CH1"), 9),
-            new(("PF9", "TIM14_CH1"), 9),
-            // TIM15 (AF4 on PA2/PA3/PE5/PE6; AF2 on PC12 per DS13313)
-            new(("PA2", "TIM15_CH1"), 4),
+
+            // ===== TIM =====
             new(("PC12", "TIM15_CH1"), 2),
-            new(("PE5", "TIM15_CH1"), 4),
-            new(("PA3", "TIM15_CH2"), 4),
-            new(("PE6", "TIM15_CH2"), 4),
-            // TIM16 (AF1)
-            new(("PB8", "TIM16_CH1"), 1),
-            new(("PF6", "TIM16_CH1"), 1),
-            // TIM17 (AF1)
-            new(("PB9", "TIM17_CH1"), 1),
-            new(("PF7", "TIM17_CH1"), 1),
-            // TIM23 (AF13, STM32H723/H733 exclusive)
             new(("PF0", "TIM23_CH1"), 13),
             new(("PF6", "TIM23_CH1"), 13),
             new(("PG12", "TIM23_CH1"), 13),
@@ -389,76 +79,34 @@ public static class H723PinAfData
             new(("PG14", "TIM23_CH3"), 13),
             new(("PF3", "TIM23_CH4"), 13),
             new(("PF9", "TIM23_CH4"), 13),
-            // TIM24 (AF14, STM32H723/H733 exclusive)
             new(("PF11", "TIM24_CH1"), 14),
             new(("PF12", "TIM24_CH2"), 14),
             new(("PF13", "TIM24_CH3"), 14),
             new(("PF14", "TIM24_CH4"), 14),
-            // FDCAN1/2/3 signals (exact STM32H723ZGTx.xml / DS13313 Table 10 mappings)
-            // FDCAN1 (AF9)
-            new(("PA11", "FDCAN1_RX"), 9),
-            new(("PA12", "FDCAN1_TX"), 9),
-            new(("PB8", "FDCAN1_RX"), 9),
-            new(("PB9", "FDCAN1_TX"), 9),
-            new(("PD0", "FDCAN1_RX"), 9),
-            new(("PD1", "FDCAN1_TX"), 9),
-            // FDCAN2 (AF9)
-            new(("PB5", "FDCAN2_RX"), 9),
-            new(("PB6", "FDCAN2_TX"), 9),
-            new(("PB12", "FDCAN2_RX"), 9),
-            new(("PB13", "FDCAN2_TX"), 9),
-            // FDCAN3 (AF2 on PF6/PF7/PG9/PG10, AF5 on PD12/PD13)
+
+            // ===== FDCAN =====
             new(("PF6", "FDCAN3_RX"), 2),
             new(("PF7", "FDCAN3_TX"), 2),
             new(("PG9", "FDCAN3_TX"), 2),
             new(("PG10", "FDCAN3_RX"), 2),
             new(("PD12", "FDCAN3_RX"), 5),
             new(("PD13", "FDCAN3_TX"), 5),
-            // ETH MII/RMII signals (exact STM32H723ZGTx.xml / DS13313 Table 10 mappings, all AF11)
-            new(("PC1", "ETH_MDC"), 11),
-            new(("PA2", "ETH_MDIO"), 11),
-            new(("PA1", "ETH_REF_CLK"), 11),
-            new(("PA1", "ETH_RX_CLK"), 11),
-            new(("PA7", "ETH_CRS_DV"), 11),
-            new(("PA7", "ETH_RX_DV"), 11),
-            new(("PC4", "ETH_RXD0"), 11),
-            new(("PC5", "ETH_RXD1"), 11),
-            new(("PB0", "ETH_RXD2"), 11),
-            new(("PB1", "ETH_RXD3"), 11),
-            new(("PB10", "ETH_RX_ER"), 11),
-            new(("PB11", "ETH_TX_EN"), 11),
-            new(("PG11", "ETH_TX_EN"), 11),
-            new(("PB12", "ETH_TXD0"), 11),
-            new(("PG13", "ETH_TXD0"), 11),
-            new(("PB13", "ETH_TXD1"), 11),
-            new(("PG12", "ETH_TXD1"), 11),
-            new(("PG14", "ETH_TXD1"), 11),
-            new(("PC2_C", "ETH_TXD2"), 11),
-            new(("PC2", "ETH_TXD2"), 11),
-            new(("PE2", "ETH_TXD3"), 11),
-            new(("PB8", "ETH_TXD3"), 11),
-            new(("PC3_C", "ETH_TX_CLK"), 11),
-            new(("PC3", "ETH_TX_CLK"), 11),
+
+            // ===== ETH MII/RMII =====
             new(("PB2", "ETH_TX_ER"), 11),
             new(("PA9", "ETH_TX_ER"), 11),
-            new(("PA0", "ETH_CRS"), 11),
-            new(("PA3", "ETH_COL"), 11),
-            new(("PB5", "ETH_PPS_OUT"), 11),
-            new(("PG8", "ETH_PPS_OUT"), 11),
-            // OCTOSPIM_P1 signals (exact STM32H723ZGTx.xml / DS13313 Table 10 mappings)
-            // NCS
+
+            // ===== OCTOSPIM =====
             new(("PG6", "OCTOSPIM_P1_NCS"), 10),
             new(("PB6", "OCTOSPIM_P1_NCS"), 10),
             new(("PB10", "OCTOSPIM_P1_NCS"), 9),
             new(("PC11", "OCTOSPIM_P1_NCS"), 9),
             new(("PE11", "OCTOSPIM_P1_NCS"), 11),
-            // CLK / NCLK
             new(("PB2", "OCTOSPIM_P1_CLK"), 9),
             new(("PF10", "OCTOSPIM_P1_CLK"), 9),
             new(("PA3", "OCTOSPIM_P1_CLK"), 12),
             new(("PF11", "OCTOSPIM_P1_NCLK"), 9),
             new(("PB12", "OCTOSPIM_P1_NCLK"), 3),
-            // IO0..IO3 (Note: PF6..PF9 are AF10 on H723, NOT AF9!)
             new(("PF8", "OCTOSPIM_P1_IO0"), 10),
             new(("PF9", "OCTOSPIM_P1_IO1"), 10),
             new(("PF7", "OCTOSPIM_P1_IO2"), 10),
@@ -482,7 +130,6 @@ public static class H723PinAfData
             new(("PC2", "OCTOSPIM_P1_IO2"), 9),
             new(("PC3_C", "OCTOSPIM_P1_IO0"), 9),
             new(("PC3", "OCTOSPIM_P1_IO0"), 9),
-            // IO4..IO7 & DQS
             new(("PC1", "OCTOSPIM_P1_IO4"), 10),
             new(("PC2_C", "OCTOSPIM_P1_IO5"), 4),
             new(("PC2", "OCTOSPIM_P1_IO5"), 4),
@@ -501,18 +148,13 @@ public static class H723PinAfData
             new(("PA1", "OCTOSPIM_P1_DQS"), 12),
             new(("PB2", "OCTOSPIM_P1_DQS"), 10),
             new(("PC5", "OCTOSPIM_P1_DQS"), 10),
-            // OCTOSPIM_P2 signals (exact STM32H723ZGTx.xml / DS13313 Table 10 mappings)
-            // NCS (Note: PG12 is AF3 on H723 because AF9 is LTDC_B4)
             new(("PG12", "OCTOSPIM_P2_NCS"), 3),
-            // CLK / NCLK
             new(("PF4", "OCTOSPIM_P2_CLK"), 9),
             new(("PF5", "OCTOSPIM_P2_NCLK"), 9),
-            // IO0..IO3
             new(("PF0", "OCTOSPIM_P2_IO0"), 9),
             new(("PF1", "OCTOSPIM_P2_IO1"), 9),
             new(("PF2", "OCTOSPIM_P2_IO2"), 9),
             new(("PF3", "OCTOSPIM_P2_IO3"), 9),
-            // IO4..IO7 & DQS (Note: PG10 IO6 is AF3 because AF9 is LTDC_G3)
             new(("PG0", "OCTOSPIM_P2_IO4"), 9),
             new(("PG1", "OCTOSPIM_P2_IO5"), 9),
             new(("PG10", "OCTOSPIM_P2_IO6"), 3),
@@ -520,29 +162,15 @@ public static class H723PinAfData
             new(("PF12", "OCTOSPIM_P2_DQS"), 9),
             new(("PG7", "OCTOSPIM_P2_DQS"), 9),
             new(("PG15", "OCTOSPIM_P2_DQS"), 9),
-        }.ToFrozenDictionary();
+        ]);
 
     // DS13313 Table 7 FT_f pins supporting 20 mA I2C Fast-mode Plus (1 MHz) sink current.
     public static readonly FrozenSet<string> FmPlusCapablePins =
-        new HashSet<string>(StringComparer.Ordinal)
-        {
-            "PA8",
-            "PB6", "PB7", "PB8", "PB9", "PB10", "PB11",
-            "PC9", "PC10", "PC11",
-            "PD12", "PD13",
-            "PF0", "PF1", "PF14", "PF15"
-        }.ToFrozenSet(StringComparer.Ordinal);
+        Stm32H7BasePinAfData.MergeFmPlusPins("PC10", "PC11");
 
     public static bool IsFmPlusCapablePin(ChipPin pin) =>
         FmPlusCapablePins.Contains(pin.GpioName);
 
-    public static uint Lookup(ChipPin pin, string signal)
-    {
-        if (!pin.Signals.Contains(signal))
-            throw new InvalidDataException($"OSCFG_REFERENCE: {pin.Name} does not carry {signal} on {pin.Part.Part}.");
-        return Signals.TryGetValue((pin.PadName, signal), out byte af) ||
-               Signals.TryGetValue((pin.GpioName, signal), out af)
-            ? af
-            : throw new InvalidDataException($"OSCFG_REFERENCE: unknown H723 AF for {pin.Name}/{signal}.");
-    }
+    public static uint Lookup(ChipPin pin, string signal) =>
+        Stm32H7BasePinAfData.Lookup(Signals, pin, signal, "H723");
 }

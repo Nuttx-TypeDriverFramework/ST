@@ -138,7 +138,7 @@ public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor,
             ? WindowName.Trim()
             : (Bank == FmcSdramBank.Bank1 ? "FMC_SDRAM1" : "FMC_SDRAM2");
 
-    public uint EffectiveMaxSdclkHz => Clock.Plan.MaxFmcSdclkHz;
+    public uint EffectiveMaxSdclkHz => Math.Min(Part.LineProfile.MaxFmcSdclkHz, Clock.Plan.MaxFmcSdclkHz);
 
     public uint RamBusWidthBits => BusWidth;
     public ulong RamClockHz => SdclkHz;
@@ -750,8 +750,8 @@ public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor,
                     pin,
                     alternate: af,
                     mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pullKind: 0, // GPIO_NOPULL
-                    speedKind: 3 // GPIO_SPEED_FREQ_VERY_HIGH
+                    pull: PinPull.None,
+                    speed: PinSpeed.VeryHigh
                 );
                 claims[i] = new ResourceKey("pin", pin.GpioName);
             }

@@ -1,18 +1,26 @@
-/* STM32H723 Typed Ethernet MAC Driver
+/* STM32H7 Typed Ethernet MAC Driver (HAL Control Plane + 32B DSL_128BIT Ring Data Plane)
  *
- * Architecture & Silicon Contract (designs/eth.md §1.2 & §3):
- *  - Stage 30 probe(): SYSCFG RMII select + IO compensation + MDIO CSR divider
- *    + MAC derivation (DTB or deterministic LAA from 96-bit UID) + IRQ attach
- *    (masked) + os_eth_backend_register(). NEVER runs DMAMR.SWR before Stage 40
- *    PHY reset establishes 50 MHz RMII REF_CLK.
- *  - ifup(): allocates single contiguous 32B-aligned D2_SRAM slab via
- *    os_dma_alloc(STM32H7_ETH_DMA_MASTER_ID, ...), calls control-plane
- *    HAL_ETH_Init() using small static dummy descriptors, IMMEDIATELY overrides
- *    DMACCR.DSL = ETH_DMACCR_DSL_128BIT (32B stride = 1 Cortex-M7 D-Cache line)
- *    and programs our self-managed D2_SRAM descriptor rings, then starts DMA/MAC
- *    and unmasks ETH_IRQn.
+ * Architecture & Silicon Contract (RM0433 / RM0468, designs/eth.md §1.2 & §3):
+ *  - Stage 30 probe(): SYSCFG RMII/MII select + IO compensation +
+ *    HAL_ETH_SetMDIOClockRange() + MAC derivation (DTB or deterministic LAA
+ *    from 96-bit UID) + IRQ attach (masked) + os_eth_backend_register().
+ *    NEVER runs DMAMR.SWR before Stage 40 PHY reset establishes 50 MHz RMII
+ *    REF_CLK.
+ *  - Control plane uses ST official HAL_ETH_* (HAL_ETH_Init,
+ *    HAL_ETH_SetMDIOClockRange, HAL_ETH_ReadPHYRegister,
+ *    HAL_ETH_WritePHYRegister, HAL_ETH_GetMACConfig, HAL_ETH_SetMACConfig,
+ *    HAL_ETH_SetHashTable) for clarity and vendor silicon alignment.
+ *  - Data-plane takeover in ifup(): allocates single contiguous 32B-aligned
+ *    D2_SRAM slab via os_dma_alloc(STM32H7_ETH_DMA_MASTER_ID, ...), calls
+ *    HAL_ETH_Init() using small static dummy descriptor arrays in drv_priv,
+ *    then IMMEDIATELY overrides DMACCR.DSL = ETH_DMACCR_DSL_128BIT (16B DW
+ *    EQOS descriptor + 16B pad = 32B = 1 Cortex-M7 D-Cache line) and programs
+ *    our self-managed D2_SRAM descriptor rings, then starts DMA engines and
+ *    unmasks ETH_IRQn. This minimal takeover is required because ST's HAL_ETH
+ *    hardcodes 24B ETH_DMADescTypeDef (16B HW + 8B SW, DSL_64BIT) which
+ *    straddles 32B Cortex-M7 D-Cache lines.
  *  - Runtime data path NEVER calls HAL_ETH_Transmit*, HAL_ETH_ReadData,
- *    HAL_ETH_ReleaseRxPacket, HAL_ETH_Start_IT, or HAL_ETH_IRQHandler.
+ *    HAL_ETH_ReleaseRxPacket, HAL_ETH_Start*, or HAL_ETH_IRQHandler.
  *  - ifdown(): masks ETH_IRQn, stops MAC/DMA cleanly, and frees the entire
  *    D2_SRAM slab via os_dma_free().
  */
@@ -63,8 +71,9 @@ typedef struct stm32h7_eth_state
   const struct stm32h7_eth_driver_config *cfg;
   os_eth_dev                       *eth_dev;
 
-  /* Control-plane HAL handle & tiny static dummy descriptor arrays used solely
-   * during HAL_ETH_Init() before we take over with 32B DSL_128BIT rings.
+  /* Control-plane ST HAL handle, scratch MAC config, and tiny dummy descriptor
+   * arrays used solely during HAL_ETH_Init() before the data plane takes over
+   * with 32B cache-line-aligned DSL_128BIT rings in D2_SRAM.
    */
   ETH_HandleTypeDef                 heth;
   ETH_MACConfigTypeDef              mac_cfg;
@@ -329,9 +338,10 @@ static os_result stm32h7_eth_ifup(os_eth_backend *hw)
   st->rx_bufs_dma    = st->tx_bufs_dma + (uintptr_t)tx_bufs_bytes;
 
   /* Control-plane HAL_ETH_Init() runs DMAMR.SWR (50 MHz REF_CLK is live after
-   * Stage 40 PHY reset), sets RMII/MAC/MTL defaults, ACS+CST FCS strip, and
-   * programs MACA0HR/MACA0LR. Uses static dummy descriptor arrays so HAL's
-   * 24B-stride init never touches our 32B D2_SRAM rings.
+   * Stage 40 PHY reset), sets RMII/MII + MAC/MTL/DMA defaults, ACS+CST FCS
+   * strip, and programs MACA0HR/MACA0LR. Uses small dummy descriptor arrays in
+   * drv_priv so HAL's hardcoded 24B-stride init never touches our 32B D2_SRAM
+   * rings (DMA engines remain stopped throughout HAL_ETH_Init).
    */
   memset(&st->heth, 0, sizeof(st->heth));
   memset(st->hal_dummy_tx, 0, sizeof(st->hal_dummy_tx));
@@ -348,13 +358,20 @@ static os_result stm32h7_eth_ifup(os_eth_backend *hw)
       st->heth.Instance = eth;
       HAL_ETH_SetMDIOClockRange(&st->heth);
       (void)os_dma_free(st->dma_slab_cpu);
-      st->dma_slab_cpu = NULL;
-      st->dma_slab_dma = 0u;
+      st->dma_slab_cpu   = NULL;
+      st->dma_slab_dma   = 0u;
       st->dma_slab_bytes = 0u;
+      st->tx_descs       = NULL;
+      st->rx_descs       = NULL;
+      st->tx_bufs        = NULL;
+      st->rx_bufs        = NULL;
       return ETH_RES(OS_TIMEOUT);
     }
 
-  /* Immediately take over data plane: 32B cache-line descriptor stride */
+  /* Data-plane takeover: override HAL_ETH's hardcoded DSL_64BIT (24B stride)
+   * with DSL_128BIT (16B DW EQOS descriptor + 16B skip = 32B = 1 Cortex-M7
+   * D-Cache line) before programming our dynamically allocated D2_SRAM rings.
+   */
   MODIFY_REG(eth->DMACCR, ETH_DMACCR_DSL, ETH_DMACCR_DSL_128BIT);
 
   /* Zero and clean TX descriptor ring */
@@ -484,11 +501,12 @@ static os_result stm32h7_eth_set_link(os_eth_backend *hw,
 
   if (status->link_up)
     {
-      /* Pause MAC TX/RX before changing speed/duplex per RM0468 */
+      /* Pause MAC TX/RX before changing speed/duplex per RM0433 / RM0468 */
       CLEAR_BIT(eth->MACCR, ETH_MACCR_TE | ETH_MACCR_RE);
 
       if (HAL_ETH_GetMACConfig(&st->heth, &st->mac_cfg) != HAL_OK)
         {
+          st->link_up = false;
           return ETH_RES(OS_IO_ERROR);
         }
 
@@ -499,6 +517,7 @@ static os_result stm32h7_eth_set_link(os_eth_backend *hw,
 
       if (HAL_ETH_SetMACConfig(&st->heth, &st->mac_cfg) != HAL_OK)
         {
+          st->link_up = false;
           return ETH_RES(OS_IO_ERROR);
         }
 

@@ -33,6 +33,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "stm32h7_res_helpers.h"
 #include <stm32h7_cmsis.h>
 
 #define STM32H7_MAX_FDCAN_PORTS      3u
@@ -92,6 +94,7 @@ typedef struct stm32h7_fdcan_port
   uint32_t                                  tx_all_mask;
   uint32_t                                  tx_in_flight_mask;
   uint32_t                                  rx_elmt_words;
+  uint32_t                                  abort_gen;
   os_can_frame                              isr_rx_frame;
   uint32_t                                 *saved_std_ram;
   uint32_t                                 *saved_ext_ram;
@@ -144,21 +147,6 @@ static void fdcan_free_saved_filters(stm32h7_fdcan_port *port)
   port->filters_saved = false;
 }
 
-static inline bool deadline_expired(os_deadline deadline)
-{
-  if (deadline.monotonic_ns == 0u)
-    {
-      return true;
-    }
-
-  if (deadline.monotonic_ns == UINT64_MAX)
-    {
-      return false;
-    }
-
-  return os_typed_now_ns() >= deadline.monotonic_ns;
-}
-
 static FDCAN_GlobalTypeDef *expected_fdcan_instance(uint32_t instance_number)
 {
   switch (instance_number)
@@ -190,34 +178,6 @@ static uint32_t expected_elmt_size_code(uint8_t bytes)
       case 64u: return FDCAN_DATA_BYTES_64;
       default:  return UINT32_MAX;
     }
-}
-
-static const struct stm32h7_irq_config *find_irq_config(const os_device_desc *dev,
-                                                        uint32_t irq_index)
-{
-  uint32_t seen = 0u;
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          if (seen == irq_index)
-            {
-              return (const struct stm32h7_irq_config *)dev->resources[i].config;
-            }
-          seen++;
-        }
-    }
-
-  return NULL;
 }
 
 static bool fdcan_quiesce_started(stm32h7_fdcan_port *port)
@@ -755,8 +715,13 @@ static os_result fdcan_open(os_can_backend *hw,
       return rc;
     }
 
-  port->opened = true;
-  port->started = false;
+  {
+    irqstate_t flags = spin_lock_irqsave(&port->lock);
+    port->opened = true;
+    port->started = false;
+    port->abort_gen = 0u;
+    spin_unlock_irqrestore(&port->lock, flags);
+  }
   *out_rx_ring = port->hw_cfg->rx_ring_buf;
   *out_rx_ring_frames = port->hw_cfg->rx_ring_frames;
   return OS_RESULT_OK;
@@ -829,13 +794,18 @@ static os_result fdcan_start(os_can_backend *hw)
 static os_result fdcan_close(os_can_backend *hw, os_deadline deadline)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
+  irqstate_t flags;
 
   (void)deadline;
 
+  flags = spin_lock_irqsave(&port->lock);
   if (!port->opened)
     {
+      spin_unlock_irqrestore(&port->lock, flags);
       return OS_RESULT_OK;
     }
+  port->abort_gen++;
+  spin_unlock_irqrestore(&port->lock, flags);
 
   (void)fdcan_quiesce_started(port);
 
@@ -848,7 +818,9 @@ static os_result fdcan_close(os_can_backend *hw, os_deadline deadline)
 
   /* Rule #1: release refcounted clock gate only; keep probed slot for reopen */
   os_device_clock_disable(port->dev);
+  flags = spin_lock_irqsave(&port->lock);
   port->opened = false;
+  spin_unlock_irqrestore(&port->lock, flags);
   port->filters_saved = false;
   return OS_RESULT_OK;
 }
@@ -968,6 +940,7 @@ static os_result fdcan_tx_abort_all(os_can_backend *hw, uint32_t *out_aborted)
   uint32_t aborted = 0u;
 
   flags = spin_lock_irqsave(&port->lock);
+  port->abort_gen++;
   if (!port->started)
     {
       spin_unlock_irqrestore(&port->lock, flags);
@@ -1281,12 +1254,17 @@ static os_result fdcan_recover_bus_off(os_can_backend *hw, os_deadline deadline)
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
   FDCAN_GlobalTypeDef *inst = port->hw_cfg->instance;
   HAL_StatusTypeDef stop_st = HAL_OK;
+  uint32_t start_abort_gen;
   irqstate_t flags;
 
+  flags = spin_lock_irqsave(&port->lock);
   if (!port->opened)
     {
+      spin_unlock_irqrestore(&port->lock, flags);
       return CAN_HW_RES(OS_UNAVAILABLE);
     }
+  start_abort_gen = port->abort_gen;
+  spin_unlock_irqrestore(&port->lock, flags);
 
   (void)fdcan_quiesce_started(port);
 
@@ -1338,22 +1316,58 @@ static os_result fdcan_recover_bus_off(os_can_backend *hw, os_deadline deadline)
   while (((inst->CCCR & FDCAN_CCCR_INIT) != 0u) ||
          ((inst->PSR & FDCAN_PSR_BO) != 0u))
     {
-      if (deadline_expired(deadline))
+      bool aborted;
+      uint32_t sleep_us = 200u;
+
+      flags = spin_lock_irqsave(&port->lock);
+      aborted = !port->opened || (port->abort_gen != start_abort_gen);
+      spin_unlock_irqrestore(&port->lock, flags);
+
+      if (aborted || os_typed_deadline_expired(deadline))
         {
-          /* P1-4: park controller back in INIT=1 on timeout so it never self-recovers */
+          /* P1-4: park controller back in INIT=1 on cancel/timeout so it never self-recovers */
           if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
             {
               (void)HAL_FDCAN_DeactivateNotification(&port->hal,
                                                      STM32H7_FDCAN_IT0_MASK);
             }
           (void)HAL_FDCAN_Stop(&port->hal);
-          return CAN_HW_ERR(OS_TIMEOUT, OS_CAN_ERR_BUS_OFF);
+          return aborted ? CAN_HW_RES(OS_CANCELLED)
+                         : CAN_HW_ERR(OS_TIMEOUT, OS_CAN_ERR_BUS_OFF);
         }
 
-      os_typed_sleep_us(200u);
+      if (deadline.monotonic_ns != UINT64_MAX)
+        {
+          uint64_t now_ns = os_typed_now_ns();
+          if (now_ns >= deadline.monotonic_ns)
+            {
+              continue;
+            }
+          {
+            uint64_t rem_us = (deadline.monotonic_ns - now_ns + UINT64_C(999)) /
+                              UINT64_C(1000);
+            if (rem_us < (uint64_t)sleep_us)
+              {
+                sleep_us = (uint32_t)rem_us;
+              }
+          }
+        }
+
+      os_typed_sleep_us(sleep_us);
     }
 
   flags = spin_lock_irqsave(&port->lock);
+  if (!port->opened || port->abort_gen != start_abort_gen)
+    {
+      spin_unlock_irqrestore(&port->lock, flags);
+      if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+        {
+          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
+                                                 STM32H7_FDCAN_IT0_MASK);
+        }
+      (void)HAL_FDCAN_Stop(&port->hal);
+      return CAN_HW_RES(OS_CANCELLED);
+    }
   port->started = true;
   spin_unlock_irqrestore(&port->lock, flags);
 
@@ -1445,7 +1459,7 @@ static os_result fdcan_shutdown(os_can_backend *hw)
   /* P1-1: pin release is owned by boot.c; detach IRQ & destroy mutex here */
   if (port->irq_attached)
     {
-      const struct stm32h7_irq_config *irq_cfg = find_irq_config(port->dev, 0u);
+      const struct stm32h7_irq_config *irq_cfg = stm32h7_find_irq_config(port->dev, 0u);
       if (irq_cfg != NULL)
         {
           stm32h7_irq_detach(irq_cfg->irqn);
@@ -1712,7 +1726,7 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       /* P1-1: detach IRQ & destroy mutex on registration failure */
       if (port->irq_attached)
         {
-          const struct stm32h7_irq_config *irq_cfg = find_irq_config(dev, 0u);
+          const struct stm32h7_irq_config *irq_cfg = stm32h7_find_irq_config(dev, 0u);
           if (irq_cfg != NULL)
             {
               stm32h7_irq_detach(irq_cfg->irqn);

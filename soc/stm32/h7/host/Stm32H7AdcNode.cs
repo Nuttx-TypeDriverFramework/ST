@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
-using ST.STM32.STM32H7.STM32H723;
 
 namespace ST.STM32.STM32H7.Host;
 
@@ -101,7 +100,6 @@ internal static class Stm32H7AdcHelpers
     internal const string AdcHeader = "<arch/chip/stm32h7_adc.h>";
     internal const string HalHeader = Stm32H7Providers.HalHeader;
     internal const string LlBusHeader = Stm32H7Providers.LlBusHeader;
-    internal const uint MaxAdcClockHz = 50_000_000u;
     internal const uint MinVrefUv = 1_600_000u;
     internal const uint MaxVrefUv = 3_600_000u;
     internal const uint MinVrefIntSampleNs = 4_300u;
@@ -191,14 +189,17 @@ internal static class Stm32H7AdcHelpers
         return false;
     }
 
-    internal static byte InternalChannelNumber(AdcInternalInput input) => input switch
+    internal static byte InternalChannelNumber(ADCPeripheral adc, AdcInternalInput input)
     {
-        // STM32H723 ADC3 (ADC_VER_V5_V90): VBAT=16, TEMPSENSOR=17, VREFINT=18
-        AdcInternalInput.VbatDiv4 => 16,
-        AdcInternalInput.TempSensor => 17,
-        AdcInternalInput.VrefInt => 18,
-        _ => 0
-    };
+        var ch = adc.Part.LineProfile.Adc3Internal;
+        return input switch
+        {
+            AdcInternalInput.VbatDiv4 => ch.VbatDiv4,
+            AdcInternalInput.TempSensor => ch.TempSensor,
+            AdcInternalInput.VrefInt => ch.VrefInt,
+            _ => 0
+        };
+    }
 
     internal static uint MinInternalSampleNs(AdcInternalInput input) => input switch
     {
@@ -241,11 +242,11 @@ internal static class Stm32H7AdcHelpers
             if (!adc.SupportsInternalChannels)
             {
                 channelNumber = 0;
-                errorMessage = $"internal input '{internalInput}' is not supported on {adc.Name} (available only on ADC3 on STM32H723).";
+                errorMessage = $"internal input '{internalInput}' is not supported on {adc.Name} (available only on ADC3 on {adc.Part.LineProfile.LineName}).";
                 return false;
             }
 
-            channelNumber = InternalChannelNumber(internalInput);
+            channelNumber = InternalChannelNumber(adc, internalInput);
             errorMessage = null;
             return true;
         }
@@ -335,8 +336,8 @@ internal static class Stm32H7AdcHelpers
                 pin,
                 alternate: 0u,
                 mode: Stm32H7GpioPinMode.Analog,
-                pullKind: 0, // GPIO_NOPULL
-                speedKind: 0, // GPIO_SPEED_FREQ_LOW
+                pull: PinPull.None,
+                speed: PinSpeed.Low,
                 initialHigh: false,
                 closeAnalogSwitch: false));
             claims.Add(new ResourceKey("pin", pin.GpioName));
@@ -456,11 +457,12 @@ internal static class Stm32H7AdcHelpers
             return;
         }
 
+        uint maxAdcClockHz = adc.Part.LineProfile.MaxAdcClockHz;
         fAdcHz = kerHz / 2u;
-        if (fAdcHz == 0u || fAdcHz > MaxAdcClockHz)
+        if (fAdcHz == 0u || fAdcHz > maxAdcClockHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
-                $"{nodeLabel} ({adc.Name}) f_ADC ({fAdcHz} Hz from kernel {kerHz} Hz / 2) exceeds 50 MHz STM32H723 maximum.");
+                $"{nodeLabel} ({adc.Name}) f_ADC ({fAdcHz} Hz from kernel {kerHz} Hz / 2) exceeds {maxAdcClockHz / 1_000_000u} MHz {adc.Part.Part} maximum.");
         }
     }
 
@@ -480,10 +482,11 @@ internal static class Stm32H7AdcHelpers
             return;
         }
 
-        if (fwKerHz > H723ClockPlan.MaxAdcKernelHz)
+        uint maxAdcKerHz = adc.Part.LineProfile.MaxAdcKernelHz;
+        if (fwKerHz > maxAdcKerHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
-                $"{nodeLabel} ({adc.Name}) firmware ADC kernel clock ({fwKerHz} Hz) exceeds 100 MHz ceiling (f_ADC <= 50 MHz after async /2).");
+                $"{nodeLabel} ({adc.Name}) firmware ADC kernel clock ({fwKerHz} Hz) exceeds {maxAdcKerHz / 1_000_000u} MHz {adc.Part.Part} ceiling (f_ADC <= {adc.Part.LineProfile.MaxAdcClockHz / 1_000_000u} MHz after async /2).");
             return;
         }
 
@@ -501,12 +504,13 @@ internal static class Stm32H7AdcHelpers
         SourceRef source,
         ValidationContext ctx)
     {
+        uint maxAdcKerHz = fwClock.Plan.MaxAdcKernelHz;
         if (fwClock.Plan.AdcSource == AdcClockSource.None ||
             fwClock.Plan.AdcKerHz == 0u ||
-            fwClock.Plan.AdcKerHz > H723ClockPlan.MaxAdcKernelHz)
+            fwClock.Plan.AdcKerHz > maxAdcKerHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
-                $"Firmware.AlsoSupport includes {driverSymbol}, which requires a valid firmware ADC kernel clock (0 < AdcKerHz <= 100 MHz).");
+                $"Firmware.AlsoSupport includes {driverSymbol}, which requires a valid firmware ADC kernel clock (0 < AdcKerHz <= {maxAdcKerHz / 1_000_000u} MHz).");
         }
     }
 
@@ -524,7 +528,7 @@ internal static class Stm32H7AdcHelpers
             return;
         }
 
-        if (!adc.IsAdc3V90)
+        if (adc.InstanceNumber != 3u)
         {
             ctx.CheckConsistentValue(
                 new ResourceKey("irq-shared", "ADC_IRQn"),
@@ -537,6 +541,7 @@ internal static class Stm32H7AdcHelpers
 
     internal static void ValidateVref(
         string nodeLabel,
+        PartSelection part,
         AdcVref vref,
         SourceRef source,
         ValidationContext ctx)
@@ -544,7 +549,7 @@ internal static class Stm32H7AdcHelpers
         if (vref.Microvolts < MinVrefUv || vref.Microvolts > MaxVrefUv)
         {
             ctx.Error(source, "OSCFG_VALUE_RANGE",
-                $"{nodeLabel} external Vref ({vref.Microvolts} uV) must be within STM32H723 operating range {MinVrefUv}..{MaxVrefUv} uV.");
+                $"{nodeLabel} external Vref ({vref.Microvolts} uV) must be within {part.LineProfile.LineName} operating range {MinVrefUv}..{MaxVrefUv} uV.");
         }
     }
 
@@ -778,7 +783,7 @@ public sealed class Stm32H7AdcNode : IDeviceNode, IStm32H7ClockConsumer, IDmaTra
                 $"ADC '{Name}' ({Instance.Name}) does not support resolution '{Resolution}' (allowed: {allowed}).");
         }
 
-        Stm32H7AdcHelpers.ValidateVref($"ADC '{Name}'", Vref, Source, ctx);
+        Stm32H7AdcHelpers.ValidateVref($"ADC '{Name}'", Part, Vref, Source, ctx);
         Stm32H7AdcHelpers.ValidateIrqPriority($"ADC '{Name}'", Instance, IrqPriority, Source, ctx);
 
         if (!Enum.IsDefined(Transport))
@@ -961,7 +966,7 @@ public sealed class Stm32H7AdcChannelNode : AdcChannelNodeBase
                 if (spec.MinSampleNs < minRequiredNs)
                 {
                     ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                        $"ADC internal channel '{Name}' ({intIn}) minSampleNs ({spec.MinSampleNs} ns) is below STM32H723 datasheet minimum ({minRequiredNs} ns).");
+                        $"ADC internal channel '{Name}' ({intIn}) minSampleNs ({spec.MinSampleNs} ns) is below {adc.Part.LineProfile.LineName} datasheet minimum ({minRequiredNs} ns).");
                 }
             }
 
@@ -1105,10 +1110,11 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
                 items[i] = Stm32H7AdcHelpers.BuildHwChannelEntry(Instance, fAdcHz, Channels[i]);
             }
 
-            (string extselMacro, ulong extselVal) =
-                H723HalRoutes.Adc12TimTrgoExtsel.TryGetValue(Trigger.Tim.Instance.Name, out var found)
-                    ? found
-                    : ("ADC_EXTERNALTRIG_T6_TRGO", 0x000005A0UL);
+            var extsel = Part.LineProfile.Adc12TimTrgoExtsel.TryGetValue(Trigger.Tim.Instance.Name, out var found)
+                ? found
+                : new AdcTimTrgoExtsel("ADC_EXTERNALTRIG_T6_TRGO", 0x000005A0UL);
+            string extselMacro = extsel.Macro;
+            ulong extselVal = extsel.Value;
 
             return new CStruct(
                 Driver.ConfigType,
@@ -1206,7 +1212,7 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
                 $"ADC stream '{Name}' ({Instance.Name}) does not support resolution '{Resolution}' (allowed: {allowed}).");
         }
 
-        Stm32H7AdcHelpers.ValidateVref($"ADC stream '{Name}'", Vref, Source, ctx);
+        Stm32H7AdcHelpers.ValidateVref($"ADC stream '{Name}'", Part, Vref, Source, ctx);
         Stm32H7AdcHelpers.ValidateIrqPriority($"ADC stream '{Name}'", Instance, IrqPriority, Source, ctx);
 
         // Validate trigger TIM node and EXTSEL mapping
@@ -1221,10 +1227,11 @@ public sealed class Stm32H7AdcStreamNode : AdcStreamNodeBase, IStm32H7ClockConsu
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}) must be created with Stm32H7Tim.CreateTrigger() on a TRGO-capable timer.");
         }
-        else if (!H723HalRoutes.Adc12TimTrgoExtsel.ContainsKey(tim.Instance.Name))
+        else if (!Part.LineProfile.Adc12TimTrgoExtsel.ContainsKey(tim.Instance.Name))
         {
+            string supported = string.Join("/", Part.LineProfile.Adc12TimTrgoExtsel.Keys);
             ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}_TRGO) has no STM32H723 ADC regular EXTSEL trigger route (supported: TIM1/2/3/4/6/8/15/23/24).");
+                $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}_TRGO) has no {Part.LineProfile.LineName} ADC regular EXTSEL trigger route (supported: {supported}).");
         }
 
         // Validate DMA 16-bit NDTR sample count limit

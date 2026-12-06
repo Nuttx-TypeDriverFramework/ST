@@ -1,9 +1,11 @@
-using ST.STM32.STM32H7.Hal;
+using CSConfig.Hardware;
 
 namespace ST.STM32.STM32H7;
 
 public static class Stm32H7UartRoute
 {
+    private const string HalHeader = "<stm32h7xx_hal.h>";
+
     // One 16-byte hardware FIFO, leaving half its depth for one tick of dispatch jitter.
     public static uint MaximumPolledRxTickUs(uint baud, uint frameHalfBits) =>
         checked((uint)(8UL * frameHalfBits * 500_000 / baud));
@@ -11,50 +13,53 @@ public static class Stm32H7UartRoute
     public static uint UartAlternateFunction(this PartSelection chip, UartPeripheral peripheral, ChipPin tx, ChipPin rx)
     {
         if (peripheral.Part != chip || tx.Part != chip || rx.Part != chip)
-            throw new InvalidDataException("OSCFG_REFERENCE: mixed chip instances in UART route.");
+            throw new InvalidDataException("OSCFG_TOPOLOGY: mixed chip instances in UART route.");
         _ = rx.AlternateFunction(peripheral.Name + "_RX");
         return tx.AlternateFunction(peripheral.Name + "_TX");
     }
 
-    public static IReadOnlyDictionary<string, string> UartInitFields(UartInit init) =>
-        HalFieldProjector.Uart(init).ToDictionary(f => f.Name, f => f.Value, StringComparer.Ordinal);
-
-    public static (string Parity, uint StopHalfBits) ByteStreamFormat(IReadOnlyDictionary<string, string> line)
+    public static (CIdent WordLength, CIdent StopBits, CIdent Parity) ResolveHalLineIdents(
+        byte dataBits,
+        string parity,
+        uint stopHalfBits)
     {
-        string parity = line["Parity"] switch
+        bool hasParity = parity is "even" or "odd";
+        CIdent wordLength = (dataBits, hasParity) switch
         {
-            "UART_PARITY_NONE" => "none", "UART_PARITY_ODD" => "odd", "UART_PARITY_EVEN" => "even",
-            _ => throw new InvalidDataException("OSCFG_REFERENCE: unsupported USART parity")
+            (7, false) => new CIdent("UART_WORDLENGTH_7B", HalHeader, 0x10000000UL, CIntKind.U32),
+            (7, true) or (8, false) => new CIdent("UART_WORDLENGTH_8B", HalHeader, 0x00000000UL, CIntKind.U32),
+            (8, true) => new CIdent("UART_WORDLENGTH_9B", HalHeader, 0x00001000UL, CIntKind.U32),
+            _ => throw new InvalidDataException($"OSCFG_VALUE_RANGE: unsupported STM32H7 UART word length ({dataBits} data bits).")
         };
-        if (line["WordLength"] != (parity == "none" ? "UART_WORDLENGTH_8B" : "UART_WORDLENGTH_9B"))
-            throw new InvalidDataException("OSCFG_REFERENCE: the byte-stream UART provider requires 8 payload bits");
-        uint stop = line["StopBits"] switch
+        CIdent stopBits = stopHalfBits switch
         {
-            "UART_STOPBITS_1" => 2, "UART_STOPBITS_2" => 4,
-            _ => throw new InvalidDataException("OSCFG_REFERENCE: USART requires one or two stop bits")
+            1 => new CIdent("UART_STOPBITS_0_5", HalHeader, 0x00001000UL, CIntKind.U32),
+            2 => new CIdent("UART_STOPBITS_1",   HalHeader, 0x00000000UL, CIntKind.U32),
+            3 => new CIdent("UART_STOPBITS_1_5", HalHeader, 0x00003000UL, CIntKind.U32),
+            4 => new CIdent("UART_STOPBITS_2",   HalHeader, 0x00002000UL, CIntKind.U32),
+            _ => throw new InvalidDataException($"OSCFG_VALUE_RANGE: unsupported STM32H7 UART stop half-bits ({stopHalfBits}).")
         };
-        return (parity, stop);
+        CIdent parityIdent = parity switch
+        {
+            "none" => new CIdent("UART_PARITY_NONE", HalHeader, 0x00000000UL, CIntKind.U32),
+            "even" => new CIdent("UART_PARITY_EVEN", HalHeader, 0x00000400UL, CIntKind.U32),
+            "odd"  => new CIdent("UART_PARITY_ODD",  HalHeader, 0x00000600UL, CIntKind.U32),
+            _ => throw new InvalidDataException($"OSCFG_VALUE_RANGE: unsupported STM32H7 UART parity '{parity}'.")
+        };
+        return (wordLength, stopBits, parityIdent);
     }
 
-    public static void ValidateUart(this PartSelection chip, UartPeripheral peripheral, ChipPin tx, ChipPin rx, UartInit init)
+    public static void ValidateUart(this PartSelection chip, UartPeripheral peripheral, ChipPin tx, ChipPin rx)
     {
         ArgumentNullException.ThrowIfNull(peripheral);
         ArgumentNullException.ThrowIfNull(tx);
         ArgumentNullException.ThrowIfNull(rx);
-        ArgumentNullException.ThrowIfNull(init);
         if (peripheral.Name == "LPUART1")
-            throw new InvalidDataException("OSCFG_REFERENCE: LPUART1 uses a separate clock and BDMA binding.");
-        if (peripheral.Part != chip ||
-            !ReferenceEquals(init.Mode, UartModeChoice.UART_MODE_TX_RX) ||
-            !ReferenceEquals(init.HwFlowCtl, UartHwFlowCtlChoice.UART_HWCONTROL_NONE))
-            throw new InvalidDataException("OSCFG_REFERENCE: STM32H7 UART requires TX/RX without hardware flow control");
-        if (tx.Part != chip || rx.Part != chip ||
-            !tx.Signals.Contains(peripheral.Name + "_TX") ||
+            throw new InvalidDataException("OSCFG_TOPOLOGY: LPUART1 uses a separate clock and BDMA binding.");
+        if (peripheral.Part != chip || tx.Part != chip || rx.Part != chip)
+            throw new InvalidDataException("OSCFG_TOPOLOGY: mixed chip instances in UART route.");
+        if (!tx.Signals.Contains(peripheral.Name + "_TX") ||
             !rx.Signals.Contains(peripheral.Name + "_RX"))
-            throw new InvalidDataException("OSCFG_REFERENCE: UART pins do not belong to the selected part/instance route");
-        if (init.OverSampling != UartOverSamplingChoice.UART_OVERSAMPLING_16 ||
-            !ReferenceEquals(init.ClockPrescaler, UartClockPrescalerChoice.UART_PRESCALER_DIV1))
-            throw new InvalidDataException("OSCFG_CLOCK: current USART provider requires oversampling 16 and prescaler 1");
-        _ = UartInitFields(init);
+            throw new InvalidDataException("OSCFG_PIN_CONFLICT: UART pins do not belong to the selected part/instance route");
     }
 }

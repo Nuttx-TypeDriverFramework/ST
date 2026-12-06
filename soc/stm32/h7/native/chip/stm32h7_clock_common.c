@@ -174,7 +174,6 @@ uint32_t stm32h7_variant_clock_init(const stm32h7_clock_config_t *cfg)
 
   if (cfg == NULL)
     {
-      ops->enable_d2_sram_clocks();
       return stm32h7_variant_core_clock_hz();
     }
 
@@ -613,8 +612,6 @@ uint32_t stm32h7_variant_clock_init(const stm32h7_clock_config_t *cfg)
       crs.HSI48CalibrationValue = RCC_CRS_HSI48CALIBRATION_DEFAULT;
       HAL_RCCEx_CRSConfig(&crs);
     }
-
-  ops->enable_d2_sram_clocks();
 
   hz = stm32h7_variant_core_clock_hz();
   if (cfg->cpu_hz != 0u && hz != cfg->cpu_hz)

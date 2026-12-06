@@ -117,6 +117,58 @@ static void hal_reanchor_clock_hz(uint32_t core_hz)
   up_irq_restore(flags);
 }
 
+os_result stm32h7_silicon_identify_expected(uint32_t expected_dev_id,
+                                            uint32_t *out_dev_id,
+                                            uint16_t *out_rev_id)
+{
+  uint32_t dev;
+  uint16_t rev;
+
+  if (out_dev_id == NULL || out_rev_id == NULL)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+
+  dev = HAL_GetDEVID();
+  rev = (uint16_t)HAL_GetREVID();
+  if (dev != expected_dev_id)
+    {
+      return (os_result){ OS_UNSUPPORTED, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+
+  *out_dev_id = dev;
+  *out_rev_id = rev;
+  return OS_RESULT_OK;
+}
+
+void stm32h7_mpu_apply_regions(const stm32h7_mpu_region_desc *regions,
+                               size_t count)
+{
+  MPU_Region_InitTypeDef reg = { 0 };
+  size_t i;
+
+  if (regions == NULL)
+    {
+      return;
+    }
+
+  for (i = 0u; i < count; i++)
+    {
+      reg.Enable           = MPU_REGION_ENABLE;
+      reg.Number           = regions[i].number;
+      reg.BaseAddress      = regions[i].base;
+      reg.Size             = regions[i].size;
+      reg.SubRegionDisable = regions[i].srd;
+      reg.TypeExtField     = regions[i].tex;
+      reg.AccessPermission = regions[i].access;
+      reg.DisableExec      = regions[i].exec;
+      reg.IsShareable      = regions[i].shareable;
+      reg.IsCacheable      = regions[i].cacheable;
+      reg.IsBufferable     = regions[i].bufferable;
+      HAL_MPU_ConfigRegion(&reg);
+    }
+}
+
 /* ST AN4838 Cortex-M7 MPU table configured before enabling L1 I/D-Cache:
  * Region 0 guards 0x00000000..0xDFFFFFFF (including uninitialized 0x70000000
  * OCTOSPI2, 0x90000000 OCTOSPI1, 0xC0000000/0xD0000000 FMC SDRAM, and unmapped
@@ -124,23 +176,12 @@ static void hal_reanchor_clock_hz(uint32_t core_hz)
  * (0xE0000000..0xFFFFFFFF PPB/System) uses MPU_PRIVILEGED_DEFAULT. Higher regions
  * enable valid on-chip memories with S=0 (Not-Shareable) so Cortex-M7 L1 D-Cache
  * operates in true WT (Flash) and WBWA (AXI/D2/D3 SRAMs), matching stm32h7_cache.c
- * inspection.
+ * inspection. Sub-series Flash & AXI/D2/D3 SRAM geometry (R2/R5/R6/R7[/R14]) is
+ * configured by stm32h7_variant_mpu_config() in chip/stm32h7<line>/.
  */
 static void stm32h7_configure_mpu(void)
 {
-  static const struct
-  {
-    uint8_t  number;
-    uint32_t base;
-    uint8_t  size;
-    uint8_t  srd;
-    uint32_t access;
-    uint8_t  exec;
-    uint8_t  tex;
-    uint8_t  cacheable;
-    uint8_t  bufferable;
-    uint8_t  shareable;
-  } k_regions[] =
+  static const stm32h7_mpu_region_desc k_common_regions[] =
   {
     /* R0: 4 GB background guard (SRD=0x80 leaves 0xE0000000..0xFFFFFFFF PPB) */
     { MPU_REGION_NUMBER0, 0x00000000u, MPU_REGION_SIZE_4GB,   0x80u,
@@ -152,18 +193,6 @@ static void stm32h7_configure_mpu(void)
     { MPU_REGION_NUMBER1, 0x00000000u, MPU_REGION_SIZE_64KB,  0x00u,
       MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_ENABLE,
       MPU_TEX_LEVEL1, MPU_ACCESS_NOT_CACHEABLE, MPU_ACCESS_NOT_BUFFERABLE,
-      MPU_ACCESS_NOT_SHAREABLE },
-
-    /* R2: Internal Flash (1 MB on H723; 2 MB otherwise) - Normal WT, S=0 */
-    { MPU_REGION_NUMBER2, 0x08000000u,
-#ifdef STM32H723xx
-      MPU_REGION_SIZE_1MB,
-#else
-      MPU_REGION_SIZE_2MB,
-#endif
-      0x00u,
-      MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_ENABLE,
-      MPU_TEX_LEVEL0, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_NOT_BUFFERABLE,
       MPU_ACCESS_NOT_SHAREABLE },
 
     /* R3: System OTP / UID / Flash size (0x1FF00000..0x1FF1FFFF) - RO XN=1 */
@@ -178,49 +207,6 @@ static void stm32h7_configure_mpu(void)
       MPU_TEX_LEVEL1, MPU_ACCESS_NOT_CACHEABLE, MPU_ACCESS_NOT_BUFFERABLE,
       MPU_ACCESS_NOT_SHAREABLE },
 
-    /* R5: AXI SRAM (320 KB on H723 via SRD=0xE0; 512 KB otherwise) - WBWA RWX */
-    { MPU_REGION_NUMBER5, 0x24000000u, MPU_REGION_SIZE_512KB,
-#ifdef STM32H723xx
-      0xE0u,
-#else
-      0x00u,
-#endif
-      MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_ENABLE,
-      MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
-      MPU_ACCESS_NOT_SHAREABLE },
-
-    /* R6: D2 SRAM1/2 (32 KB on H723; 256 KB on H743) - Normal WBWA, S=0, XN=1 */
-    { MPU_REGION_NUMBER6, 0x30000000u,
-#ifdef STM32H723xx
-      MPU_REGION_SIZE_32KB,
-#else
-      MPU_REGION_SIZE_256KB,
-#endif
-      0x00u,
-      MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_DISABLE,
-      MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
-      MPU_ACCESS_NOT_SHAREABLE },
-
-#ifndef STM32H723xx
-    /* R14: D2 SRAM3 (32 KB on H743 @ 0x30040000, 1:1 with D2_SRAM3 window) - Normal WBWA, S=0, XN=1 */
-    { MPU_REGION_NUMBER14, 0x30040000u, MPU_REGION_SIZE_32KB, 0x00u,
-      MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_DISABLE,
-      MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
-      MPU_ACCESS_NOT_SHAREABLE },
-#endif
-
-    /* R7: D3 SRAM4 (16 KB on H723) - Normal WBWA, S=0, XN=1 */
-    { MPU_REGION_NUMBER7, 0x38000000u,
-#ifdef STM32H723xx
-      MPU_REGION_SIZE_16KB,
-#else
-      MPU_REGION_SIZE_64KB,
-#endif
-      0x00u,
-      MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_DISABLE,
-      MPU_TEX_LEVEL1, MPU_ACCESS_CACHEABLE,     MPU_ACCESS_BUFFERABLE,
-      MPU_ACCESS_NOT_SHAREABLE },
-
     /* R8: Backup SRAM 4 KB (0x38800000..0x38800FFF) - Device XN=1 */
     { MPU_REGION_NUMBER8, 0x38800000u, MPU_REGION_SIZE_4KB,   0x00u,
       MPU_REGION_FULL_ACCESS, MPU_INSTRUCTION_ACCESS_DISABLE,
@@ -233,24 +219,11 @@ static void stm32h7_configure_mpu(void)
       MPU_TEX_LEVEL0, MPU_ACCESS_NOT_CACHEABLE, MPU_ACCESS_BUFFERABLE,
       MPU_ACCESS_SHAREABLE }
   };
-  MPU_Region_InitTypeDef reg = { 0 };
-  size_t i;
 
-  for (i = 0u; i < sizeof(k_regions) / sizeof(k_regions[0]); i++)
-    {
-      reg.Enable           = MPU_REGION_ENABLE;
-      reg.Number           = k_regions[i].number;
-      reg.BaseAddress      = k_regions[i].base;
-      reg.Size             = k_regions[i].size;
-      reg.SubRegionDisable = k_regions[i].srd;
-      reg.TypeExtField     = k_regions[i].tex;
-      reg.AccessPermission = k_regions[i].access;
-      reg.DisableExec      = k_regions[i].exec;
-      reg.IsShareable      = k_regions[i].shareable;
-      reg.IsCacheable      = k_regions[i].cacheable;
-      reg.IsBufferable     = k_regions[i].bufferable;
-      HAL_MPU_ConfigRegion(&reg);
-    }
+  stm32h7_mpu_apply_regions(
+      k_common_regions,
+      sizeof(k_common_regions) / sizeof(k_common_regions[0]));
+  stm32h7_variant_mpu_config();
 }
 
 static uint8_t stm32h7_mpu_size_encoding(uint32_t size_bytes, bool *out_ok)
@@ -469,6 +442,12 @@ void stm32h7_mpu_disable_region(uint8_t region_number)
   __DSB();
   __ISB();
   up_irq_restore(flags);
+}
+
+void stm32h7_mpu_reset_external_ram_regions(void)
+{
+  stm32h7_mpu_disable_region(MPU_REGION_NUMBER10);
+  stm32h7_mpu_disable_region(MPU_REGION_NUMBER11);
 }
 
 void stm32h7_enable_io_compensation(void)

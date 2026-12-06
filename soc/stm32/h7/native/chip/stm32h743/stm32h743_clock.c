@@ -196,19 +196,10 @@ static bool h743_configure_periph_mux(const stm32h7_clock_config_t *cfg,
   return true;
 }
 
-static void h743_enable_d2_sram_clocks(void)
-{
-  /* Enable all three D2 SRAM banks (SRAM1 128 KB + SRAM2 128 KB + SRAM3 32 KB) */
-  __HAL_RCC_D2SRAM1_CLK_ENABLE();
-  __HAL_RCC_D2SRAM2_CLK_ENABLE();
-  __HAL_RCC_D2SRAM3_CLK_ENABLE();
-}
-
 const stm32h7_clock_variant_ops_t g_stm32h7_clock_variant_ops =
 {
   .spi456_max_hz        = 120000000u, /* DS12110: SPI4/5 & SPI6 <= 120 MHz */
   .crs_usb_sync_source  = RCC_CRS_SYNC_SOURCE_USB2,
   .compute_flash_timing = h743_compute_flash_timing,
   .configure_periph_mux = h743_configure_periph_mux,
-  .enable_d2_sram_clocks = h743_enable_d2_sram_clocks,
 };

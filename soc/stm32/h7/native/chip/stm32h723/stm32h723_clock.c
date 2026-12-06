@@ -149,17 +149,10 @@ static bool h723_configure_periph_mux(const stm32h7_clock_config_t *cfg,
   return true;
 }
 
-static void h723_enable_d2_sram_clocks(void)
-{
-  __HAL_RCC_D2SRAM1_CLK_ENABLE();
-  __HAL_RCC_D2SRAM2_CLK_ENABLE();
-}
-
 const stm32h7_clock_variant_ops_t g_stm32h7_clock_variant_ops =
 {
   .spi456_max_hz        = 125000000u, /* DS13313: SPI4/5 & SPI6 <= 125 MHz */
   .crs_usb_sync_source  = RCC_CRS_SYNC_SOURCE_USB1,
   .compute_flash_timing = h723_compute_flash_timing,
   .configure_periph_mux = h723_configure_periph_mux,
-  .enable_d2_sram_clocks = h723_enable_d2_sram_clocks,
 };

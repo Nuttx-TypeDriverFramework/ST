@@ -22,6 +22,8 @@
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_usart.h>
 
+#include "stm32h7_res_helpers.h"
+
 #define STM32H7_RX_IRQ_BATCH   32u
 #define UART_RES(c)            ((os_result){ (c), OS_DOMAIN_UART, 0u, 0u })
 
@@ -62,19 +64,6 @@ _Static_assert(sizeof(stm32h7_uart_port) <= sizeof(stm32h7_uart_priv_storage),
                "stm32h7_uart_priv_storage too small");
 _Static_assert(_Alignof(stm32h7_uart_port) <= _Alignof(stm32h7_uart_priv_storage),
                "stm32h7_uart_priv_storage alignment insufficient");
-
-static inline bool deadline_expired(os_deadline deadline)
-{
-  if (deadline.monotonic_ns == 0u)
-    {
-      return true;
-    }
-  if (deadline.monotonic_ns == UINT64_MAX)
-    {
-      return false;
-    }
-  return os_typed_now_ns() >= deadline.monotonic_ns;
-}
 
 static bool has_rx_errors(UART_HandleTypeDef *huart)
 {
@@ -142,6 +131,7 @@ static void on_tx_dma_event(stm32h7_dma_listener *dma_self, uint32_t events)
       OS_CONTAINER_OF(dma_self, stm32h7_uart_port, tx_dma_listener);
   bool done_notify = false;
   bool err_notify = false;
+  uint32_t err_step_len = 0u;
   uint32_t err_sent = 0u;
   irqstate_t flags;
 
@@ -157,8 +147,9 @@ static void on_tx_dma_event(stm32h7_dma_listener *dma_self, uint32_t events)
 
   if ((events & STM32H7_DMA_EV_ERROR) != 0u)
     {
-      err_sent = stm32h7_dma_stop_sync(&port->tx_dma_tok, port->tx_step_len);
+      err_step_len = port->tx_step_len;
       port->tx_running = false;
+      port->active_tx_dma = false;
       err_notify = true;
     }
   else if (!port->tx_is_last_chunk)
@@ -179,6 +170,12 @@ static void on_tx_dma_event(stm32h7_dma_listener *dma_self, uint32_t events)
     }
 
   spin_unlock_irqrestore(&port->lock, flags);
+
+  if (err_notify)
+    {
+      /* Drain DMA outside spinlock before waking caller (tx_running is false) */
+      err_sent = stm32h7_dma_stop_sync(&port->tx_dma_tok, err_step_len);
+    }
 
   if (port->family_port != NULL)
     {
@@ -343,81 +340,25 @@ static void on_uart_irq(os_irq_listener *irq_self)
     }
 }
 
-static const struct stm32h7_irq_config *uart_find_irq_config(
-    const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          return (const struct stm32h7_irq_config *)(uintptr_t)
-              dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
-#ifdef CONFIG_OS_DMA
-static uint32_t uart_count_dma_resources(const os_device_desc *dev)
-{
-  uint32_t count = 0u;
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return 0u;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_DMA &&
-          dev->resources[i].config != NULL)
-        {
-          count++;
-        }
-    }
-
-  return count;
-}
-#endif
-
 static void uart_get_rcc_bus(const stm32h7_uart_port *port,
                              uint8_t *out_bus_group,
                              uint32_t *out_bus_periph)
 {
-  uint32_t i;
+  const struct stm32h7_rcc_config *rcfg;
 
   *out_bus_group  = 0u;
   *out_bus_periph = 0u;
 
-  if (port == NULL || port->dev == NULL || port->dev->resources == NULL)
+  if (port == NULL)
     {
       return;
     }
 
-  for (i = 0u; i < port->dev->resource_count; i++)
+  rcfg = stm32h7_find_rcc_config(port->dev);
+  if (rcfg != NULL)
     {
-      const os_resource *r = &port->dev->resources[i];
-      if (r->kind == OS_RESOURCE_CLOCK &&
-          r->config != NULL &&
-          r->config_size >= sizeof(struct stm32h7_rcc_config))
-        {
-          const struct stm32h7_rcc_config *rcfg =
-              (const struct stm32h7_rcc_config *)(uintptr_t)r->config;
-          *out_bus_group  = (uint8_t)rcfg->bus_group;
-          *out_bus_periph = rcfg->ll_bus_periph;
-          return;
-        }
+      *out_bus_group  = (uint8_t)rcfg->bus_group;
+      *out_bus_periph = rcfg->ll_bus_periph;
     }
 }
 
@@ -655,7 +596,7 @@ static os_result uart_rx_poll(os_uart_backend *hw,
           return UART_RES(OS_CANCELLED);
         }
 
-      if (deadline_expired(deadline))
+      if (os_typed_deadline_expired(deadline))
         {
           if (read_count > 0u)
             {
@@ -872,7 +813,7 @@ static os_result uart_tx_poll(os_uart_backend *hw,
               *out_sent = i;
               return UART_RES(OS_CANCELLED);
             }
-          if (deadline_expired(deadline))
+          if (os_typed_deadline_expired(deadline))
             {
               __HAL_UART_SEND_REQ(&port->hal, UART_TXDATA_FLUSH_REQUEST);
               __HAL_UART_CLEAR_FLAG(&port->hal, UART_CLEAR_TCF);
@@ -892,7 +833,7 @@ static os_result uart_tx_poll(os_uart_backend *hw,
           *out_sent = len;
           return UART_RES(OS_CANCELLED);
         }
-      if (deadline_expired(deadline))
+      if (os_typed_deadline_expired(deadline))
         {
           __HAL_UART_SEND_REQ(&port->hal, UART_TXDATA_FLUSH_REQUEST);
           __HAL_UART_CLEAR_FLAG(&port->hal, UART_CLEAR_TCF);
@@ -1169,7 +1110,7 @@ static os_result stm32h7_uart_probe(
 #ifdef CONFIG_OS_DMA
   {
     uint32_t needed_dma = (want_rx_dma ? 1u : 0u) + (want_tx_dma ? 1u : 0u);
-    if (uart_count_dma_resources(dev) < needed_dma)
+    if (stm32h7_count_resources(dev, OS_RESOURCE_DMA) < needed_dma)
       {
         return UART_RES(OS_CONFIG_CONFLICT);
       }
@@ -1221,7 +1162,8 @@ static os_result stm32h7_uart_probe(
       /* H9: Roll back attached NVIC handler if family registration fails */
       if (irq_attached)
         {
-          const struct stm32h7_irq_config *irq_cfg = uart_find_irq_config(dev);
+          const struct stm32h7_irq_config *irq_cfg =
+              stm32h7_find_irq_config(dev, 0u);
           if (irq_cfg != NULL)
             {
               stm32h7_irq_detach(irq_cfg->irqn);

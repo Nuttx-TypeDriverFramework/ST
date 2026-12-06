@@ -19,6 +19,8 @@
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_usb.h>
 
+#include "stm32h7_res_helpers.h"
+
 #define STM32H7_USB_MAX_EPS          9u
 #define STM32H7_USB_FIFO_WORDS_MAX   1024u
 #define STM32H7_USB_DMA_RESERVE      18u
@@ -191,30 +193,6 @@ static os_result wait_usb33_voltage_ready(void)
  * os_usb_udc_backend_ops Implementation (ST LL Plan A)
  * ========================================================================= */
 
-static const struct stm32h7_irq_config *find_usb_irq_config(
-    const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          return (const struct stm32h7_irq_config *)(uintptr_t)
-              dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
 static os_result stm32h7_usb_start(os_usb_udc_backend *hw,
                                    uintptr_t setup_dma_addr)
 {
@@ -272,16 +250,17 @@ static os_result stm32h7_usb_start(os_usb_udc_backend *hw,
       return USB_HW_RES(OS_IO_ERROR);
     }
 
-  /* In Slave/FIFO mode set TXFELVL=1 (completely empty) to prevent TXFE IRQ
-   * storms on 1x MPS TxFIFOs; also mask unhandled ISO incomplete interrupts.
+  /* In Slave/FIFO mode set TXFELVL=1 (completely empty; omitted by ll_usb.h)
+   * to prevent TXFE IRQ storms on 1x MPS TxFIFOs; also mask unhandled ISO
+   * incomplete interrupts.
    */
   if (!cfg->dma_enable)
     {
       SET_BIT(usb->GAHBCFG, USB_OTG_GAHBCFG_TXFELVL);
     }
 
-  CLEAR_BIT(usb->GINTMSK,
-            USB_OTG_GINTMSK_IISOIXFRM | USB_OTG_GINTMSK_PXFRM_IISOOXFRM);
+  USB_MASK_INTERRUPT(usb,
+                     USB_OTG_GINTMSK_IISOIXFRM | USB_OTG_GINTMSK_PXFRM_IISOOXFRM);
 
   /* Program DWC2 Packet FIFO SRAM directly (Rx first, then Tx 0..N-1).
    * Semantically identical to HAL_PCDEx_SetRxFiFo / HAL_PCDEx_SetTxFiFo
@@ -426,7 +405,7 @@ static os_result stm32h7_usb_ep0_arm_setup(os_usb_udc_backend *hw,
 
       priv->last_setup_dma_addr = dma_addr32;
 
-      /* On STM32H723 (GSNPSID > 3.00a), ST LL USB_EP0_OutStart() silently
+      /* On STM32H7 (GSNPSID > 3.00a), ST LL USB_EP0_OutStart() silently
        * returns HAL_OK whenever DOEPCTL0.EPENA == 1 without reloading DOEPDMA0
        * or DOEPTSIZ0.STUPCNT. Skip reload ONLY when EP0 OUT is already armed
        * with the exact target setup_dma_addr and full STUPCNT == 3.
@@ -1245,7 +1224,7 @@ static void handle_usbrst_irq(stm32h7_usb_device_port *priv)
   uint32_t USBx_BASE = (uint32_t)(uintptr_t)usb;
   uint32_t i;
 
-  CLEAR_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_RWUSIG);
+  (void)USB_DeActivateRemoteWakeup(usb);
   WRITE_REG(USBx_DEVICE->DIEPEMPMSK, 0u);
   (void)USB_FlushTxFifo(usb, 0x10u);
 
@@ -1362,7 +1341,7 @@ static void on_usb_irq(os_irq_listener *listener)
 
   if ((gintsts & USB_OTG_GINTSTS_WKUINT) != 0u)
     {
-      CLEAR_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_RWUSIG);
+      (void)USB_DeActivateRemoteWakeup(usb);
       USB_ClearInterrupts(usb, USB_OTG_GINTSTS_WKUINT);
       os_usb_udc_on_resume(priv->port);
     }
@@ -1483,7 +1462,7 @@ static os_result stm32h7_usb_device_probe(
       return res;
     }
 
-  irq_cfg = find_usb_irq_config(dev);
+  irq_cfg = stm32h7_find_irq_config(dev, 0u);
   if (irq_cfg == NULL)
     {
       return USB_HW_RES(OS_NOT_FOUND);

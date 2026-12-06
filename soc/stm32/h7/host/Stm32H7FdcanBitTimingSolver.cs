@@ -63,7 +63,8 @@ public static class Stm32H7FdcanBitTimingSolver
         uint dataSamplePointPermille,
         out Stm32H7FdcanBitTimingSolution solution,
         out string error,
-        out string errorCategory)
+        out string errorCategory,
+        uint maxKernelHz = MaxKernelClockHz)
     {
         solution = default;
         error = string.Empty;
@@ -75,10 +76,10 @@ public static class Stm32H7FdcanBitTimingSolver
             return false;
         }
 
-        if (kernelHz > MaxKernelClockHz)
+        if (kernelHz > maxKernelHz)
         {
             error = string.Create(CultureInfo.InvariantCulture,
-                $"FDCAN kernel clock {kernelHz} Hz exceeds STM32H723 maximum {MaxKernelClockHz} Hz.");
+                $"FDCAN kernel clock {kernelHz} Hz exceeds STM32H7 maximum {maxKernelHz} Hz.");
             return false;
         }
 

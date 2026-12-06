@@ -26,8 +26,8 @@ public static class Stm32H7PinSpec
         uint portIndex,
         uint line,
         Stm32H7GpioPinMode mode,
-        int pullKind,
-        int speedKind,
+        PinPull pull,
+        PinSpeed speed,
         uint af = 0u,
         bool initialHigh = false,
         bool analogSwitch = false)
@@ -39,17 +39,17 @@ public static class Stm32H7PinSpec
         uint modeVal = (uint)mode;
         if (modeVal > (uint)Stm32H7GpioPinMode.Analog)
             throw new InvalidDataException($"OSCFG_PIN_CONFLICT: Unsupported STM32H7 GPIO pin mode '{mode}'.");
-        uint pullVal = pullKind switch
+        uint pullVal = pull switch
         {
-            0 => 0u,
-            2 => 2u,
+            PinPull.None => 0u,
+            PinPull.Down => 2u,
             _ => 1u
         };
-        uint speedVal = speedKind switch
+        uint speedVal = speed switch
         {
-            0 => 0u,
-            1 => 1u,
-            2 => 2u,
+            PinSpeed.Low => 0u,
+            PinSpeed.Medium => 1u,
+            PinSpeed.High => 2u,
             _ => 3u
         };
         if (af > 15u)
@@ -69,14 +69,14 @@ public static class Stm32H7PinSpec
         ChipPin pin,
         uint af,
         Stm32H7GpioPinMode mode,
-        int pullKind,
-        int speedKind,
+        PinPull pull,
+        PinSpeed speed,
         bool initialHigh = false,
         bool? closeAnalogSwitch = null)
     {
         ArgumentNullException.ThrowIfNull(pin);
         bool analogSwitch = closeAnalogSwitch ?? (mode == Stm32H7GpioPinMode.Analog ? false : pin.IsAnalogSwitchPad);
-        return Pack(pin.PortIndex, pin.Line, mode, pullKind, speedKind, af, initialHigh, analogSwitch);
+        return Pack(pin.PortIndex, pin.Line, mode, pull, speed, af, initialHigh, analogSwitch);
     }
 
     public static uint Line(uint spec) => spec & 0x0Fu;

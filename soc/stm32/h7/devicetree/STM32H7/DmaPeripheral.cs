@@ -7,7 +7,7 @@ public class DmaPeripheral : Peripheral
         : base(part, name, instanceMacro, source)
     {
         if (irqs.Length != 8)
-            throw new InvalidDataException($"OSCFG_REFERENCE: {name} requires eight DMA stream/channel IRQs");
+            throw new InvalidDataException($"OSCFG_DMA_EXHAUSTED: {name} requires eight DMA stream/channel IRQs");
         MasterId = masterId;
         IsBdma = isBdma;
         streams = irqs.Select((irq, index) => new ChipDmaStream(this, index, irq)).ToArray();

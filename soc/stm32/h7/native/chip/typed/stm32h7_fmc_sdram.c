@@ -23,24 +23,77 @@
 #define STM32H7_SDRAM_BANK2_BASE     UINT32_C(0xD0000000)
 #define STM32H7_SDRAM_MIN_BYTES      (UINT32_C(1) << 20)   /* 1 MB */
 #define STM32H7_SDRAM_MAX_BYTES      (UINT32_C(256) << 20) /* 256 MB */
-#ifdef STM32H723xx
-#  define STM32H7_SDRAM_MAX_SDCLK    UINT64_C(137500000)   /* 137.5 MHz DS13313 VOS0 */
-#else
-#  define STM32H7_SDRAM_MAX_SDCLK    UINT64_C(100000000)   /* 100 MHz DS12110 VOS0 */
-#endif
 #define STM32H7_SDRAM_CMD_TIMEOUT    UINT32_C(0xFFFF)
 
 /* JEDEC Mode Register: Burst Length=1, Sequential, Write Burst=Single (0x0200) */
 #define STM32H7_SDRAM_MRD_SINGLE_WRITE UINT32_C(0x0200)
 
-static SDRAM_HandleTypeDef g_sdram_handles[2];
-static uint8_t g_sdram_bank_mask;
-static uint8_t g_shared_sd_clock_divider;
-static uint8_t g_shared_read_pipe_delay;
-static bool    g_shared_read_burst;
-static uint8_t g_shared_row_cycle;
-static uint8_t g_shared_rp_delay;
-static uint16_t g_shared_refresh_count;
+typedef struct sdram_active_summary
+{
+  uint8_t  bank_mask;
+  uint8_t  sd_clock_divider;
+  uint8_t  read_pipe_delay;
+  bool     read_burst;
+  uint8_t  max_row_cycle;
+  uint8_t  max_rp_delay;
+  uint16_t min_refresh_count;
+} sdram_active_summary;
+
+/* Derive currently active SDRAM bank state strictly from the current boot's
+ * READY device table (zero module-global state that could leak across DTB
+ * fallback or os_platform_reset()).
+ */
+static void sdram_collect_active_banks(const os_device_desc *self_dev,
+                                       sdram_active_summary *out)
+{
+  uint32_t count = os_platform_device_count();
+  uint32_t i;
+
+  memset(out, 0, sizeof(*out));
+  out->min_refresh_count = UINT16_MAX;
+
+  for (i = 0u; i < count; i++)
+    {
+      const os_device_desc *other = os_platform_device_at(i);
+      const struct stm32h7_fmc_sdram_hw_config *ocfg;
+
+      if (other == NULL || other == self_dev ||
+          other->driver != &stm32h7_fmc_sdram_driver ||
+          other->state != OS_DEVICE_STATE_READY ||
+          other->hw_config == NULL)
+        {
+          continue;
+        }
+
+      ocfg = (const struct stm32h7_fmc_sdram_hw_config *)(uintptr_t)
+             other->hw_config;
+      if (ocfg->bank != 1u && ocfg->bank != 2u)
+        {
+          continue;
+        }
+
+      if (out->bank_mask == 0u)
+        {
+          out->sd_clock_divider = ocfg->sd_clock_divider;
+          out->read_pipe_delay  = ocfg->read_pipe_delay;
+          out->read_burst       = ocfg->read_burst;
+        }
+
+      out->bank_mask |= (uint8_t)(1u << (ocfg->bank - 1u));
+      if (ocfg->row_cycle > out->max_row_cycle)
+        {
+          out->max_row_cycle = ocfg->row_cycle;
+        }
+      if (ocfg->rp_delay > out->max_rp_delay)
+        {
+          out->max_rp_delay = ocfg->rp_delay;
+        }
+      if (ocfg->refresh_count < out->min_refresh_count)
+        {
+          out->min_refresh_count = ocfg->refresh_count;
+        }
+    }
+}
 
 static bool is_power_of_two_u32(uint32_t v)
 {
@@ -127,12 +180,14 @@ static uint32_t map_read_pipe_delay(uint8_t rpipe)
     }
 }
 
-static os_result validate_hw_config(const struct stm32h7_fmc_sdram_hw_config *cfg)
+static os_result validate_hw_config(
+    const struct stm32h7_fmc_sdram_hw_config *cfg,
+    const sdram_active_summary *active)
 {
   uint64_t expected_size;
   uint8_t bank_bit;
 
-  if (cfg == NULL)
+  if (cfg == NULL || active == NULL)
     {
       return SDRAM_RES_DET(OS_INVALID_ARGUMENT, 1u);
     }
@@ -157,7 +212,7 @@ static os_result validate_hw_config(const struct stm32h7_fmc_sdram_hw_config *cf
     }
 
   bank_bit = (uint8_t)(1u << (cfg->bank - 1u));
-  if ((g_sdram_bank_mask & bank_bit) != 0u)
+  if ((active->bank_mask & bank_bit) != 0u)
     {
       return SDRAM_RES_DET(OS_ALREADY_EXISTS, cfg->bank);
     }
@@ -253,11 +308,11 @@ static os_result validate_hw_config(const struct stm32h7_fmc_sdram_hw_config *cf
     }
 
   /* Dual-bank shared SDCR1 fields (SDCLK, RBURST, RPIPE) must match */
-  if (g_sdram_bank_mask != 0u)
+  if (active->bank_mask != 0u)
     {
-      if (cfg->sd_clock_divider != g_shared_sd_clock_divider ||
-          cfg->read_burst != g_shared_read_burst ||
-          cfg->read_pipe_delay != g_shared_read_pipe_delay)
+      if (cfg->sd_clock_divider != active->sd_clock_divider ||
+          cfg->read_burst != active->read_burst ||
+          cfg->read_pipe_delay != active->read_pipe_delay)
         {
           syslog(LOG_ERR,
                  "stm32h7_fmc_sdram: bank%u shared SDCR1 parameters conflict with active bank\n",
@@ -420,6 +475,7 @@ static bool stm32h7_fmc_sdram_smoke_test(uint32_t base,
 }
 
 static void stm32h7_fmc_sdram_rollback(SDRAM_HandleTypeDef *hsdram,
+                                       bool has_peer_bank,
                                        uint8_t region,
                                        uint32_t base,
                                        uint32_t size_bytes,
@@ -442,7 +498,7 @@ static void stm32h7_fmc_sdram_rollback(SDRAM_HandleTypeDef *hsdram,
   (void)stm32h7_memory_refresh_window((uintptr_t)base,
                                       (size_t)size_bytes,
                                       (uint8_t)OS_MEMORY_ACCESS_NONE);
-  if (g_sdram_bank_mask == 0u && hsdram != NULL)
+  if (!has_peer_bank && hsdram != NULL)
     {
       (void)HAL_SDRAM_DeInit(hsdram);
     }
@@ -452,18 +508,19 @@ static os_result stm32h7_fmc_sdram_probe(
     const os_device_desc *dev,
     const struct stm32h7_fmc_sdram_hw_config *cfg)
 {
-  SDRAM_HandleTypeDef *hsdram;
+  sdram_active_summary active;
+  SDRAM_HandleTypeDef hsdram;
   FMC_SDRAM_TimingTypeDef timing;
   FMC_SDRAM_CommandTypeDef cmd;
   uint64_t fmc_hz = 0u;
   uint64_t sdclk_hz;
+  uint64_t max_sdclk_hz;
   uint32_t cmd_target;
-  uint8_t bank_idx;
-  uint8_t bank_bit;
   uint8_t region;
   uint8_t eff_row_cycle;
   uint8_t eff_rp_delay;
   uint16_t eff_refresh_count;
+  bool has_peer_bank;
   os_result res;
 
   if (dev == NULL)
@@ -471,7 +528,10 @@ static os_result stm32h7_fmc_sdram_probe(
       return SDRAM_RES_DET(OS_INVALID_ARGUMENT, 0u);
     }
 
-  OS_TRY(validate_hw_config(cfg));
+  sdram_collect_active_banks(dev, &active);
+  has_peer_bank = (active.bank_mask != 0u);
+
+  OS_TRY(validate_hw_config(cfg, &active));
 
   res = os_device_clock_rate_hz(dev, 0u, &fmc_hz);
   if (res.code != OS_OK || fmc_hz == 0u)
@@ -482,18 +542,17 @@ static os_result stm32h7_fmc_sdram_probe(
       return SDRAM_RES_DET(OS_CONFIG_CONFLICT, 21u);
     }
 
+  max_sdclk_hz = (uint64_t)stm32h7_variant_max_sdclk_hz();
   sdclk_hz = fmc_hz / (uint64_t)cfg->sd_clock_divider;
-  if (sdclk_hz == 0u || sdclk_hz > STM32H7_SDRAM_MAX_SDCLK)
+  if (sdclk_hz == 0u || sdclk_hz > max_sdclk_hz)
     {
       syslog(LOG_ERR,
              "stm32h7_fmc_sdram: bank%u SDCLK %lu Hz exceeds %lu Hz limit\n",
              (unsigned int)cfg->bank, (unsigned long)sdclk_hz,
-             (unsigned long)STM32H7_SDRAM_MAX_SDCLK);
+             (unsigned long)max_sdclk_hz);
       return SDRAM_RES_DET(OS_CONFIG_CONFLICT, 22u);
     }
 
-  bank_idx = (uint8_t)(cfg->bank - 1u);
-  bank_bit = (uint8_t)(1u << bank_idx);
   region = (cfg->bank == 1u) ? MPU_REGION_NUMBER10 : MPU_REGION_NUMBER11;
   cmd_target = (cfg->bank == 1u) ? FMC_SDRAM_CMD_TARGET_BANK1 :
                                    FMC_SDRAM_CMD_TARGET_BANK2;
@@ -502,39 +561,38 @@ static os_result stm32h7_fmc_sdram_probe(
   eff_row_cycle = cfg->row_cycle;
   eff_rp_delay = cfg->rp_delay;
   eff_refresh_count = cfg->refresh_count;
-  if (g_sdram_bank_mask != 0u)
+  if (has_peer_bank)
     {
-      if (g_shared_row_cycle > eff_row_cycle)
+      if (active.max_row_cycle > eff_row_cycle)
         {
-          eff_row_cycle = g_shared_row_cycle;
+          eff_row_cycle = active.max_row_cycle;
         }
-      if (g_shared_rp_delay > eff_rp_delay)
+      if (active.max_rp_delay > eff_rp_delay)
         {
-          eff_rp_delay = g_shared_rp_delay;
+          eff_rp_delay = active.max_rp_delay;
         }
-      if (g_shared_refresh_count < eff_refresh_count)
+      if (active.min_refresh_count < eff_refresh_count)
         {
-          eff_refresh_count = g_shared_refresh_count;
+          eff_refresh_count = active.min_refresh_count;
         }
     }
 
-  hsdram = &g_sdram_handles[bank_idx];
-  memset(hsdram, 0, sizeof(*hsdram));
-  hsdram->Instance = FMC_SDRAM_DEVICE;
-  hsdram->Init.SDBank = (cfg->bank == 1u) ? FMC_SDRAM_BANK1 : FMC_SDRAM_BANK2;
-  hsdram->Init.ColumnBitsNumber = map_column_bits(cfg->column_bits);
-  hsdram->Init.RowBitsNumber = map_row_bits(cfg->row_bits);
-  hsdram->Init.MemoryDataWidth = map_bus_width(cfg->bus_width);
-  hsdram->Init.InternalBankNumber = (cfg->internal_banks == 2u) ?
+  memset(&hsdram, 0, sizeof(hsdram));
+  hsdram.Instance = FMC_SDRAM_DEVICE;
+  hsdram.Init.SDBank = (cfg->bank == 1u) ? FMC_SDRAM_BANK1 : FMC_SDRAM_BANK2;
+  hsdram.Init.ColumnBitsNumber = map_column_bits(cfg->column_bits);
+  hsdram.Init.RowBitsNumber = map_row_bits(cfg->row_bits);
+  hsdram.Init.MemoryDataWidth = map_bus_width(cfg->bus_width);
+  hsdram.Init.InternalBankNumber = (cfg->internal_banks == 2u) ?
       FMC_SDRAM_INTERN_BANKS_NUM_2 : FMC_SDRAM_INTERN_BANKS_NUM_4;
-  hsdram->Init.CASLatency = map_cas_latency(cfg->cas_latency);
+  hsdram.Init.CASLatency = map_cas_latency(cfg->cas_latency);
   /* Keep write protection disabled until smoke test succeeds */
-  hsdram->Init.WriteProtection = FMC_SDRAM_WRITE_PROTECTION_DISABLE;
-  hsdram->Init.SDClockPeriod = (cfg->sd_clock_divider == 2u) ?
+  hsdram.Init.WriteProtection = FMC_SDRAM_WRITE_PROTECTION_DISABLE;
+  hsdram.Init.SDClockPeriod = (cfg->sd_clock_divider == 2u) ?
       FMC_SDRAM_CLOCK_PERIOD_2 : FMC_SDRAM_CLOCK_PERIOD_3;
-  hsdram->Init.ReadBurst = cfg->read_burst ?
+  hsdram.Init.ReadBurst = cfg->read_burst ?
       FMC_SDRAM_RBURST_ENABLE : FMC_SDRAM_RBURST_DISABLE;
-  hsdram->Init.ReadPipeDelay = map_read_pipe_delay(cfg->read_pipe_delay);
+  hsdram.Init.ReadPipeDelay = map_read_pipe_delay(cfg->read_pipe_delay);
 
   memset(&timing, 0, sizeof(timing));
   timing.LoadToActiveDelay = cfg->load_to_active;
@@ -554,7 +612,7 @@ static os_result stm32h7_fmc_sdram_probe(
       return SDRAM_RES_DET(OS_TIMEOUT, 29u);
     }
 
-  if (HAL_SDRAM_Init(hsdram, &timing) != HAL_OK)
+  if (HAL_SDRAM_Init(&hsdram, &timing) != HAL_OK)
     {
       syslog(LOG_ERR, "stm32h7_fmc_sdram: bank%u HAL_SDRAM_Init failed\n",
              (unsigned int)cfg->bank);
@@ -569,8 +627,12 @@ static os_result stm32h7_fmc_sdram_probe(
   cmd.CommandTarget = cmd_target;
   cmd.AutoRefreshNumber = 1u;
   cmd.ModeRegisterDefinition = 0u;
-  if (HAL_SDRAM_SendCommand(hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
+  if (HAL_SDRAM_SendCommand(&hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
     {
+      if (!has_peer_bank)
+        {
+          (void)HAL_SDRAM_DeInit(&hsdram);
+        }
       return SDRAM_RES_DET(OS_IO_ERROR, 31u);
     }
 
@@ -582,8 +644,12 @@ static os_result stm32h7_fmc_sdram_probe(
   cmd.CommandTarget = cmd_target;
   cmd.AutoRefreshNumber = 1u;
   cmd.ModeRegisterDefinition = 0u;
-  if (HAL_SDRAM_SendCommand(hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
+  if (HAL_SDRAM_SendCommand(&hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
     {
+      if (!has_peer_bank)
+        {
+          (void)HAL_SDRAM_DeInit(&hsdram);
+        }
       return SDRAM_RES_DET(OS_IO_ERROR, 32u);
     }
 
@@ -592,8 +658,12 @@ static os_result stm32h7_fmc_sdram_probe(
   cmd.CommandTarget = cmd_target;
   cmd.AutoRefreshNumber = cfg->auto_refresh_num;
   cmd.ModeRegisterDefinition = 0u;
-  if (HAL_SDRAM_SendCommand(hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
+  if (HAL_SDRAM_SendCommand(&hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
     {
+      if (!has_peer_bank)
+        {
+          (void)HAL_SDRAM_DeInit(&hsdram);
+        }
       return SDRAM_RES_DET(OS_IO_ERROR, 33u);
     }
 
@@ -603,14 +673,22 @@ static os_result stm32h7_fmc_sdram_probe(
   cmd.AutoRefreshNumber = 1u;
   cmd.ModeRegisterDefinition =
       ((uint32_t)cfg->cas_latency << 4u) | STM32H7_SDRAM_MRD_SINGLE_WRITE;
-  if (HAL_SDRAM_SendCommand(hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
+  if (HAL_SDRAM_SendCommand(&hsdram, &cmd, STM32H7_SDRAM_CMD_TIMEOUT) != HAL_OK)
     {
+      if (!has_peer_bank)
+        {
+          (void)HAL_SDRAM_DeInit(&hsdram);
+        }
       return SDRAM_RES_DET(OS_IO_ERROR, 34u);
     }
 
   /* 6. Program Auto-Refresh Counter */
-  if (HAL_SDRAM_ProgramRefreshRate(hsdram, eff_refresh_count) != HAL_OK)
+  if (HAL_SDRAM_ProgramRefreshRate(&hsdram, eff_refresh_count) != HAL_OK)
     {
+      if (!has_peer_bank)
+        {
+          (void)HAL_SDRAM_DeInit(&hsdram);
+        }
       return SDRAM_RES_DET(OS_IO_ERROR, 35u);
     }
 
@@ -623,9 +701,9 @@ static os_result stm32h7_fmc_sdram_probe(
                                         false);
   if (res.code != OS_OK)
     {
-      if (g_sdram_bank_mask == 0u)
+      if (!has_peer_bank)
         {
-          (void)HAL_SDRAM_DeInit(hsdram);
+          (void)HAL_SDRAM_DeInit(&hsdram);
         }
       syslog(LOG_ERR,
              "stm32h7_fmc_sdram: bank%u MPU region %u config failed (code=%u)\n",
@@ -643,7 +721,7 @@ static os_result stm32h7_fmc_sdram_probe(
   }
   if (res.code != OS_OK)
     {
-      stm32h7_fmc_sdram_rollback(hsdram, region, cfg->cpu_base,
+      stm32h7_fmc_sdram_rollback(&hsdram, has_peer_bank, region, cfg->cpu_base,
                                  cfg->size_bytes,
                                  (os_cache_policy)cfg->cache_policy, false);
       syslog(LOG_ERR,
@@ -658,7 +736,7 @@ static os_result stm32h7_fmc_sdram_probe(
                                     cfg->bank,
                                     (os_cache_policy)cfg->cache_policy))
     {
-      stm32h7_fmc_sdram_rollback(hsdram, region, cfg->cpu_base,
+      stm32h7_fmc_sdram_rollback(&hsdram, has_peer_bank, region, cfg->cpu_base,
                                  cfg->size_bytes,
                                  (os_cache_policy)cfg->cache_policy, true);
       return SDRAM_RES_DET(OS_IO_ERROR, 36u);
@@ -666,10 +744,10 @@ static os_result stm32h7_fmc_sdram_probe(
 
   if (cfg->write_protection)
     {
-      if (HAL_SDRAM_WriteProtection_Enable(hsdram) != HAL_OK)
+      if (HAL_SDRAM_WriteProtection_Enable(&hsdram) != HAL_OK)
         {
-          stm32h7_fmc_sdram_rollback(hsdram, region, cfg->cpu_base,
-                                     cfg->size_bytes,
+          stm32h7_fmc_sdram_rollback(&hsdram, has_peer_bank, region,
+                                     cfg->cpu_base, cfg->size_bytes,
                                      (os_cache_policy)cfg->cache_policy, true);
           return SDRAM_RES_DET(OS_IO_ERROR, 37u);
         }
@@ -683,8 +761,8 @@ static os_result stm32h7_fmc_sdram_probe(
                                             true);
       if (res.code != OS_OK)
         {
-          stm32h7_fmc_sdram_rollback(hsdram, region, cfg->cpu_base,
-                                     cfg->size_bytes,
+          stm32h7_fmc_sdram_rollback(&hsdram, has_peer_bank, region,
+                                     cfg->cpu_base, cfg->size_bytes,
                                      (os_cache_policy)cfg->cache_policy, true);
           return res;
         }
@@ -698,24 +776,12 @@ static os_result stm32h7_fmc_sdram_probe(
       }
       if (res.code != OS_OK)
         {
-          stm32h7_fmc_sdram_rollback(hsdram, region, cfg->cpu_base,
-                                     cfg->size_bytes,
+          stm32h7_fmc_sdram_rollback(&hsdram, has_peer_bank, region,
+                                     cfg->cpu_base, cfg->size_bytes,
                                      (os_cache_policy)cfg->cache_policy, true);
           return res;
         }
     }
-
-  if (g_sdram_bank_mask == 0u)
-    {
-      g_shared_sd_clock_divider = cfg->sd_clock_divider;
-      g_shared_read_pipe_delay = cfg->read_pipe_delay;
-      g_shared_read_burst = cfg->read_burst;
-    }
-
-  g_shared_row_cycle = eff_row_cycle;
-  g_shared_rp_delay = eff_rp_delay;
-  g_shared_refresh_count = eff_refresh_count;
-  g_sdram_bank_mask |= bank_bit;
 
   syslog(LOG_INFO,
          "stm32h7_fmc_sdram: bank%u ready base=0x%08lx size=%luMB sdclk=%lu.%luMHz cache=%s\n",

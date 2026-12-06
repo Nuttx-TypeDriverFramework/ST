@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
-using ST.STM32.STM32H7.STM32H723;
 
 namespace ST.STM32.STM32H7.Host;
 
@@ -201,7 +200,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
             DataSamplePointPermille,
             out solution,
             out error,
-            out category);
+            out category,
+            maxKernelHz: Part.LineProfile.MaxFdcanKernelHz);
     }
 
     public override IEnumerable<ResourceUse> Resources
@@ -224,8 +224,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
 
             var pinCfg = Stm32H7Providers.BuildGpioConfig(
             [
-                BuildCanPinSpec(Tx, Instance.Name + "_TX", pullKind: 0),
-                BuildCanPinSpec(Rx, Instance.Name + "_RX", pullKind: 1)
+                BuildCanPinSpec(Tx, Instance.Name + "_TX", pull: PinPull.None),
+                BuildCanPinSpec(Rx, Instance.Name + "_RX", pull: PinPull.Up)
             ]);
             yield return new ResourceUse(
                 Stm32H7Providers.Gpio,
@@ -320,10 +320,11 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
             return;
         }
 
-        if (fwKerHz > H723ClockPlan.MaxFdcanKernelHz)
+        uint maxFdcanHz = Part.LineProfile.MaxFdcanKernelHz;
+        if (fwKerHz > maxFdcanHz)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                $"FDCAN '{Name}' ({Instance.Name}) firmware FDCAN kernel clock ({fwKerHz} Hz) exceeds 100 MHz STM32H723 ceiling.");
+                $"FDCAN '{Name}' ({Instance.Name}) firmware FDCAN kernel clock ({fwKerHz} Hz) exceeds {maxFdcanHz / 1_000_000u} MHz {Part.Part} ceiling.");
             return;
         }
 
@@ -352,7 +353,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                 DataSamplePointPermille,
                 out _,
                 out string err,
-                out string cat))
+                out string cat,
+                maxKernelHz: maxFdcanHz))
         {
             ctx.Error(Source, cat, $"FDCAN '{Name}' ({Instance.Name}): {err}");
         }
@@ -363,12 +365,13 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         SourceRef source,
         ValidationContext ctx)
     {
+        uint maxFdcanHz = fwClock.Plan.MaxFdcanKernelHz;
         if (fwClock.Plan.FdcanSource == FdcanClockSource.None ||
             fwClock.Plan.FdcanKerHz == 0u ||
-            fwClock.Plan.FdcanKerHz > H723ClockPlan.MaxFdcanKernelHz)
+            fwClock.Plan.FdcanKerHz > maxFdcanHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
-                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol}, which requires a valid firmware FDCAN kernel clock (ClockPlan.FdcanSource != None and 0 < FdcanKerHz <= 100 MHz).");
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol}, which requires a valid firmware FDCAN kernel clock (ClockPlan.FdcanSource != None and 0 < FdcanKerHz <= {maxFdcanHz / 1_000_000u} MHz).");
         }
     }
 
@@ -499,7 +502,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                 DataSamplePointPermille,
                 out _,
                 out string solverErr,
-                out string solverCat))
+                out string solverCat,
+                maxKernelHz: Part.LineProfile.MaxFdcanKernelHz))
         {
             ctx.Error(Source, solverCat, $"FDCAN '{Name}' ({Instance.Name}): {solverErr}");
         }
@@ -578,7 +582,7 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         _  => new CIdent("FDCAN_DATA_BYTES_64", HalHeader, 0x12UL, CIntKind.U32)
     };
 
-    private static CInt BuildCanPinSpec(ChipPin pin, string signal, int pullKind)
+    private static CInt BuildCanPinSpec(ChipPin pin, string signal, PinPull pull)
     {
         uint af = 0u;
         try
@@ -593,8 +597,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
             pin,
             alternate: af,
             mode: Stm32H7GpioPinMode.AlternatePushPull,
-            pullKind: pullKind,
-            speedKind: 3, // GPIO_SPEED_FREQ_VERY_HIGH for 5 Mbps CAN-FD signal integrity
+            pull: pull,
+            speed: PinSpeed.VeryHigh, // 5 Mbps CAN-FD signal integrity
             initialHigh: true);
     }
 }

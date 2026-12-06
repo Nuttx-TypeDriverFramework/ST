@@ -315,8 +315,8 @@ public sealed class Stm32H7LtdcNode : DisplayNodeBase, IStm32H7Pll3PixelClockCon
                     pin,
                     alternate: af,
                     mode: Stm32H7GpioPinMode.AlternatePushPull,
-                    pullKind: 0, // GPIO_NOPULL
-                    speedKind: 3 // GPIO_SPEED_FREQ_VERY_HIGH
+                    pull: PinPull.None,
+                    speed: PinSpeed.VeryHigh
                 );
                 pinClaims[i] = new ResourceKey("pin", pin.GpioName);
             }

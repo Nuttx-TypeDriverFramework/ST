@@ -3,11 +3,13 @@ using System.Globalization;
 
 namespace ST.STM32.STM32H7;
 
-internal sealed record ChipPinData(string Name, int PhysicalPosition, string[] Signals);
+public sealed record ChipPinData(string Name, string PackagePosition, int PhysicalPosition, string[] Signals);
 
 public enum Pll1ClockSource { HseCrystal, Hsi }
 public enum SystemClockSource { Pll1P, Hsi }
 public enum UartClockSource { Pclk2, Hsi, Pclk1 }
+public enum UartClockMuxGroup : byte { Usart234578 = 0, Usart16910 = 1, Lpuart1 = 2 }
+public enum Stm32H7VosScale : byte { Scale0 = 0, Scale1 = 1, Scale2 = 2, Scale3 = 3 }
 public enum SdmmcClockSource { None = 0, Pll1Q = 1, Pll2R = 2 }
 public enum UsbClockSource { None = 0, Pll3Q = 1, Hsi48 = 2, Pll1Q = 3 }
 public enum FmcClockSource { D1Hclk = 0, Pll1Q = 1, Pll2R = 2, Clkp = 3 }
@@ -24,18 +26,27 @@ public sealed partial class PartSelection
     private readonly Dictionary<string, Peripheral> instances;
     private readonly Func<ChipPin, string, uint> lookupAf;
 
-    internal PartSelection(string part, string package, string sourceXml, string sourceSha256,
+    internal PartSelection(string part, string package, BondoutSourceKind sourceKind, string sourceDocument, string? sourceSha256,
         string nuttxPart, int flashBytes, string core, string architecture, string isa, IReadOnlyList<string> errata,
         int extIrqCount, uint cacheLineBytes, uint axiSramBytes, bool supportsAxiSramWorkaround,
+        Stm32H7LineProfile lineProfile,
         Func<ChipPin, string, uint> lookupAlternateFunction,
         Func<PartSelection, Peripheral[]> createPeripherals, ChipPinData[] gpio,
         uint flashBase = 0x08000000u, uint axiSramBase = 0x24000000u,
         uint d2Sram12Bytes = 32u * 1024u, uint d2Sram3Bytes = 0u, uint d3Sram4Bytes = 16u * 1024u,
         Func<ChipPin, bool>? isFmPlusCapablePin = null)
     {
+        ArgumentNullException.ThrowIfNull(lineProfile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceDocument);
+        if (sourceKind == BondoutSourceKind.VendorXml && !VendorBondout.IsValidSha256Hex(sourceSha256))
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {part}: VendorXml provenance requires a valid 64-hex SHA-256 digest.");
+        if (sourceKind == BondoutSourceKind.DatasheetTable && sourceSha256 is not null)
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {part}: DatasheetTable provenance must not supply a synthetic SourceSha256.");
+
         Part = part;
         Package = package;
-        SourceXml = sourceXml;
+        SourceKind = sourceKind;
+        SourceDocument = sourceDocument;
         SourceSha256 = sourceSha256;
         NuttxPart = nuttxPart;
         FlashBase = flashBase;
@@ -52,10 +63,11 @@ public sealed partial class PartSelection
         D2Sram3Bytes = d2Sram3Bytes;
         D3Sram4Bytes = d3Sram4Bytes;
         SupportsAxiSramWorkaround = supportsAxiSramWorkaround;
+        LineProfile = lineProfile;
         lookupAf = lookupAlternateFunction;
         fmPlusLookup = isFmPlusCapablePin;
         pins = gpio.ToDictionary(pin => pin.Name.Split('(', '-')[0], pin => new ChipPin(this,
-            pin.Name, pin.PhysicalPosition, Array.AsReadOnly(pin.Signals)), StringComparer.Ordinal);
+            pin.Name, pin.PackagePosition, pin.PhysicalPosition, Array.AsReadOnly(pin.Signals)), StringComparer.Ordinal);
         instances = createPeripherals(this).ToDictionary(p => p.Name, StringComparer.Ordinal);
         AvailableInstances = Array.AsReadOnly(instances.Keys.Order(StringComparer.Ordinal).ToArray());
     }
@@ -79,26 +91,29 @@ public sealed partial class PartSelection
     public uint D2Sram3Bytes { get; }
     public uint D3Sram4Bytes { get; }
     public bool SupportsAxiSramWorkaround { get; }
-    public string SourceXml { get; }
-    public string SourceSha256 { get; }
+    public Stm32H7LineProfile LineProfile { get; }
+    public BondoutSourceKind SourceKind { get; }
+    public string SourceDocument { get; }
+    public string? SourceSha256 { get; }
     public IReadOnlyList<string> AvailableInstances { get; }
 
     internal uint LookupAlternateFunction(ChipPin pin, string signal) => lookupAf(pin, signal);
     internal bool IsFmPlusCapablePin(ChipPin pin) => fmPlusLookup?.Invoke(pin) ?? false;
     internal Peripheral GpioPort(char bank) => Instance<Peripheral>("GPIO" + bank);
     private ChipPin Pin(string name) => pins.TryGetValue(name, out var pin) ? pin :
-        throw new InvalidDataException($"OSCFG_REFERENCE: {Part} {Package}, board device tree chip.{name}: pin is not bonded ({SourceXml})");
+        throw new InvalidDataException($"OSCFG_PIN_CONFLICT: {Part} {Package}, board device tree chip.{name}: pin is not bonded ({SourceDocument})");
     private T Instance<T>(string name) where T : Peripheral =>
         instances.TryGetValue(name, out var instance) ? (T)instance :
-            throw new InvalidDataException($"OSCFG_REFERENCE: {Part} {Package}, board device tree chip.{name}: peripheral unavailable");
+            throw new InvalidDataException($"OSCFG_TOPOLOGY: {Part} {Package}, board device tree chip.{name}: peripheral unavailable");
 }
 
 public sealed partial class ChipPin
 {
-    internal ChipPin(PartSelection part, string name, int position, ReadOnlyCollection<string> signals)
-        => (Part, Name, PhysicalPosition, Signals) = (part, name, position, signals);
+    internal ChipPin(PartSelection part, string name, string packagePosition, int position, ReadOnlyCollection<string> signals)
+        => (Part, Name, PackagePosition, PhysicalPosition, Signals) = (part, name, packagePosition, position, signals);
     public PartSelection Part { get; }
     public string Name { get; }
+    public string PackagePosition { get; }
     public int PhysicalPosition { get; }
     public string PadName => Name.Split('(', '-')[0];
     public bool IsAnalogSwitchPad => PadName.EndsWith("_C", StringComparison.Ordinal);
@@ -125,18 +140,53 @@ public sealed class UartPeripheral : Peripheral
 {
     private readonly int? rxRequest;
     private readonly int? txRequest;
-    internal UartPeripheral(PartSelection part, string name, string instanceMacro, string source,
-        uint instanceNumber, uint registerBase, int irq, int? rx, int? tx)
+
+    internal UartPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint instanceNumber,
+        uint registerBase,
+        int irq,
+        int? rx,
+        int? tx,
+        UartClockMuxGroup clockMuxGroup,
+        string busGroupMacro,
+        ulong busGroupVal,
+        string busPeriphMacro,
+        ulong busPeriphVal,
+        string periphClkMacro,
+        ulong periphClkVal)
         : base(part, name, instanceMacro, source)
-        => (InstanceNumber, RegisterBase, InterruptNumber, rxRequest, txRequest) = (instanceNumber, registerBase, irq, rx, tx);
+    {
+        InstanceNumber = instanceNumber;
+        RegisterBase = registerBase;
+        InterruptNumber = irq;
+        rxRequest = rx;
+        txRequest = tx;
+        ClockMuxGroup = clockMuxGroup;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+        PeriphClkMacro = periphClkMacro;
+        PeriphClkVal = periphClkVal;
+    }
+
     public uint InstanceNumber { get; }
     public uint RegisterBase { get; }
     public int InterruptNumber { get; }
+    public UartClockMuxGroup ClockMuxGroup { get; }
+    public bool IsApb2 => ClockMuxGroup == UartClockMuxGroup.Usart16910;
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
+    public string PeriphClkMacro { get; }
+    public ulong PeriphClkVal { get; }
     public int RxDmaRequestNumber => rxRequest ?? throw NoDma1("RX");
     public int TxDmaRequestNumber => txRequest ?? throw NoDma1("TX");
     private InvalidDataException NoDma1(string direction) =>
-        new($"OSCFG_REFERENCE: {Part.Part} {Name}.{direction} has no DMA1/2 request");
+        new($"OSCFG_DMA_EXHAUSTED: {Part.Part} {Name}.{direction} has no DMA1/2 request");
 }
-
-internal sealed record HalFieldValue(string Name, string Value, string? MacroSource,
-    int MacroLine, string DeclarationSource, int DeclarationLine);

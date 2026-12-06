@@ -4,9 +4,6 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public enum SpiPinPull { None = 0, Up = 1, Down = 2 }
-public enum SpiPinSpeed { Low = 0, Medium = 1, High = 2, VeryHigh = 3 }
-
 public readonly record struct SpiNvic(byte Spi = 8, byte RxDma = 8, byte TxDma = 8)
 {
     public SpiNvic() : this(8, 8, 8) { }
@@ -45,8 +42,8 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
     public ChipPin Mosi { get; }
     public ChipDmaStream? RxDma { get; }
     public ChipDmaStream? TxDma { get; }
-    public SpiPinPull PinPull { get; }
-    public SpiPinSpeed PinSpeed { get; }
+    public PinPull PinPull { get; }
+    public PinSpeed PinSpeed { get; }
     public Stm32H7DmaPriority RxDmaPriority { get; }
     public Stm32H7DmaPriority TxDmaPriority { get; }
     public SpiNvic Nvic { get; }
@@ -64,8 +61,8 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
         ChipDmaStream? rxDma = null,
         ChipDmaStream? txDma = null,
         uint maxSessions = 8,
-        SpiPinPull pinPull = SpiPinPull.None,
-        SpiPinSpeed pinSpeed = SpiPinSpeed.VeryHigh,
+        PinPull pinPull = PinPull.None,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
         Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
         SpiNvic? nvic = null,
@@ -205,7 +202,7 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
                 $"{ownerSource.File}:{ownerSource.Member} OSCFG_PIN_CONFLICT: CS pin '{csPin.Name}' does not belong to {Part.Part}.");
         }
 
-        int pullKind = activeLow ? 1 : 2;
+        PinPull pull = activeLow ? PinPull.Up : PinPull.Down;
         var pinCfg = Stm32H7Providers.BuildGpioConfig(
         [
             Stm32H7Providers.BuildPinSpec(
@@ -213,8 +210,8 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
                 alternate: 0u,
                 alternateFunction: false,
                 openDrain: false,
-                pullKind: pullKind,
-                speedKind: (int)PinSpeed,
+                pull: pull,
+                speed: PinSpeed,
                 initialHigh: activeLow)
         ]);
 
@@ -436,8 +433,8 @@ public sealed class Stm32H7SpiNode : SpiBusNodeBase, IStm32H7ClockConsumer
             alternate: af,
             alternateFunction: true,
             openDrain: false,
-            pullKind: (int)PinPull,
-            speedKind: (int)PinSpeed);
+            pull: PinPull,
+            speed: PinSpeed);
     }
 }
 
@@ -456,8 +453,8 @@ public static class Stm32H7Spi
         ChipDmaStream? rxDma = null,
         ChipDmaStream? txDma = null,
         uint maxSessions = 8,
-        SpiPinPull pinPull = SpiPinPull.None,
-        SpiPinSpeed pinSpeed = SpiPinSpeed.VeryHigh,
+        PinPull pinPull = PinPull.None,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         Stm32H7DmaPriority rxDmaPriority = Stm32H7DmaPriority.Medium,
         Stm32H7DmaPriority txDmaPriority = Stm32H7DmaPriority.Medium,
         SpiNvic? nvic = null,

@@ -189,17 +189,40 @@ uint32_t stm32h7_fdcan_clock_hz(void);
 
 /* Sub-series silicon hooks (chip/stm32h7<line>/) */
 
+typedef struct stm32h7_mpu_region_desc
+{
+  uint8_t  number;
+  uint32_t base;
+  uint8_t  size;
+  uint8_t  srd;
+  uint32_t access;
+  uint8_t  exec;
+  uint8_t  tex;
+  uint8_t  cacheable;
+  uint8_t  bufferable;
+  uint8_t  shareable;
+} stm32h7_mpu_region_desc;
+
 void stm32h7_variant_supply_init(void);
 uint32_t stm32h7_variant_clock_init(const stm32h7_clock_config_t *cfg);
 uint32_t stm32h7_variant_core_clock_hz(void);
+os_result stm32h7_silicon_identify_expected(uint32_t expected_dev_id,
+                                            uint32_t *out_dev_id,
+                                            uint16_t *out_rev_id);
 os_result stm32h7_variant_silicon_identify(uint32_t *out_dev_id,
                                            uint16_t *out_rev_id);
+void stm32h7_variant_mpu_config(void);
+uint32_t stm32h7_variant_max_sdclk_hz(void);
 
 os_result stm32h7_memory_initialize(const os_platform_boot_desc *boot_desc);
 os_result stm32h7_memory_refresh_window(uintptr_t cpu_base,
                                         size_t size,
                                         uint8_t desired_access);
 void stm32h7_enable_io_compensation(void);
+
+void stm32h7_mpu_apply_regions(const stm32h7_mpu_region_desc *regions,
+                               size_t count);
+void stm32h7_mpu_reset_external_ram_regions(void);
 
 os_result stm32h7_mpu_config_external_ram(uint8_t region_number,
                                           uint32_t base_addr,

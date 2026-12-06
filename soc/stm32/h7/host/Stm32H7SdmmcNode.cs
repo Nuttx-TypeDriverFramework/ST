@@ -4,9 +4,6 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public enum SdmmcPinPull { None = 0, Up = 1, Down = 2 }
-public enum SdmmcPinSpeed { Low = 0, Medium = 1, High = 2, VeryHigh = 3 }
-
 public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
 {
     public const uint MaxSdmmcKernelHz = 200_000_000u;
@@ -66,8 +63,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
     public bool CdActiveLow { get; }
     public ChipPin? Wp { get; }
     public bool WpActiveLow { get; }
-    public SdmmcPinPull BusPull { get; }
-    public SdmmcPinSpeed PinSpeed { get; }
+    public PinPull BusPull { get; }
+    public PinSpeed PinSpeed { get; }
     public byte IrqPriority { get; }
 
     public Stm32H7SdmmcNode(
@@ -97,8 +94,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         uint? bounceSectors = null,
         string? bounceMemoryDomain = null,
         string? vfsPath = null,
-        SdmmcPinPull busPull = SdmmcPinPull.Up,
-        SdmmcPinSpeed pinSpeed = SdmmcPinSpeed.VeryHigh,
+        PinPull busPull = PinPull.Up,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         byte irqPriority = 8,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
@@ -490,8 +487,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             Ck,
             alternate: af,
             mode: Stm32H7GpioPinMode.AlternatePushPull,
-            pullKind: (int)SdmmcPinPull.None,
-            speedKind: (int)PinSpeed);
+            pull: PinPull.None,
+            speed: PinSpeed);
     }
 
     private CInt BuildBusPinSpec(ChipPin pin, string signal)
@@ -501,8 +498,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             pin,
             alternate: af,
             mode: Stm32H7GpioPinMode.AlternatePushPull,
-            pullKind: (int)BusPull,
-            speedKind: (int)PinSpeed);
+            pull: BusPull,
+            speed: PinSpeed);
     }
 
     private static CInt BuildDetectPinSpec(ChipPin pin, bool activeLow) =>
@@ -510,8 +507,8 @@ public sealed class Stm32H7SdmmcNode : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             pin,
             alternate: 0u,
             mode: Stm32H7GpioPinMode.Input,
-            pullKind: activeLow ? (int)SdmmcPinPull.Up : (int)SdmmcPinPull.Down,
-            speedKind: (int)SdmmcPinSpeed.Low);
+            pull: activeLow ? PinPull.Up : PinPull.Down,
+            speed: PinSpeed.Low);
 
     private static uint TryLookupAf(ChipPin pin, string signal)
     {
@@ -547,8 +544,8 @@ public static class Stm32H7Sdmmc
         uint? bounceSectors = null,
         string? bounceMemoryDomain = null,
         string? vfsPath = null,
-        SdmmcPinPull busPull = SdmmcPinPull.Up,
-        SdmmcPinSpeed pinSpeed = SdmmcPinSpeed.VeryHigh,
+        PinPull busPull = PinPull.Up,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         byte irqPriority = 8,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
@@ -602,8 +599,8 @@ public static class Stm32H7Sdmmc
         uint? bounceSectors = null,
         string? bounceMemoryDomain = null,
         string? vfsPath = null,
-        SdmmcPinPull busPull = SdmmcPinPull.Up,
-        SdmmcPinSpeed pinSpeed = SdmmcPinSpeed.VeryHigh,
+        PinPull busPull = PinPull.Up,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         byte irqPriority = 8,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
@@ -670,8 +667,8 @@ public static class Stm32H7Sdmmc
         uint? bounceSectors = null,
         string? bounceMemoryDomain = null,
         string? vfsPath = null,
-        SdmmcPinPull busPull = SdmmcPinPull.Up,
-        SdmmcPinSpeed pinSpeed = SdmmcPinSpeed.VeryHigh,
+        PinPull busPull = PinPull.Up,
+        PinSpeed pinSpeed = PinSpeed.VeryHigh,
         byte irqPriority = 8,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",

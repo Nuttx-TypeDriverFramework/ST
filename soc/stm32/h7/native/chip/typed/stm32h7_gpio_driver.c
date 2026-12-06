@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "stm32h7_res_helpers.h"
+
 #define STM32H7_MAX_GPIO_PORTS 11u
 #define STM32H7_MAX_GPIO_LINE  16u
 
@@ -239,30 +241,6 @@ static const os_gpio_backend_ops k_stm32h7_gpio_ops =
   .shutdown     = stm32h7_gpio_shutdown
 };
 
-static const struct stm32h7_gpio_config *find_gpio_resource(
-    const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_PIN &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_gpio_config))
-        {
-          return (const struct stm32h7_gpio_config *)(uintptr_t)
-              dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
 static os_result stm32h7_gpio_driver_probe(
     const os_device_desc *dev,
     const struct stm32h7_gpio_driver_config *cfg)
@@ -282,7 +260,7 @@ static os_result stm32h7_gpio_driver_probe(
       return GPIO_DRV_RES(OS_INVALID_ARGUMENT);
     }
 
-  pin_res = find_gpio_resource(dev);
+  pin_res = stm32h7_find_gpio_config(dev);
   if (pin_res == NULL || pin_res->pins == NULL || pin_res->pin_count != 1u ||
       !stm32h7_pin_spec_valid(pin_res->pins[0]))
     {

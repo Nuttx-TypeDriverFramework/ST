@@ -95,38 +95,44 @@ internal abstract class Stm32H7DeviceTree
         layer.Add(Device.WWDG1, "WWDG1", FamilyCmsis(2425));
     }
 
+    protected abstract Stm32H7RouteTable Routes { get; }
     protected abstract void Variant(ResourceLayer layer);
     protected abstract uint LookupAlternateFunction(ChipPin pin, string signal);
     protected virtual bool IsFmPlusCapablePin(ChipPin pin) => false;
 
     protected PartSelection Select(string part, string package, string xml, string sha256,
-        string nuttxPart, int flashBytes, string core, string architecture, string isa,
-        IReadOnlyList<string> errata, int extIrqCount, uint cacheLineBytes, uint axiSramBytes,
-        bool supportsAxiSramWorkaround, Action<ResourceLayer>? packageChanges = null,
-        uint d2Sram12Bytes = 32u * 1024u, uint d2Sram3Bytes = 0u, uint d3Sram4Bytes = 16u * 1024u) =>
-        SelectWithBondout(part, package, xml, sha256, nuttxPart, flashBytes, core, architecture, isa, errata,
-            extIrqCount, cacheLineBytes, axiSramBytes, supportsAxiSramWorkaround,
-            VendorBondout.Read(xml, package, flashBytes, sha256), packageChanges,
-            d2Sram12Bytes, d2Sram3Bytes, d3Sram4Bytes);
+        string nuttxPart, int flashBytes, bool supportsAxiSramWorkaround = false,
+        Action<ResourceLayer>? packageChanges = null) =>
+        SelectWithBondout(part, package, BondoutSourceKind.VendorXml, xml, sha256, nuttxPart, flashBytes,
+            VendorBondout.Read(xml, package, flashBytes, sha256),
+            supportsAxiSramWorkaround, packageChanges);
 
-    protected PartSelection SelectWithBondout(string part, string package, string sourceDoc, string sourceSha256,
-        string nuttxPart, int flashBytes, string core, string architecture, string isa,
-        IReadOnlyList<string> errata, int extIrqCount, uint cacheLineBytes, uint axiSramBytes,
-        bool supportsAxiSramWorkaround, ChipPinData[] gpio, Action<ResourceLayer>? packageChanges = null,
-        uint d2Sram12Bytes = 32u * 1024u, uint d2Sram3Bytes = 0u, uint d3Sram4Bytes = 16u * 1024u)
+    protected PartSelection SelectFromDatasheet(string part, string package, string datasheetRef,
+        string nuttxPart, int flashBytes, ChipPinData[] gpio,
+        bool supportsAxiSramWorkaround = false, Action<ResourceLayer>? packageChanges = null) =>
+        SelectWithBondout(part, package, BondoutSourceKind.DatasheetTable, datasheetRef, sourceSha256: null,
+            nuttxPart, flashBytes, gpio, supportsAxiSramWorkaround, packageChanges);
+
+    private PartSelection SelectWithBondout(string part, string package, BondoutSourceKind sourceKind,
+        string sourceDocument, string? sourceSha256,
+        string nuttxPart, int flashBytes, ChipPinData[] gpio,
+        bool supportsAxiSramWorkaround = false, Action<ResourceLayer>? packageChanges = null)
     {
+        var routes = Routes;
         var mappings = new Dictionary<Device, Mapping>();
         Family(new(mappings, "STM32H7"));
         Variant(new(mappings, GetType().Name));
         packageChanges?.Invoke(new(mappings, part));
-        return new(part, package, sourceDoc, sourceSha256, nuttxPart, flashBytes, core, architecture, isa, errata,
-            extIrqCount, cacheLineBytes, axiSramBytes, supportsAxiSramWorkaround,
+        return new(part, package, sourceKind, sourceDocument, sourceSha256, nuttxPart, flashBytes,
+            "cortex-m7", "arm", "armv7e-m", [],
+            routes.ExtIrqCount, routes.CacheLineBytes, routes.AxiSramBytes, supportsAxiSramWorkaround,
+            routes.LineProfile,
             LookupAlternateFunction,
             chip => mappings.Select(pair => Create(chip, pair.Key, pair.Value)).ToArray(),
             gpio,
-            d2Sram12Bytes: d2Sram12Bytes,
-            d2Sram3Bytes: d2Sram3Bytes,
-            d3Sram4Bytes: d3Sram4Bytes,
+            d2Sram12Bytes: routes.D2Sram12Bytes,
+            d2Sram3Bytes: routes.D2Sram3Bytes,
+            d3Sram4Bytes: routes.D3Sram4Bytes,
             isFmPlusCapablePin: IsFmPlusCapablePin);
     }
 
@@ -134,11 +140,101 @@ internal abstract class Stm32H7DeviceTree
     {
         var name = device.ToString();
         var (instanceMacro, source) = mapping;
+        var routes = Routes;
+        if (routes.Uarts.TryGetValue(name, out var uart))
+            return new UartPeripheral(chip, name, instanceMacro, source,
+                uart.Id, uart.RegisterBase, uart.Irq, uart.Rx, uart.Tx,
+                uart.ClockMuxGroup,
+                uart.BusGroupMacro, uart.BusGroupVal,
+                uart.BusPeriphMacro, uart.BusPeriphVal,
+                uart.PeriphClkMacro, uart.PeriphClkVal);
+        if (routes.Spis.TryGetValue(name, out var spi))
+            return new SPIPeripheral(chip, name, instanceMacro, source,
+                spi.Id, spi.RegisterBase, spi.Irq, spi.Rx, spi.Tx, spi.UsesBdma,
+                spi.BusGroupMacro, spi.BusGroupVal,
+                spi.BusPeriphMacro, spi.BusPeriphVal,
+                spi.PeriphClkMacro, spi.PeriphClkVal);
+        if (routes.I2cs.TryGetValue(name, out var i2c))
+            return new I2CPeripheral(chip, name, instanceMacro, source,
+                i2c.Id, i2c.RegisterBase, i2c.EvIrq, i2c.ErIrq, i2c.Rx, i2c.Tx, i2c.UsesBdma,
+                i2c.BusGroupMacro, i2c.BusGroupVal,
+                i2c.BusPeriphMacro, i2c.BusPeriphVal,
+                i2c.PeriphClkMacro, i2c.PeriphClkVal);
+        if (routes.Sdmmcs.TryGetValue(name, out var sdmmc))
+            return new SDMMCPeripheral(chip, name, instanceMacro, source,
+                sdmmc.Id, sdmmc.RegisterBase, sdmmc.Irq, sdmmc.IdmaMasterId,
+                sdmmc.BusGroupMacro, sdmmc.BusGroupVal,
+                sdmmc.BusPeriphMacro, sdmmc.BusPeriphVal,
+                sdmmc.PeriphClkMacro, sdmmc.PeriphClkVal);
+        if (routes.Usbs.TryGetValue(name, out var usb))
+            return new USBPeripheral(chip, name, instanceMacro, source,
+                usb.Id, usb.RegisterBase, usb.RegisterBaseMacro, usb.Irq, usb.IrqMacro,
+                usb.MaxDeviceEndpoints, usb.MaxHostChannels, usb.FifoWords,
+                usb.HasEmbeddedFsPhy, usb.HasUlpiPhy, usb.DmaMasterId,
+                usb.BusGroupMacro, usb.BusGroupVal,
+                usb.BusPeriphMacro, usb.BusPeriphVal,
+                usb.UlpiBusPeriphMacro, usb.UlpiBusPeriphVal,
+                usb.PeriphClkMacro, usb.PeriphClkVal,
+                usb.SignalPrefix);
+        if (routes.Tims.TryGetValue(name, out var tim))
+            return new TIMPeripheral(chip, name, instanceMacro, source,
+                tim.Id, tim.RegisterBase, tim.MaxChannels, tim.ApbBus,
+                tim.Is32Bit, tim.HasBdtr, tim.HasTrgo,
+                tim.BusGroupMacro, tim.BusGroupVal,
+                tim.BusPeriphMacro, tim.BusPeriphVal);
+        if (routes.Adcs.TryGetValue(name, out var adc))
+            return new ADCPeripheral(chip, name, instanceMacro, source,
+                adc.Id, adc.RegisterBase, adc.Irq, adc.IrqMacro,
+                adc.DmaReq, adc.DmaReqMacro, adc.UsesBdma,
+                adc.IsAdc3V90, adc.MaxResBits, adc.SupportsInternal,
+                adc.BusGroupMacro, adc.BusGroupVal,
+                adc.BusPeriphMacro, adc.BusPeriphVal,
+                adc.PeriphClkMacro, adc.PeriphClkVal);
+        if (routes.Fdcans.TryGetValue(name, out var fdcan))
+            return new FDCANPeripheral(chip, name, instanceMacro, source,
+                fdcan.Id, fdcan.RegisterBase,
+                fdcan.It0Irq, fdcan.It0IrqMacro,
+                fdcan.It1Irq, fdcan.It1IrqMacro,
+                fdcan.BusGroupMacro, fdcan.BusGroupVal,
+                fdcan.BusPeriphMacro, fdcan.BusPeriphVal,
+                fdcan.PeriphClkMacro, fdcan.PeriphClkVal);
+        if (routes.Octospis.TryGetValue(name, out var ospi))
+            return new OCTOSPIPeripheral(chip, name, instanceMacro, source,
+                ospi.Id, ospi.RegisterBase, ospi.RegisterBaseMacro,
+                ospi.XipBase, ospi.XipBaseMacro,
+                ospi.Irq, ospi.IrqMacro,
+                ospi.BusGroupMacro, ospi.BusGroupVal,
+                ospi.BusPeriphMacro, ospi.BusPeriphVal,
+                ospi.IoMgrBusPeriphMacro, ospi.IoMgrBusPeriphVal,
+                ospi.PeriphClkMacro, ospi.PeriphClkVal);
+
         return device switch
         {
+            Device.DMA1 => new DmaPeripheral(chip, name, instanceMacro, source, PartSelection.Dma1MasterId, routes.DmaStreamIrqs[0]),
+            Device.DMA2 => new DmaPeripheral(chip, name, instanceMacro, source, PartSelection.Dma2MasterId, routes.DmaStreamIrqs[1]),
+            Device.BDMA => new BDMAPeripheral(chip, name, instanceMacro, source, PartSelection.BdmaMasterId, routes.BdmaChannelIrqs),
+            Device.FMC => new FMCPeripheral(chip, name, instanceMacro, source,
+                routes.Fmc.RegisterBase, routes.Fmc.Irq,
+                routes.Fmc.BusGroupMacro, routes.Fmc.BusGroupVal,
+                routes.Fmc.BusPeriphMacro, routes.Fmc.BusPeriphVal,
+                routes.Fmc.PeriphClkMacro, routes.Fmc.PeriphClkVal),
+            Device.ETH => new ETHPeripheral(chip, name, instanceMacro, source,
+                routes.Eth.RegisterBase, routes.Eth.Irq, routes.Eth.IrqMacro,
+                routes.Eth.DmaMasterId,
+                routes.Eth.BusGroupMacro, routes.Eth.BusGroupVal,
+                routes.Eth.MacBusPeriphMacro, routes.Eth.MacBusPeriphVal,
+                routes.Eth.TxBusPeriphMacro, routes.Eth.TxBusPeriphVal,
+                routes.Eth.RxBusPeriphMacro, routes.Eth.RxBusPeriphVal),
+            Device.LTDC => new LTDCPeripheral(chip, name, instanceMacro, source,
+                routes.Ltdc.RegisterBase, routes.Ltdc.Irq, routes.Ltdc.IrqMacro,
+                routes.Ltdc.ErIrq, routes.Ltdc.ErIrqMacro,
+                routes.Ltdc.DmaMasterId,
+                routes.Ltdc.BusGroupMacro, routes.Ltdc.BusGroupVal,
+                routes.Ltdc.BusPeriphMacro, routes.Ltdc.BusPeriphVal,
+                routes.Ltdc.PeriphClkMacro, routes.Ltdc.PeriphClkVal),
             Device.ADC1 or Device.ADC2 or Device.ADC3 => new ADCPeripheral(chip, name, instanceMacro, source),
             Device.ART => new ARTPeripheral(chip, name, instanceMacro, source),
-            Device.BDMA or Device.BDMA1 or Device.BDMA2 => new BDMAPeripheral(chip, name, instanceMacro, source),
+            Device.BDMA1 or Device.BDMA2 => new BDMAPeripheral(chip, name, instanceMacro, source),
             Device.CEC => new CECPeripheral(chip, name, instanceMacro, source),
             Device.COMP1 or Device.COMP2 => new COMPPeripheral(chip, name, instanceMacro, source),
             Device.CORDIC => new CORDICPeripheral(chip, name, instanceMacro, source),
@@ -153,12 +249,10 @@ internal abstract class Stm32H7DeviceTree
             Device.DMAMUX1 or Device.DMAMUX2 => new DMAMUXPeripheral(chip, name, instanceMacro, source),
             Device.DSI => new DSIPeripheral(chip, name, instanceMacro, source),
             Device.DTS => new DTSPeripheral(chip, name, instanceMacro, source),
-            Device.ETH => new ETHPeripheral(chip, name, instanceMacro, source),
             Device.EXTI => new EXTIPeripheral(chip, name, instanceMacro, source),
             Device.FDCAN1 or Device.FDCAN2 or Device.FDCAN3 => new FDCANPeripheral(chip, name, instanceMacro, source),
             Device.FLASH => new FLASHPeripheral(chip, name, instanceMacro, source),
             Device.FMAC => new FMACPeripheral(chip, name, instanceMacro, source),
-            Device.FMC => new FMCPeripheral(chip, name, instanceMacro, source),
             Device.GFXMMU => new GFXMMUPeripheral(chip, name, instanceMacro, source),
             Device.GPIOA or Device.GPIOB or Device.GPIOC or Device.GPIOD or
                 Device.GPIOE or Device.GPIOF or Device.GPIOG or Device.GPIOH or
@@ -172,7 +266,6 @@ internal abstract class Stm32H7DeviceTree
             Device.JPEG => new JPEGPeripheral(chip, name, instanceMacro, source),
             Device.LPTIM1 or Device.LPTIM2 or Device.LPTIM3 or Device.LPTIM4 or
                 Device.LPTIM5 => new LPTIMPeripheral(chip, name, instanceMacro, source),
-            Device.LTDC => new LTDCPeripheral(chip, name, instanceMacro, source),
             Device.MDIOS => new MDIOSPeripheral(chip, name, instanceMacro, source),
             Device.MDMA => new MDMAPeripheral(chip, name, instanceMacro, source),
             Device.OCTOSPI1 or Device.OCTOSPI2 => new OCTOSPIPeripheral(chip, name, instanceMacro, source),
@@ -201,7 +294,7 @@ internal abstract class Stm32H7DeviceTree
             Device.USB1_OTG_HS or Device.USB2_OTG_FS => new USBPeripheral(chip, name, instanceMacro, source),
             Device.VREFBUF => new VREFBUFPeripheral(chip, name, instanceMacro, source),
             Device.WWDG1 or Device.WWDG2 => new WWDGPeripheral(chip, name, instanceMacro, source),
-            _ => throw new InvalidDataException($"OSCFG_REFERENCE: {chip.Part} missing peripheral binding for {name}")
+            _ => throw new InvalidDataException($"OSCFG_TOPOLOGY: {chip.Part} missing peripheral binding for {name}")
         };
     }
 }

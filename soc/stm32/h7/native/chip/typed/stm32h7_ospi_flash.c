@@ -33,6 +33,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <syslog.h>
+
+#include "stm32h7_res_helpers.h"
 #include <stm32h7_cmsis.h>
 
 #define STM32H7_OSPI_MIN_BYTES        (UINT32_C(1) << 20)   /* 1 MB */
@@ -104,21 +106,6 @@ static uint8_t log2_pow2_u32(uint32_t v)
     }
 
   return p;
-}
-
-static bool deadline_expired(os_deadline deadline)
-{
-  if (deadline.monotonic_ns == 0u)
-    {
-      return true;
-    }
-
-  if (deadline.monotonic_ns == UINT64_MAX)
-    {
-      return false;
-    }
-
-  return os_typed_now_ns() >= deadline.monotonic_ns;
 }
 
 static uint32_t deadline_to_hal_ms(os_deadline deadline, bool *out_expired)
@@ -387,7 +374,7 @@ static os_result ospi_wait_wip_clear(stm32h7_ospi_flash_state *st,
           return OSPI_RES(OS_CANCELLED);
         }
 
-      if (deadline_expired(deadline))
+      if (os_typed_deadline_expired(deadline))
         {
           return OSPI_RES(OS_TIMEOUT);
         }
@@ -1131,30 +1118,6 @@ static bool validate_ospi_instance_binding(
   return false;
 }
 
-static const struct stm32h7_irq_config *find_ospi_irq_config(
-    const os_device_desc *dev)
-{
-  uint32_t i;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return NULL;
-    }
-
-  for (i = 0u; i < dev->resource_count; i++)
-    {
-      if (dev->resources[i].kind == OS_RESOURCE_IRQ &&
-          dev->resources[i].config != NULL &&
-          dev->resources[i].config_size >= sizeof(struct stm32h7_irq_config))
-        {
-          return (const struct stm32h7_irq_config *)(uintptr_t)
-              dev->resources[i].config;
-        }
-    }
-
-  return NULL;
-}
-
 static os_result validate_hw_config(
     const struct stm32h7_ospi_flash_driver_config *cfg)
 {
@@ -1452,7 +1415,8 @@ static os_result stm32h7_ospi_flash_probe(
   /* 4. Attach OCTOSPI IRQ via shared IRQ provider (boot enables after probe) */
   if (cfg->transport_mode == OS_TRANSPORT_IRQ)
     {
-      const struct stm32h7_irq_config *irq_cfg = find_ospi_irq_config(dev);
+      const struct stm32h7_irq_config *irq_cfg =
+          stm32h7_find_irq_config(dev, 0u);
 
       if (irq_cfg == NULL || irq_cfg->irqn != (IRQn_Type)cfg->irqn)
         {

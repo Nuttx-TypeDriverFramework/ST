@@ -1,5 +1,3 @@
-using System.Globalization;
-
 namespace ST.STM32.STM32H7;
 
 public abstract class Stm32H7ClockPlan
@@ -12,8 +10,12 @@ public abstract class Stm32H7ClockPlan
     public const uint UsbDeviceMaxHz = 48_120_000;  // 48 MHz + 0.25%
     public const uint UsbHostMinHz = 47_976_000;    // 48 MHz - 500 ppm
     public const uint UsbHostMaxHz = 48_024_000;    // 48 MHz + 500 ppm
-    public const uint MaxAdcKernelHz = 100_000_000; // f_ADC <= 50 MHz after async /2 prescaler
-    public const uint MaxFdcanKernelHz = 100_000_000;
+
+    public virtual Stm32H7LineProfile? LineProfile => null;
+    public virtual uint MaxAdcKernelHz => LineProfile?.MaxAdcKernelHz ?? 100_000_000u;
+    public virtual uint MaxFdcanKernelHz => LineProfile?.MaxFdcanKernelHz ?? 100_000_000u;
+    public virtual uint MaxFmcSdclkHz => LineProfile?.MaxFmcSdclkHz ?? 137_500_000u;
+    public virtual ulong MaxPll3WideVcoHz => LineProfile?.MaxPll3WideVcoHz ?? 836_000_000UL;
 
     public virtual uint HseCrystalHz { get; init; }
     public virtual Pll1ClockSource Pll1Source { get; init; } = Pll1ClockSource.Hsi;
@@ -52,9 +54,6 @@ public abstract class Stm32H7ClockPlan
     public FdcanClockSource FdcanSource { get; init; } = FdcanClockSource.None;
     public bool HasLseCrystal { get; init; }
     public bool UsbHostClockRequired { get; init; }
-
-    public virtual uint MaxFmcSdclkHz => 137_500_000u;
-    public virtual ulong MaxPll3WideVcoHz => 836_000_000UL;
 
     internal virtual OspiClockSource WireOspiSource =>
         Enum.IsDefined(OspiSource) ? OspiSource : OspiClockSource.D1Hclk;
@@ -203,22 +202,13 @@ public abstract class Stm32H7ClockPlan
     protected virtual uint MaxXspiPll1QHz => 275_000_000u;
     protected virtual ulong MaxPll2WideVcoHz => 836_000_000UL;
     protected virtual ulong MaxPll2RHz => SdmmcSource == SdmmcClockSource.Pll2R ? 200_000_000UL : 275_000_000UL;
-    protected virtual ulong MaxPll3ValidateWideVcoHz => 836_000_000UL;
     protected virtual uint Spi456MaxKernelHz => 125_000_000u;
     protected virtual string XspiSourceName => "OspiSource";
-    protected virtual string VosScaleMacro => "PWR_REGULATOR_VOLTAGE_SCALE0";
-    protected virtual uint FlashStepHz => 70_000_000u;
-    protected virtual string Usart16HalKey => "Usart16ClockSelection";
-    protected virtual string Usart16Pclk2Macro => "RCC_USART16CLKSOURCE_D2PCLK2";
-    protected virtual string Usart16HsiMacro => "RCC_USART16CLKSOURCE_HSI";
-    protected virtual string Usart16KernelHzKey => "Usart16KernelHz";
-    protected virtual string Usart234578Pclk1Macro => "RCC_USART234578CLKSOURCE_D2PCLK1";
+    internal virtual Stm32H7VosScale VosScale => Stm32H7VosScale.Scale0;
 
     protected virtual void ValidateVariantSources() { }
     protected virtual void ValidateVariantPll1() { }
     protected virtual void ValidateVariantPll3() { }
-    protected virtual bool IsUartOnApb2(UartPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} UART kernel clock for {instance.Name}");
 
     public virtual void Validate() => ValidateCommon();
 
@@ -231,7 +221,7 @@ public abstract class Stm32H7ClockPlan
             !Enum.IsDefined(FmcSource) || !Enum.IsDefined(I2c1235Source) ||
             !Enum.IsDefined(I2c4Source) || !Enum.IsDefined(AdcSource) ||
             !Enum.IsDefined(FdcanSource))
-            throw new InvalidDataException($"OSCFG_CLOCK: invalid {ChipFamilyTag} clock source enum");
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: invalid {ChipFamilyTag} clock source enum");
 
         ValidateVariantSources();
 
@@ -241,34 +231,34 @@ public abstract class Stm32H7ClockPlan
         if (Pll1Q is { } explicitPll1Q)
         {
             if (SystemSource != SystemClockSource.Pll1P)
-                throw new InvalidDataException("OSCFG_CLOCK: explicit Pll1Q requires SystemSource=Pll1P");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: explicit Pll1Q requires SystemSource=Pll1P");
             if (explicitPll1Q is < 1 or > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: Pll1Q divider must be within 1..128");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Pll1Q divider must be within 1..128");
             if ((VcoHz + explicitPll1Q - 1UL) / explicitPll1Q > MaxExplicitPll1QHz || Pll1QHz == 0u)
-                throw new InvalidDataException($"OSCFG_CLOCK: explicit {ChipFamilyTag} PLL1Q output exceeds {MaxExplicitPll1QHz / 1_000_000u} MHz ceiling");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: explicit {ChipFamilyTag} PLL1Q output exceeds {MaxExplicitPll1QHz / 1_000_000u} MHz ceiling");
         }
 
         if (SdmmcSource == SdmmcClockSource.Pll1Q &&
             (SystemSource != SystemClockSource.Pll1P || Pll1QHz == 0 || Pll1QHz > MaxSdmmcPll1QHz))
-            throw new InvalidDataException($"OSCFG_CLOCK: SdmmcSource=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxSdmmcPll1QHz / 1_000_000u} MHz");
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: SdmmcSource=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxSdmmcPll1QHz / 1_000_000u} MHz");
 
         if (FmcSource == FmcClockSource.Pll1Q &&
             (SystemSource != SystemClockSource.Pll1P || Pll1QHz == 0 || Pll1QHz > MaxFmcPll1QHz))
-            throw new InvalidDataException($"OSCFG_CLOCK: FmcSource=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxFmcPll1QHz / 1_000_000u} MHz");
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: FmcSource=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxFmcPll1QHz / 1_000_000u} MHz");
 
         if (WireOspiSource == OspiClockSource.Pll1Q &&
             (SystemSource != SystemClockSource.Pll1P || Pll1QHz == 0 || Pll1QHz > MaxXspiPll1QHz))
-            throw new InvalidDataException($"OSCFG_CLOCK: {XspiSourceName}=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxXspiPll1QHz / 1_000_000u} MHz");
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: {XspiSourceName}=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxXspiPll1QHz / 1_000_000u} MHz");
 
         if (FdcanSource == FdcanClockSource.Hse)
         {
             if (HseCrystalHz == 0u || HseCrystalHz > MaxFdcanKernelHz)
-                throw new InvalidDataException($"OSCFG_CLOCK: FdcanSource=Hse requires 0 < HseCrystalHz <= 100 MHz (got {HseCrystalHz} Hz)");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: FdcanSource=Hse requires 0 < HseCrystalHz <= {MaxFdcanKernelHz / 1_000_000u} MHz (got {HseCrystalHz} Hz)");
         }
         else if (FdcanSource == FdcanClockSource.Pll1Q)
         {
             if (SystemSource != SystemClockSource.Pll1P || Pll1QHz == 0u || (VcoHz + EffectivePll1Q - 1UL) / EffectivePll1Q > MaxFdcanKernelHz)
-                throw new InvalidDataException($"OSCFG_CLOCK: FdcanSource=Pll1Q requires SystemSource=Pll1P and PLL1Q <= 100 MHz (got {Pll1QHz} Hz)");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: FdcanSource=Pll1Q requires SystemSource=Pll1P and PLL1Q <= {MaxFdcanKernelHz / 1_000_000u} MHz (got {Pll1QHz} Hz)");
         }
 
         if (UsesPll2)
@@ -276,41 +266,41 @@ public abstract class Stm32H7ClockPlan
             if ((Pll1Source == Pll1ClockSource.HseCrystal && HseCrystalHz == 0) ||
                 Pll2M is < 1 or > 63 || Pll2N is < 4 or > 512 ||
                 PllSourceHz % Pll2M != 0)
-                throw new InvalidDataException("OSCFG_CLOCK: PLL2 requires valid shared PLL source and legal Pll2M (1..63), Pll2N (4..512) dividers");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL2 requires valid shared PLL source and legal Pll2M (1..63), Pll2N (4..512) dividers");
             if (Pll2P is { } p2p && p2p is < 1 or > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: Pll2P divider must be within 1..128");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Pll2P divider must be within 1..128");
             if (AdcSource == AdcClockSource.Pll2P && !Pll2P.HasValue)
-                throw new InvalidDataException("OSCFG_CLOCK: AdcSource=Pll2P requires a Pll2P divider (1..128)");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: AdcSource=Pll2P requires a Pll2P divider (1..128)");
             if (Pll2Q is { } p2q && p2q is < 1 or > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: Pll2Q divider must be within 1..128");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Pll2Q divider must be within 1..128");
             if (FdcanSource == FdcanClockSource.Pll2Q && !Pll2Q.HasValue)
-                throw new InvalidDataException("OSCFG_CLOCK: FdcanSource=Pll2Q requires a Pll2Q divider (1..128)");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: FdcanSource=Pll2Q requires a Pll2Q divider (1..128)");
             if (UsesPll2R && Pll2R is < 1 or > 128)
-                throw new InvalidDataException($"OSCFG_CLOCK: Pll2R divider must be within 1..128 when SdmmcSource=Pll2R, FmcSource=Pll2R, or {XspiSourceName}=Pll2R");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: Pll2R divider must be within 1..128 when SdmmcSource=Pll2R, FmcSource=Pll2R, or {XspiSourceName}=Pll2R");
             if (!UsesPll2R && Pll2R != 0 && Pll2R > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: Pll2R divider must be within 1..128");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Pll2R divider must be within 1..128");
             uint pll2InHz = PllSourceHz / Pll2M;
             if (pll2InHz is < 1_000_000u or > 16_000_000u)
-                throw new InvalidDataException("OSCFG_CLOCK: PLL2 input reference frequency must be within 1..16 MHz");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL2 input reference frequency must be within 1..16 MHz");
             bool validVco = pll2InHz < 2_000_000u
                 ? Pll2VcoHz is >= 150_000_000UL and <= 420_000_000UL
                 : Pll2VcoHz >= 192_000_000UL && Pll2VcoHz <= MaxPll2WideVcoHz;
             if (!validVco)
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL2 VCO frequency out of {ChipFamilyTag} range");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL2 VCO frequency out of {ChipFamilyTag} range");
             if (Pll2P is { } p2pCheck && ((Pll2VcoHz + p2pCheck - 1UL) / p2pCheck > MaxCpuHz || Pll2PHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL2P output exceeds {MaxCpuHz / 1_000_000u} MHz {ChipFamilyTag} VOS0 ceiling");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL2P output exceeds {MaxCpuHz / 1_000_000u} MHz {ChipFamilyTag} VOS0 ceiling");
             if (AdcSource == AdcClockSource.Pll2P && ((Pll2VcoHz + Pll2P!.Value - 1UL) / Pll2P.Value > MaxAdcKernelHz || Pll2PHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL2P ({Pll2PHz} Hz) exceeds 100 MHz ADC kernel clock ceiling (f_ADC <= 50 MHz after async /2)");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL2P ({Pll2PHz} Hz) exceeds {MaxAdcKernelHz / 1_000_000u} MHz ADC kernel clock ceiling (f_ADC <= {(LineProfile?.MaxAdcClockHz ?? MaxAdcKernelHz / 2u) / 1_000_000u} MHz after async /2)");
             if (Pll2Q is { } p2qCheck && ((Pll2VcoHz + p2qCheck - 1UL) / p2qCheck > MaxCpuHz || Pll2QHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL2Q output exceeds {MaxCpuHz / 1_000_000u} MHz {ChipFamilyTag} VOS0 ceiling");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL2Q output exceeds {MaxCpuHz / 1_000_000u} MHz {ChipFamilyTag} VOS0 ceiling");
             if (FdcanSource == FdcanClockSource.Pll2Q && ((Pll2VcoHz + Pll2Q!.Value - 1UL) / Pll2Q.Value > MaxFdcanKernelHz || Pll2QHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL2Q ({Pll2QHz} Hz) exceeds 100 MHz FDCAN kernel clock ceiling");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL2Q ({Pll2QHz} Hz) exceeds {MaxFdcanKernelHz / 1_000_000u} MHz FDCAN kernel clock ceiling");
             if (UsesPll2R && ((Pll2VcoHz + Pll2R - 1UL) / Pll2R > MaxPll2RHz || Pll2RHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL2R output exceeds {MaxPll2RHz / 1_000_000UL} MHz limit");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL2R output exceeds {MaxPll2RHz / 1_000_000UL} MHz limit");
         }
         else if (Pll2M != 0 || Pll2N != 0 || Pll2R != 0)
         {
-            throw new InvalidDataException($"OSCFG_CLOCK: Pll2M/Pll2N/Pll2R must be 0 unless PLL2 is used (SdmmcSource=Pll2R, FmcSource=Pll2R, {XspiSourceName}=Pll2R, Pll2P, or Pll2Q)");
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: Pll2M/Pll2N/Pll2R must be 0 unless PLL2 is used (SdmmcSource=Pll2R, FmcSource=Pll2R, {XspiSourceName}=Pll2R, Pll2P, or Pll2Q)");
         }
 
         if (UsesPll3)
@@ -318,41 +308,41 @@ public abstract class Stm32H7ClockPlan
             if ((Pll1Source == Pll1ClockSource.HseCrystal && HseCrystalHz == 0) ||
                 Pll3M is < 1 or > 63 || Pll3N is < 4 or > 512 ||
                 PllSourceHz % Pll3M != 0)
-                throw new InvalidDataException("OSCFG_CLOCK: PLL3 requires valid shared PLL source and legal Pll3M (1..63), Pll3N (4..512) dividers");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3 requires valid shared PLL source and legal Pll3M (1..63), Pll3N (4..512) dividers");
             if (UsbSource == UsbClockSource.Pll3Q && Pll3Q is < 1 or > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: Pll3Q divider must be within 1..128 when UsbSource=Pll3Q");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Pll3Q divider must be within 1..128 when UsbSource=Pll3Q");
             if (UsbSource != UsbClockSource.Pll3Q && Pll3Q != 0 && Pll3Q > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: Pll3Q divider must be within 1..128");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Pll3Q divider must be within 1..128");
             if (UsesPll3R && Pll3R is < 1 or > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: PLL3R must be within 1..128 when PLL3R is enabled");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3R must be within 1..128 when PLL3R is enabled");
             if (Pll3P != 0 && Pll3P is < 1 or > 128)
-                throw new InvalidDataException("OSCFG_CLOCK: PLL3P must be within 1..128");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3P must be within 1..128");
             ValidateVariantPll3();
             uint pll3InHz = PllSourceHz / Pll3M;
             if (pll3InHz is < 1_000_000u or > 16_000_000u)
-                throw new InvalidDataException("OSCFG_CLOCK: PLL3 input reference frequency must be within 1..16 MHz");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3 input reference frequency must be within 1..16 MHz");
             bool validVco = pll3InHz < 2_000_000u
                 ? Pll3VcoHz is >= 150_000_000UL and <= 420_000_000UL
-                : Pll3VcoHz >= 192_000_000UL && Pll3VcoHz <= MaxPll3ValidateWideVcoHz;
+                : Pll3VcoHz >= 192_000_000UL && Pll3VcoHz <= MaxPll3WideVcoHz;
             if (!validVco)
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL3 VCO frequency out of {ChipFamilyTag} range");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL3 VCO frequency out of {ChipFamilyTag} range");
             if (UsbSource == UsbClockSource.Pll3Q)
             {
                 if (UsbHostClockRequired && Pll1Source != Pll1ClockSource.HseCrystal)
-                    throw new InvalidDataException("OSCFG_CLOCK: USB Host mode requires HSE crystal reference for PLL3Q (+/-500 ppm)");
+                    throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: USB Host mode requires HSE crystal reference for PLL3Q (+/-500 ppm)");
                 if (!IsUsbClockInRange(Pll3VcoHz, Pll3Q, UsbHostClockRequired))
                     throw new InvalidDataException(UsbHostClockRequired
-                        ? $"OSCFG_CLOCK: PLL3Q ({Pll3QHz} Hz) must be 48 MHz +/- 500 ppm for USB Host mode"
-                        : $"OSCFG_CLOCK: PLL3Q ({Pll3QHz} Hz) must be 48 MHz +/- 0.25% for USB");
+                        ? $"OSCFG_CLOCK_CONFLICT: PLL3Q ({Pll3QHz} Hz) must be 48 MHz +/- 500 ppm for USB Host mode"
+                        : $"OSCFG_CLOCK_CONFLICT: PLL3Q ({Pll3QHz} Hz) must be 48 MHz +/- 0.25% for USB");
             }
             if (UsesPll3RForPeriphs && ((Pll3VcoHz + Pll3R - 1UL) / Pll3R > MaxApbHz || Pll3RHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL3R output exceeds {ChipFamilyTag} I2C kernel clock ceiling ({MaxApbHz} Hz)");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL3R output exceeds {ChipFamilyTag} I2C kernel clock ceiling ({MaxApbHz} Hz)");
             if (AdcSource == AdcClockSource.Pll3R && ((Pll3VcoHz + Pll3R - 1UL) / Pll3R > MaxAdcKernelHz || Pll3RHz == 0u))
-                throw new InvalidDataException($"OSCFG_CLOCK: PLL3R ({Pll3RHz} Hz) exceeds 100 MHz ADC kernel clock ceiling (f_ADC <= 50 MHz after async /2)");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: PLL3R ({Pll3RHz} Hz) exceeds {MaxAdcKernelHz / 1_000_000u} MHz ADC kernel clock ceiling (f_ADC <= {(LineProfile?.MaxAdcClockHz ?? MaxAdcKernelHz / 2u) / 1_000_000u} MHz after async /2)");
         }
         else if (Pll3M != 0 || Pll3N != 0 || Pll3P != 0 || Pll3Q != 0 || Pll3R != 0)
         {
-            throw new InvalidDataException("OSCFG_CLOCK: partial manual PLL3 dividers supplied; specify complete Pll3M/Pll3N/Pll3R or leave all 0");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: partial manual PLL3 dividers supplied; specify complete Pll3M/Pll3N/Pll3R or leave all 0");
         }
 
         if (UsbSource != UsbClockSource.Pll3Q)
@@ -360,88 +350,54 @@ public abstract class Stm32H7ClockPlan
             if (UsbSource == UsbClockSource.Pll1Q)
             {
                 if (SystemSource != SystemClockSource.Pll1P)
-                    throw new InvalidDataException("OSCFG_CLOCK: UsbSource=Pll1Q requires SystemSource=Pll1P");
+                    throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: UsbSource=Pll1Q requires SystemSource=Pll1P");
                 if (UsbHostClockRequired && Pll1Source != Pll1ClockSource.HseCrystal)
-                    throw new InvalidDataException("OSCFG_CLOCK: USB Host mode requires HSE crystal reference for PLL1Q (+/-500 ppm)");
+                    throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: USB Host mode requires HSE crystal reference for PLL1Q (+/-500 ppm)");
                 if (!IsUsbClockInRange(VcoHz, EffectivePll1Q, UsbHostClockRequired))
                     throw new InvalidDataException(UsbHostClockRequired
-                        ? $"OSCFG_CLOCK: PLL1Q ({Pll1QHz} Hz) must be 48 MHz +/- 500 ppm for USB Host mode"
-                        : $"OSCFG_CLOCK: PLL1Q ({Pll1QHz} Hz) must be 48 MHz +/- 0.25% for USB");
+                        ? $"OSCFG_CLOCK_CONFLICT: PLL1Q ({Pll1QHz} Hz) must be 48 MHz +/- 500 ppm for USB Host mode"
+                        : $"OSCFG_CLOCK_CONFLICT: PLL1Q ({Pll1QHz} Hz) must be 48 MHz +/- 0.25% for USB");
             }
             else if (UsbSource == UsbClockSource.Hsi48)
             {
                 if (UsbHostClockRequired && !HasLseCrystal)
-                    throw new InvalidDataException("OSCFG_CLOCK: UsbSource=Hsi48 is rejected in USB Host mode without a 32.768 kHz LSE crystal");
+                    throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: UsbSource=Hsi48 is rejected in USB Host mode without a 32.768 kHz LSE crystal");
             }
             else if (UsbHostClockRequired)
             {
-                throw new InvalidDataException("OSCFG_CLOCK: USB Host mode requires an enabled 48 MHz USB clock source");
+                throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: USB Host mode requires an enabled 48 MHz USB clock source");
             }
         }
 
         if (!CoreDivider(CpuDivider) || !CoreDivider(AhbDivider) || SystemHz % CpuDivider != 0 ||
             CpuHz % AhbDivider != 0 || CpuHz > MaxCpuHz || HclkHz > MaxHclkHz)
-            throw new InvalidDataException($"OSCFG_CLOCK: invalid {ChipFamilyTag} CPU or AHB frequency/divider");
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: invalid {ChipFamilyTag} CPU or AHB frequency/divider");
         foreach (var divider in new[] { Apb1Divider, Apb2Divider, Apb3Divider, Apb4Divider })
             if (divider is not (1 or 2 or 4 or 8 or 16) || HclkHz % divider != 0 ||
                 HclkHz / divider > MaxApbHz)
-                throw new InvalidDataException($"OSCFG_CLOCK: invalid {ChipFamilyTag} APB frequency/divider");
+                throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: invalid {ChipFamilyTag} APB frequency/divider");
         if (Usart16910Source is { } u16 && u16 is not (UartClockSource.Pclk2 or UartClockSource.Hsi))
-            throw new InvalidDataException("OSCFG_CLOCK: Usart16910Source must be Pclk2 or Hsi");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Usart16910Source must be Pclk2 or Hsi");
         if (Usart234578Source is { } u23 && u23 is not (UartClockSource.Pclk1 or UartClockSource.Hsi))
-            throw new InvalidDataException("OSCFG_CLOCK: Usart234578Source must be Pclk1 or Hsi");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Usart234578Source must be Pclk1 or Hsi");
         if (Lpuart1Source is { } lp && lp is not (UartClockSource.Pclk1 or UartClockSource.Hsi))
-            throw new InvalidDataException("OSCFG_CLOCK: Lpuart1Source must be Pclk1 or Hsi");
+            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: Lpuart1Source must be Pclk1 or Hsi");
     }
 
-    public virtual IReadOnlyDictionary<string, string> HalFields(
-        IEnumerable<(UartPeripheral Instance, UartClockSource Source)> selection)
+    public virtual uint UartKernelHz(UartPeripheral instance, UartClockSource source)
     {
-        static string N(uint value) => value.ToString(CultureInfo.InvariantCulture);
-        var enabled = selection.ToArray();
-        UartClockSource Group(bool apb2)
-        {
-            var sources = enabled.Where(u => IsUartOnApb2(u.Instance) == apb2).Select(u => u.Source).Distinct().ToArray();
-            if (sources.Length > 1) throw new InvalidDataException("OSCFG_CLOCK: UARTs sharing an RCC mux must select the same source.");
-            return sources.Length == 1 ? sources[0] : apb2 ? UartClockSource.Pclk2 : UartClockSource.Pclk1;
-        }
+        ArgumentNullException.ThrowIfNull(instance);
+        if (instance.ClockMuxGroup == UartClockMuxGroup.Lpuart1)
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} UART kernel clock for {instance.Name}");
 
-        uint pll1InHz = Pll1M > 0u ? PllSourceHz / Pll1M : 0u;
-        string pllRge = pll1InHz >= 8_000_000u ? "RCC_PLL1VCIRANGE_3"
-            : pll1InHz >= 4_000_000u ? "RCC_PLL1VCIRANGE_2"
-            : pll1InHz >= 2_000_000u ? "RCC_PLL1VCIRANGE_1"
-            : "RCC_PLL1VCIRANGE_0";
-
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        return source switch
         {
-            ["VosScale"] = VosScaleMacro,
-            ["FlashStepHz"] = N(FlashStepHz),
-            ["MaxHclkHz"] = N(MaxHclkHz),
-            ["PLLSource"] = Pll1Source == Pll1ClockSource.HseCrystal ? "RCC_PLLSOURCE_HSE" : "RCC_PLLSOURCE_HSI",
-            ["PLLM"] = N(Pll1M), ["PLLN"] = N(Pll1N), ["PLLP"] = N(Pll1P),
-            ["PLLRGE"] = pllRge,
-            ["SYSCLKSource"] = SystemSource == SystemClockSource.Pll1P ? "RCC_SYSCLKSOURCE_PLLCLK" : "RCC_SYSCLKSOURCE_HSI",
-            ["SYSCLKDivider"] = "RCC_SYSCLK_DIV" + N(CpuDivider),
-            ["AHBCLKDivider"] = "RCC_HCLK_DIV" + N(AhbDivider),
-            ["APB1CLKDivider"] = "RCC_APB1_DIV" + N(Apb1Divider),
-            ["APB2CLKDivider"] = "RCC_APB2_DIV" + N(Apb2Divider),
-            ["APB3CLKDivider"] = "RCC_APB3_DIV" + N(Apb3Divider),
-            ["APB4CLKDivider"] = "RCC_APB4_DIV" + N(Apb4Divider),
-            [Usart16HalKey] = Group(true) == UartClockSource.Pclk2 ? Usart16Pclk2Macro : Usart16HsiMacro,
-            ["Usart234578ClockSelection"] = Group(false) == UartClockSource.Pclk1
-                ? Usart234578Pclk1Macro : "RCC_USART234578CLKSOURCE_HSI",
-            [Usart16KernelHzKey] = N(Group(true) == UartClockSource.Hsi ? HsiHz : Pclk2Hz),
-            ["Usart234578KernelHz"] = N(Group(false) == UartClockSource.Hsi ? HsiHz : Pclk1Hz)
+            UartClockSource.Pclk1 when !instance.IsApb2 => Pclk1Hz,
+            UartClockSource.Pclk2 when instance.IsApb2 => Pclk2Hz,
+            UartClockSource.Hsi => HsiHz,
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {instance.Name} kernel source")
         };
     }
-
-    public virtual uint UartKernelHz(UartPeripheral instance, UartClockSource source) => source switch
-    {
-        UartClockSource.Pclk1 when !IsUartOnApb2(instance) => Pclk1Hz,
-        UartClockSource.Pclk2 when IsUartOnApb2(instance) => Pclk2Hz,
-        UartClockSource.Hsi => HsiHz,
-        _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {instance.Name} kernel source")
-    };
 
     public virtual uint SpiKernelHz(SPIPeripheral instance)
     {
@@ -451,7 +407,7 @@ public abstract class Stm32H7ClockPlan
             "SPI1" or "SPI2" or "SPI3" => SystemSource == SystemClockSource.Pll1P ? Pll1QHz : HsiHz,
             "SPI4" or "SPI5" => Pclk2Hz <= Spi456MaxKernelHz ? Pclk2Hz : HsiHz,
             "SPI6" => Pclk4Hz <= Spi456MaxKernelHz ? Pclk4Hz : HsiHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} SPI kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} SPI kernel clock for {instance.Name}")
         };
     }
 
@@ -461,7 +417,7 @@ public abstract class Stm32H7ClockPlan
         return instance.Name switch
         {
             "SDMMC1" or "SDMMC2" => SdmmcKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} SDMMC kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} SDMMC kernel clock for {instance.Name}")
         };
     }
 
@@ -471,7 +427,7 @@ public abstract class Stm32H7ClockPlan
         return instance.Name switch
         {
             "FMC" => FmcKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} FMC kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} FMC kernel clock for {instance.Name}")
         };
     }
 
@@ -482,7 +438,7 @@ public abstract class Stm32H7ClockPlan
         {
             1 => TimApb1KernelHz,
             2 => TimApb2KernelHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} TIM kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} TIM kernel clock for {instance.Name}")
         };
     }
 
@@ -492,7 +448,7 @@ public abstract class Stm32H7ClockPlan
         return instance.Name switch
         {
             "ADC1" or "ADC2" or "ADC3" => AdcKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} ADC kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} ADC kernel clock for {instance.Name}")
         };
     }
 
@@ -502,24 +458,24 @@ public abstract class Stm32H7ClockPlan
         return instance.Name switch
         {
             "LTDC" => LtdcKerHz,
-            _ => throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} LTDC kernel clock for {instance.Name}")
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} LTDC kernel clock for {instance.Name}")
         };
     }
 
     public virtual uint UsbKernelHz(USBPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} USB kernel clock for {instance.Name}");
+        throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} USB kernel clock for {instance.Name}");
 
     public virtual uint OspiKernelHz(OCTOSPIPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} OCTOSPI kernel clock for {instance.Name}");
+        throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} OCTOSPI kernel clock for {instance.Name}");
 
     public virtual uint QspiKernelHz(QUADSPIPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} QUADSPI kernel clock for {instance.Name}");
+        throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} QUADSPI kernel clock for {instance.Name}");
 
     public virtual uint I2cKernelHz(I2CPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} I2C kernel clock for {instance.Name}");
+        throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} I2C kernel clock for {instance.Name}");
 
     public virtual uint FdcanKernelHz(FDCANPeripheral instance) =>
-        throw new InvalidDataException($"OSCFG_CLOCK: unsupported {ChipFamilyTag} FDCAN kernel clock for {instance.Name}");
+        throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} FDCAN kernel clock for {instance.Name}");
 
     public static bool IsUsbClockInRange(ulong vcoHz, uint divider, bool hostMode)
     {

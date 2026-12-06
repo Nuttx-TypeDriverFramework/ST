@@ -15,8 +15,8 @@
 #define MEM_RES(c) ((os_result){ (c), OS_DOMAIN_MEMORY, 0u, 0u })
 
 /* General-purpose on-chip AXI KRN_HEAP masters:
- * deliberately excludes ETH_DMA (routed exclusively to 32 KB D2_SRAM heap)
- * and BDMA (routed exclusively to 16 KB D3_SRAM4 heap).
+ * deliberately excludes ETH_DMA (routed exclusively to the D2_SRAM heap)
+ * and BDMA (routed exclusively to the D3_SRAM4 heap).
  */
 #define STM32H7_KRN_HEAP_MASTERS_MASK \
   ((UINT64_C(1) << STM32H7_DMA1_MASTER_ID) | \
@@ -70,11 +70,24 @@ static os_result stm32h7_apply_memory_windows(const os_memory_window *windows,
 {
   irqstate_t flags;
   os_result res = OS_RESULT_OK;
+  bool was_initialized;
   uint32_t i;
 
   if (windows == NULL || window_count == 0u)
     {
       return MEM_RES(OS_CONFIG_CONFLICT);
+    }
+
+  /* On DTB fallback or reboot re-sync, retire dynamic external-RAM MPU regions
+   * (R10/R11) before inspecting live MPU policies so stale SDRAM mappings from
+   * an aborted boot cannot leak into the fallback DTB's memory topology.
+   */
+  flags = spin_lock_irqsave(&g_stm32h7_mem_lock);
+  was_initialized = g_stm32h7_initialized;
+  spin_unlock_irqrestore(&g_stm32h7_mem_lock, flags);
+  if (was_initialized)
+    {
+      stm32h7_mpu_reset_external_ram_regions();
     }
 
 #ifdef CONFIG_OS_DMA

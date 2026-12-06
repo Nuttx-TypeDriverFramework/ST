@@ -207,6 +207,15 @@ static os_result ensure_pll3r_configured(
       return OS_RESULT_OK;
     }
 
+  /* Refuse to stop shared PLL3 when PLL3P or PLL3Q outputs (e.g., USB 48 MHz,
+   * SPI, SAI, ADC) are currently active, so reprogramming PLL3R never glitches
+   * or crashes live peripherals sharing VCO3.
+   */
+  if ((RCC->PLLCFGR & (RCC_PLLCFGR_DIVP3EN | RCC_PLLCFGR_DIVQ3EN)) != 0u)
+    {
+      return LTDC_RES(OS_CONFIG_CONFLICT);
+    }
+
   /* RM0433/RM0468: PLL3DIVR and PLLCFGR.DIVR3EN require PLL3 disabled */
   LL_RCC_PLL3_Disable();
   if (!ltdc_wait_pll3_ready(false))
