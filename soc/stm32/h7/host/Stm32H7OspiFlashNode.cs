@@ -261,7 +261,7 @@ public sealed class Stm32H7OspiFlashNode : IDeviceNode, IMemoryWindowContributor
                 CpuBase: Instance.XipBase,
                 DmaBase: Instance.XipBase,
                 Size: Profile.TotalBytes,
-                MasterMask: 1UL << (int)PartSelection.MdmaMasterId,
+                MasterMask: (1UL << (int)PartSelection.MdmaMasterId) | (1UL << (int)PartSelection.Dma2dMasterId),
                 Access: access,
                 CachePolicy: CachePolicy.WriteThrough,
                 CacheLineBytes: Part.CacheLineBytes);

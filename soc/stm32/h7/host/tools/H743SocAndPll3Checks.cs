@@ -30,18 +30,20 @@ Check(chip.D2Sram12Bytes == 256 * 1024, "D2_SRAM12 must be 256 KB");
 Check(chip.D2Sram3Bytes == 32 * 1024, "D2_SRAM3 must be 32 KB");
 Check(chip.D3Sram4Bytes == 64 * 1024, "D3_SRAM4 must be 64 KB");
 Check(PartSelection.LtdcMasterId == 10u, "LtdcMasterId must be 10");
+Check(PartSelection.Dma2dMasterId == 11u, "Dma2dMasterId must be 11");
 
 ulong ltdcBit = 1UL << (int)PartSelection.LtdcMasterId;
+ulong dma2dBit = 1UL << (int)PartSelection.Dma2dMasterId;
 var winByName = chip.MemoryWindows.ToDictionary(w => w.Name, StringComparer.Ordinal);
-Check(winByName.ContainsKey("FLASH") && winByName["FLASH"].Size == 2UL * 1024 * 1024 && (winByName["FLASH"].MasterMask & ltdcBit) != 0, "FLASH window mismatch");
-Check(winByName.ContainsKey("AXI_SRAM") && winByName["AXI_SRAM"].Size == 512UL * 1024 && (winByName["AXI_SRAM"].MasterMask & ltdcBit) != 0, "AXI_SRAM window mismatch");
-Check(winByName.ContainsKey("D2_SRAM12") && winByName["D2_SRAM12"].CpuBase == 0x30000000UL && winByName["D2_SRAM12"].Size == 256UL * 1024 && (winByName["D2_SRAM12"].MasterMask & ltdcBit) != 0, "D2_SRAM12 window mismatch");
-Check(winByName.ContainsKey("D2_SRAM3") && winByName["D2_SRAM3"].CpuBase == 0x30040000UL && winByName["D2_SRAM3"].Size == 32UL * 1024 && (winByName["D2_SRAM3"].MasterMask & ltdcBit) != 0, "D2_SRAM3 window mismatch");
+Check(winByName.ContainsKey("FLASH") && winByName["FLASH"].Size == 2UL * 1024 * 1024 && (winByName["FLASH"].MasterMask & ltdcBit) != 0 && (winByName["FLASH"].MasterMask & dma2dBit) != 0, "FLASH window mismatch");
+Check(winByName.ContainsKey("AXI_SRAM") && winByName["AXI_SRAM"].Size == 512UL * 1024 && (winByName["AXI_SRAM"].MasterMask & ltdcBit) != 0 && (winByName["AXI_SRAM"].MasterMask & dma2dBit) != 0, "AXI_SRAM window mismatch");
+Check(winByName.ContainsKey("D2_SRAM12") && winByName["D2_SRAM12"].CpuBase == 0x30000000UL && winByName["D2_SRAM12"].Size == 256UL * 1024 && (winByName["D2_SRAM12"].MasterMask & ltdcBit) != 0 && (winByName["D2_SRAM12"].MasterMask & dma2dBit) != 0, "D2_SRAM12 window mismatch");
+Check(winByName.ContainsKey("D2_SRAM3") && winByName["D2_SRAM3"].CpuBase == 0x30040000UL && winByName["D2_SRAM3"].Size == 32UL * 1024 && (winByName["D2_SRAM3"].MasterMask & ltdcBit) != 0 && (winByName["D2_SRAM3"].MasterMask & dma2dBit) != 0, "D2_SRAM3 window mismatch");
 Check(!winByName.ContainsKey("D2_SRAM"), "H743 must split D2 SRAM into D2_SRAM12 and D2_SRAM3");
-Check(winByName.ContainsKey("D3_SRAM4") && winByName["D3_SRAM4"].Size == 64UL * 1024 && (winByName["D3_SRAM4"].MasterMask & ltdcBit) == 0, "D3_SRAM4 window mismatch");
-Check((winByName["ITCM"].MasterMask & ltdcBit) == 0 && (winByName["DTCM"].MasterMask & ltdcBit) == 0, "ITCM/DTCM must NOT be LTDC-reachable");
-Check((PartSelection.SdramHeapMastersMask & ltdcBit) != 0, "SdramHeapMastersMask must include LTDC");
-Check((PartSelection.FmcMastersMask & ltdcBit) != 0, "FmcMastersMask must include LTDC");
+Check(winByName.ContainsKey("D3_SRAM4") && winByName["D3_SRAM4"].Size == 64UL * 1024 && (winByName["D3_SRAM4"].MasterMask & ltdcBit) == 0 && (winByName["D3_SRAM4"].MasterMask & dma2dBit) == 0, "D3_SRAM4 window mismatch");
+Check((winByName["ITCM"].MasterMask & (ltdcBit | dma2dBit)) == 0 && (winByName["DTCM"].MasterMask & (ltdcBit | dma2dBit)) == 0, "ITCM/DTCM must NOT be LTDC/DMA2D-reachable");
+Check((PartSelection.SdramHeapMastersMask & ltdcBit) != 0 && (PartSelection.SdramHeapMastersMask & dma2dBit) != 0, "SdramHeapMastersMask must include LTDC and DMA2D");
+Check((PartSelection.FmcMastersMask & ltdcBit) != 0 && (PartSelection.FmcMastersMask & dma2dBit) != 0, "FmcMastersMask must include LTDC and DMA2D");
 
 // 2. Peripheral routing facts (LTDC, ADC3 16-bit, USB2_OTG_FS, I2C2/4, FMC, SDMMC1/2, TIM3, QUADSPI)
 Check(chip.LTDC.RegisterBase == 0x50001000u && chip.LTDC.InterruptNumber == 88 && chip.LTDC.ErrorInterruptNumber == 89 && chip.LTDC.DmaMasterId == 10u, "LTDC route mismatch");
@@ -673,6 +675,167 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
     }
 }
 
+// 16. STM32H7 DMA2D (OS_FAMILY_GFX2D): route table, DTB emission, deadTimeCycles, master mask, duplicate & priority validation
+{
+    var h723 = STM32H723ZGT6.Chip;
+    foreach (var targetChip in new[] { chip, h723 })
+    {
+        Check(targetChip.DMA2D.RegisterBase == 0x52001000u &&
+              targetChip.DMA2D.InterruptNumber == 90 &&
+              targetChip.DMA2D.IrqMacro == "DMA2D_IRQn" &&
+              targetChip.DMA2D.DmaMasterId == 11u &&
+              targetChip.DMA2D.BusGroupMacro == "STM32H7_LL_BUS_AHB3_GRP1" &&
+              targetChip.DMA2D.BusGroupVal == 3UL &&
+              targetChip.DMA2D.BusPeriphMacro == "LL_AHB3_GRP1_PERIPH_DMA2D" &&
+              targetChip.DMA2D.BusPeriphVal == 0x00000010UL,
+            $"{targetChip.Part} DMA2D route mismatch");
+
+        var wins = targetChip.MemoryWindows.ToDictionary(w => w.Name, StringComparer.Ordinal);
+        Check((wins["FLASH"].MasterMask & dma2dBit) != 0UL &&
+              (wins["AXI_SRAM"].MasterMask & dma2dBit) != 0UL &&
+              (wins["ITCM"].MasterMask & dma2dBit) == 0UL &&
+              (wins["DTCM"].MasterMask & dma2dBit) == 0UL &&
+              (wins["D3_SRAM4"].MasterMask & dma2dBit) == 0UL,
+            $"{targetChip.Part} DMA2D master reachability matrix mismatch");
+    }
+
+    var h723D2 = h723.MemoryWindows.Single(w => w.Name == "D2_SRAM");
+    Check((h723D2.MasterMask & dma2dBit) != 0UL, "H723 D2_SRAM must include DMA2D master bit 11");
+
+    // 16a. Mainboard with gfx0 (deadTimeCycles = 12, nvicPriority = 11) + Gate 1 headless derived board omitting gfx0
+    var gfxProfile = HardwareProfile.From(
+        new H743Dma2dMainBoard(deadTimeCycles: 12),
+        [(new H743Dma2dDerivedOmitBoard(), "devicetree/derived/no_gfx.cs")]);
+
+    Check(gfxProfile.ConfigRequirements.Any(r => r.Symbol == "STM32H7_DMA2D" && r.Required),
+        "DMA2D profile must require CONFIG_STM32H7_DMA2D");
+    Check(gfxProfile.ConfigRequirements.Any(r => r.Symbol == "OS_GFX2D" && r.Required),
+        "DMA2D profile must require CONFIG_OS_GFX2D");
+    Check(gfxProfile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
+        "DMA2D profile must require CONFIG_OS_DMA");
+
+    var gfxTemp = Directory.CreateTempSubdirectory("stm32h743-dma2d-check-");
+    try
+    {
+        PlatformArtifacts.Write(gfxTemp.FullName, gfxProfile);
+        string genDir = Path.Combine(gfxTemp.FullName, "generated", "typed");
+        string fwC = File.ReadAllText(Path.Combine(genDir, "typed_firmware.c"));
+        string devH = File.ReadAllText(Path.Combine(genDir, "devices.h"));
+        byte[] mainDtb = File.ReadAllBytes(Path.Combine(genDir, "board.dtb"));
+        byte[] derivedDtb = File.ReadAllBytes(Path.Combine(genDir, "h743dma2dderivedomitboard.dtb"));
+
+        Check(fwC.Contains("stm32h7_dma2d_driver", StringComparison.Ordinal) &&
+              fwC.Contains("g_os_drv_priv_stm32h7_dma2d_driver[1u]", StringComparison.Ordinal) &&
+              fwC.Contains("OS_FAMILY_GFX2D", StringComparison.Ordinal) &&
+              fwC.Contains("g_os_gfx2d_devs[1u]", StringComparison.Ordinal),
+            "typed_firmware.c missing expected DMA2D / OS_FAMILY_GFX2D emission");
+        Check(devH.Contains("OS_ALIAS_GFX2D", StringComparison.Ordinal) &&
+              devH.Contains("<nuttx/typed/gfx2d.h>", StringComparison.Ordinal),
+            "devices.h missing OS_ALIAS_GFX2D");
+
+        using var mainDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(mainDtb));
+        using var derivedDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(derivedDtb));
+        string mainFp = mainDoc.RootElement.GetProperty("root").GetProperty("properties")
+            .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+        string derivedFp = derivedDoc.RootElement.GetProperty("root").GetProperty("properties")
+            .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+        Check(mainFp == derivedFp, "Mainboard with gfx0 and derived board omitting optional gfx0 must share firmware-fingerprint");
+
+        var gfxNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes")
+            .GetProperty("devices").GetProperty("nodes").GetProperty("gfx0");
+        var gfxProps = gfxNode.GetProperty("properties");
+        var gfxHw = gfxNode.GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
+        var gfxFam = gfxNode.GetProperty("nodes").GetProperty("family-config").GetProperty("properties");
+        var gfxRes = gfxNode.GetProperty("nodes").GetProperty("resources").GetProperty("nodes");
+
+        Check(gfxProps.GetProperty("compatible").GetProperty("value").GetString() == "st,stm32h7-dma2d" &&
+              gfxProps.GetProperty("family").GetProperty("value").GetString() == "gfx2d" &&
+              gfxProps.GetProperty("init-level").GetProperty("value").GetUInt32() == (uint)InitLevel.Bus,
+            "gfx0 DTB metadata mismatch");
+        Check(gfxHw.GetProperty("instance").GetProperty("value").GetUInt64() == 0x52001000UL &&
+              gfxHw.GetProperty("dma_master_id").GetProperty("value").GetUInt32() == 11u &&
+              gfxHw.GetProperty("dead_time_cycles").GetProperty("value").GetUInt32() == 12u,
+            "gfx0 hw-config fields mismatch (instance/dma_master_id/dead_time_cycles)");
+        Check(gfxFam.GetProperty("flags").GetProperty("value").GetUInt32() == 0u,
+            "gfx0 family-config flags must be 0");
+
+        var gfxResList = gfxProfile.MainPlatform.Devices.Single(d => d.Name == "gfx0").Resources.ToArray();
+        Check(gfxResList.Length == 2 &&
+              gfxResList.Any(r => r.Provider.Symbol == "stm32h7_rcc") &&
+              gfxResList.Any(r => r.Provider.Symbol == "stm32h7_irq"),
+            "gfx0 C# Resources must bind stm32h7_rcc and stm32h7_irq (0 GPIO resources)");
+
+        int resCount = 0;
+        bool sawRcc = false;
+        bool sawIrq = false;
+        foreach (var rProp in gfxRes.EnumerateObject())
+        {
+            resCount++;
+            var rCfg = rProp.Value.GetProperty("nodes").GetProperty("config").GetProperty("properties");
+            if (rCfg.TryGetProperty("bus_group", out var bgProp))
+            {
+                sawRcc = bgProp.GetProperty("value").GetUInt32() == 3u &&
+                         rCfg.GetProperty("ll_bus_periph").GetProperty("value").GetUInt32() == 0x10u &&
+                         rCfg.GetProperty("hal_periph_clk").GetProperty("value").GetUInt64() == 0UL;
+            }
+            else if (rCfg.TryGetProperty("irqn", out var irqProp))
+            {
+                sawIrq = irqProp.GetProperty("value").GetInt32() == 90 &&
+                         rCfg.GetProperty("priority").GetProperty("value").GetUInt32() == 11u;
+            }
+        }
+        Check(resCount == 2 && sawRcc && sawIrq, "gfx0 DTB must emit exactly 2 resources: stm32h7_rcc (AHB3/DMA2D/hal_periph_clk=0) and stm32h7_irq (90, prio=11)");
+    }
+    finally
+    {
+        gfxTemp.Delete(recursive: true);
+    }
+
+    // 16b. Stm32H7Dma2d.Create deadTimeCycles default (0) & max (255) + Support() helper
+    var gfxDefault = Stm32H7Dma2d.Create("gfx_def", chip, chip.DMA2D);
+    var gfxMaxDt = Stm32H7Dma2d.Create("gfx_max", chip, chip.DMA2D, deadTimeCycles: 255, nvicPriority: 15);
+    Check(gfxDefault.DeadTimeCycles == 0 && gfxDefault.NvicPriority == 11, "DMA2D defaults must be deadTimeCycles=0, nvicPriority=11");
+    Check(gfxMaxDt.DeadTimeCycles == 255 && gfxMaxDt.NvicPriority == 15, "DMA2D max deadTimeCycles=255, nvicPriority=15 mismatch");
+    var maxCtx = new ValidationContext();
+    gfxMaxDt.Validate(maxCtx);
+    Check(!maxCtx.HasErrors, "DMA2D deadTimeCycles=255 and nvicPriority=15 must validate cleanly");
+    var support = Stm32H7Dma2d.Support();
+    Check(support.Driver == Stm32H7Dma2dNode.DriverRef && support.MaxDevices == 1u &&
+          support.ExtraConfigSymbols is not null && support.ExtraConfigSymbols.Contains("OS_DMA"),
+        "Stm32H7Dma2d.Support() must require OS_DMA");
+
+    // 16c. Negative: nvicPriority out of [8..15] (7 and 16)
+    foreach (byte badPrio in new byte[] { 7, 16 })
+    {
+        var badNode = Stm32H7Dma2d.Create("gfx_badprio", chip, chip.DMA2D, nvicPriority: badPrio);
+        var pCtx = new ValidationContext();
+        badNode.Validate(pCtx);
+        Check(pCtx.HasErrors && pCtx.Diagnostics.Any(d => d.Category == "OSCFG_VALUE_RANGE"),
+            $"DMA2D nvicPriority={badPrio} must fail OSCFG_VALUE_RANGE");
+    }
+
+    // 16d. Negative: cross-chip peripheral mismatch
+    var crossChip = Stm32H7Dma2d.Create("gfx_cross", chip, h723.DMA2D);
+    var ccCtx = new ValidationContext();
+    crossChip.Validate(ccCtx);
+    Check(ccCtx.HasErrors && ccCtx.Diagnostics.Any(d => d.Category == "OSCFG_TOPOLOGY"),
+        "DMA2D cross-chip peripheral binding must fail OSCFG_TOPOLOGY");
+
+    // 16e. Negative: duplicate DMA2D node conflict
+    var dupCtx = new ValidationContext();
+    Stm32H7Dma2d.Create("gfx0", chip, chip.DMA2D).Validate(dupCtx);
+    Stm32H7Dma2d.Create("gfx1", chip, chip.DMA2D).Validate(dupCtx);
+    Check(dupCtx.HasErrors && dupCtx.Diagnostics.Any(d => d.Category == "OSCFG_RESOURCE_CONFLICT"),
+        "Duplicate DMA2D nodes must fail OSCFG_RESOURCE_CONFLICT");
+
+    // 16f. Headless H723 board + AlsoSupport reservation
+    var alsoProfile = HardwareProfile.From(new H723Dma2dAlsoSupportBoard());
+    Check(alsoProfile.ConfigRequirements.Any(r => r.Symbol == "STM32H7_DMA2D" && r.Required) &&
+          alsoProfile.ConfigRequirements.Any(r => r.Symbol == "OS_GFX2D" && r.Required) &&
+          alsoProfile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
+        "H723 AlsoSupport Stm32H7Dma2d.Support() must derive STM32H7_DMA2D, OS_GFX2D, and OS_DMA");
+}
+
 Console.WriteLine("All H743SocAndPll3Checks passed.");
 return 0;
 
@@ -1002,4 +1165,55 @@ sealed class H743LtdcUsbPll3QCompatibleDerivedBoard(uint manualPll3R) : BoardDef
     }
     public override Aliases Aliases => new() { ["display"] = "lcd0" };
     public override FirmwareDecl Firmware => baseBoard.Firmware;
+}
+
+sealed class H743Dma2dMainBoard(byte deadTimeCycles = 0) : BoardDefinition
+{
+    public override IChip Chip => H743LtdcMainBoard.H743;
+    public override IClockPlan Clock => Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan);
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        Stm32H7Dma2d.Create("gfx0", H743LtdcMainBoard.H743, H743LtdcMainBoard.H743.DMA2D, deadTimeCycles: deadTimeCycles)
+    ];
+    public override Aliases Aliases => new() { ["gfx2d"] = "gfx0" };
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
+        OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
+    };
+}
+
+sealed class H743Dma2dDerivedOmitBoard : BoardDefinition
+{
+    public override IChip Chip => H743LtdcMainBoard.H743;
+    public override IClockPlan Clock => Stm32H7Clock.From(H743LtdcMainBoard.ClockPlan);
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
+        OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
+    };
+}
+
+sealed class H723Dma2dAlsoSupportBoard : BoardDefinition
+{
+    private static readonly H723ClockPlan H723Plan = new()
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2,
+        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    };
+
+    public override IChip Chip => STM32H723ZGT6.Chip;
+    public override IClockPlan Clock => Stm32H7Clock.From(H723Plan);
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x10000UL),
+        AlsoSupport = [Stm32H7Dma2d.Support()],
+        OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
+    };
 }

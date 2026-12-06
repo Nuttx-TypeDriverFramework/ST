@@ -120,8 +120,39 @@ public sealed class DFSDMPeripheral : Peripheral
 }
 public sealed class DMA2DPeripheral : Peripheral
 {
-    internal DMA2DPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal DMA2DPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        int irq = 0,
+        string irqMacro = "",
+        uint dmaMasterId = 0,
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        InterruptNumber = irq;
+        IrqMacro = irqMacro;
+        DmaMasterId = dmaMasterId;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+    }
+
+    public uint RegisterBase { get; }
+    public int InterruptNumber { get; }
+    public string IrqMacro { get; }
+    public uint DmaMasterId { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
 }
 public sealed class DMAMUXPeripheral : Peripheral
 {

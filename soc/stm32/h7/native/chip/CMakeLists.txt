@@ -157,6 +157,13 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_LTDC)
     "${_stm32h7_hal}/Src/stm32h7xx_hal_ltdc.c")
 endif()
 
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_DMA2D)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_dma2d.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_dma2d.c")
+endif()
+
 set(_stm32h7_sources ${_stm32h7_own_sources} ${_stm32h7_vendor_sources})
 
 target_sources(arch PRIVATE

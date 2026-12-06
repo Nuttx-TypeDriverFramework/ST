@@ -22,6 +22,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public const uint EthDmaMasterId = 8u;
     public const uint UsbOtgDmaMasterId = 9u;
     public const uint LtdcMasterId = 10u;
+    public const uint Dma2dMasterId = 11u;
 
     private const ulong CpuOnlyMask = 0UL;
     private const ulong Dma1Mask = 1UL << (int)Dma1MasterId;
@@ -33,15 +34,16 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     private const ulong EthDmaMask = 1UL << (int)EthDmaMasterId;
     private const ulong UsbOtgDmaMask = 1UL << (int)UsbOtgDmaMasterId;
     private const ulong LtdcMask = 1UL << (int)LtdcMasterId;
+    private const ulong Dma2dMask = 1UL << (int)Dma2dMasterId;
 
-    private const ulong FlashMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | UsbOtgDmaMask | LtdcMask;
-    private const ulong AxiSramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | EthDmaMask | UsbOtgDmaMask | LtdcMask;
-    private const ulong D2SramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc2IdmaMask | EthDmaMask | UsbOtgDmaMask | LtdcMask;
+    private const ulong FlashMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | UsbOtgDmaMask | LtdcMask | Dma2dMask;
+    private const ulong AxiSramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | EthDmaMask | UsbOtgDmaMask | LtdcMask | Dma2dMask;
+    private const ulong D2SramMastersMask = Dma1Mask | Dma2Mask | MdmaMask | Sdmmc2IdmaMask | EthDmaMask | UsbOtgDmaMask | LtdcMask | Dma2dMask;
     private const ulong D3SramMastersMask = BdmaMask | MdmaMask;
 
     public static ulong FmcMastersMask => AxiSramMastersMask;
     public static ulong SdramHeapMastersMask =>
-        Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | UsbOtgDmaMask | LtdcMask;
+        Dma1Mask | Dma2Mask | MdmaMask | Sdmmc1IdmaMask | Sdmmc2IdmaMask | UsbOtgDmaMask | LtdcMask | Dma2dMask;
 
     private IReadOnlyDictionary<string, string>? identity;
     private IReadOnlyList<MemoryWindow>? memoryWindows;

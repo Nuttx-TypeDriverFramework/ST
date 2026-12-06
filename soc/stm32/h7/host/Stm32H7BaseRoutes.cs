@@ -46,6 +46,11 @@ internal readonly record struct LtdcRoute(
     string BusPeriphMacro, ulong BusPeriphVal,
     string PeriphClkMacro, ulong PeriphClkVal);
 
+internal readonly record struct Dma2dRoute(
+    uint RegisterBase, int Irq, string IrqMacro, uint DmaMasterId,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
 internal readonly record struct OctospiRoute(
     uint Id, uint RegisterBase, string RegisterBaseMacro, uint XipBase, string XipBaseMacro,
     int Irq, string IrqMacro,
@@ -99,6 +104,7 @@ internal sealed class Stm32H7RouteTable
     public IReadOnlyDictionary<string, OctospiRoute> Octospis { get; init; } = Stm32H7BaseRoutes.EmptyOctospis;
     public FmcRoute Fmc { get; init; } = Stm32H7BaseRoutes.CommonFmc;
     public LtdcRoute Ltdc { get; init; } = Stm32H7BaseRoutes.CommonLtdc;
+    public Dma2dRoute Dma2d { get; init; } = Stm32H7BaseRoutes.CommonDma2d;
     public EthRoute Eth { get; init; } = Stm32H7BaseRoutes.CommonEth;
     public int[][] DmaStreamIrqs { get; init; } = Stm32H7BaseRoutes.DmaStreamIrqs;
     public int[] BdmaChannelIrqs { get; init; } = Stm32H7BaseRoutes.BdmaChannelIrqs;
@@ -167,6 +173,12 @@ internal static class Stm32H7BaseRoutes
         "STM32H7_LL_BUS_APB3_GRP1", 8UL,
         "LL_APB3_GRP1_PERIPH_LTDC", 0x00000008UL,
         "RCC_PERIPHCLK_LTDC", 0x20000000UL);
+
+    // DMA2D (D1 AHB3 @ 0x52001000, DMA2D_IRQn = 90, RCC_AHB3ENR_DMA2DEN = 0x10, MasterId = 11, kernel clk = HCLK3)
+    internal static readonly Dma2dRoute CommonDma2d = new(
+        0x52001000u, 90, "DMA2D_IRQn", PartSelection.Dma2dMasterId,
+        "STM32H7_LL_BUS_AHB3_GRP1", 3UL,
+        "LL_AHB3_GRP1_PERIPH_DMA2D", 0x00000010UL);
 
     // ETH (D2 AHB1 @ 0x40028000, ETH_IRQn = 61, RCC_AHB1ENR = ETH1MAC|ETH1TX|ETH1RX, MasterId = 8)
     internal static readonly EthRoute CommonEth = new(

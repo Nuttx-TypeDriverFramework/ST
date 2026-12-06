@@ -26,6 +26,7 @@
 #include <nuttx/typed/display.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
+#include <nuttx/typed/surface.h>
 #include <nuttx/typed/types.h>
 #include <arch/chip/stm32h7_ltdc.h>
 #include <arch/chip/stm32h7_variant.h>
@@ -78,19 +79,19 @@ _Static_assert(sizeof(stm32h7_ltdc_state) <= sizeof(stm32h7_ltdc_priv_storage),
 _Static_assert(_Alignof(stm32h7_ltdc_state) <= _Alignof(stm32h7_ltdc_priv_storage),
                "stm32h7_ltdc_priv_storage alignment insufficient");
 
-static bool ltdc_map_pixel_format(os_display_pixel_format fmt,
+static bool ltdc_map_pixel_format(os_pixel_format fmt,
                                   uint32_t *out_hal_fmt)
 {
   switch (fmt)
     {
-      case OS_DISPLAY_FMT_RGB565:
+      case OS_PIXEL_FMT_RGB565:
         *out_hal_fmt = LTDC_PIXEL_FORMAT_RGB565;
         return true;
-      case OS_DISPLAY_FMT_RGB888:
+      case OS_PIXEL_FMT_RGB888:
         *out_hal_fmt = LTDC_PIXEL_FORMAT_RGB888;
         return true;
-      case OS_DISPLAY_FMT_XRGB8888:
-      case OS_DISPLAY_FMT_ARGB8888:
+      case OS_PIXEL_FMT_XRGB8888:
+      case OS_PIXEL_FMT_ARGB8888:
         *out_hal_fmt = LTDC_PIXEL_FORMAT_ARGB8888;
         return true;
       default:
@@ -100,26 +101,26 @@ static bool ltdc_map_pixel_format(os_display_pixel_format fmt,
 
 static uint32_t ltdc_supported_formats_for_width(uint16_t width)
 {
-  static const os_display_pixel_format k_fmts[] =
+  static const os_pixel_format k_fmts[] =
   {
-    OS_DISPLAY_FMT_RGB565,
-    OS_DISPLAY_FMT_RGB888,
-    OS_DISPLAY_FMT_XRGB8888,
-    OS_DISPLAY_FMT_ARGB8888
+    OS_PIXEL_FMT_RGB565,
+    OS_PIXEL_FMT_RGB888,
+    OS_PIXEL_FMT_XRGB8888,
+    OS_PIXEL_FMT_ARGB8888
   };
   uint32_t mask = 0u;
   uint32_t i;
 
   for (i = 0u; i < (uint32_t)(sizeof(k_fmts) / sizeof(k_fmts[0])); i++)
     {
-      uint32_t active_bytes = (uint32_t)width * os_display_format_bpp(k_fmts[i]);
+      uint32_t active_bytes = (uint32_t)width * os_pixel_format_bpp(k_fmts[i]);
       uint32_t cfbll = active_bytes + 7u;
       uint32_t cfbp = (active_bytes + (STM32H7_LTDC_FB_ALIGN_BYTES - 1u)) &
                       ~(uint32_t)(STM32H7_LTDC_FB_ALIGN_BYTES - 1u);
 
       if (cfbp <= STM32H7_LTDC_MAX_CFBP && cfbll <= STM32H7_LTDC_MAX_CFBLL)
         {
-          mask |= OS_DISPLAY_FMT_BIT(k_fmts[i]);
+          mask |= OS_PIXEL_FMT_BIT(k_fmts[i]);
         }
     }
 
@@ -263,7 +264,8 @@ static uint32_t compute_refresh_mhz(
 }
 
 static os_result validate_fb_hw_limits(const stm32h7_ltdc_state *st,
-                                       const os_display_fb *fb,
+                                       const os_surface *fb,
+                                       uintptr_t dma_addr,
                                        uint32_t *out_bpp,
                                        uint32_t *out_hal_fmt)
 {
@@ -279,18 +281,18 @@ static os_result validate_fb_hw_limits(const stm32h7_ltdc_state *st,
       return LTDC_RES(OS_INVALID_ARGUMENT);
     }
 
-  bpp = os_display_format_bpp(fb->format);
+  bpp = os_pixel_format_bpp(fb->format);
   if (bpp == 0u || !ltdc_map_pixel_format(fb->format, &hal_fmt))
     {
       return LTDC_RES(OS_UNSUPPORTED);
     }
 
-  if (fb->_dma_addr == 0u || fb->_dma_addr > (uintptr_t)UINT32_MAX)
+  if (dma_addr == 0u || dma_addr > (uintptr_t)UINT32_MAX)
     {
       return LTDC_RES(OS_DMA_UNREACHABLE);
     }
 
-  if ((fb->_dma_addr % (uintptr_t)STM32H7_LTDC_FB_ALIGN_BYTES) != 0u ||
+  if ((dma_addr % (uintptr_t)STM32H7_LTDC_FB_ALIGN_BYTES) != 0u ||
       (fb->stride_bytes % (uint32_t)STM32H7_LTDC_FB_ALIGN_BYTES) != 0u)
     {
       return LTDC_RES(OS_ALIGNMENT_ERROR);
@@ -325,7 +327,8 @@ static os_result validate_fb_hw_limits(const stm32h7_ltdc_state *st,
  *  - Caller commits via IMR (while LTDCEN == 0) or VBR (during scanout).
  */
 static os_result ltdc_configure_layer1_noreload(stm32h7_ltdc_state *st,
-                                                const os_display_fb *fb)
+                                                const os_surface *fb,
+                                                uintptr_t dma_addr)
 {
   uint32_t bpp = 0u;
   uint32_t hal_fmt = 0u;
@@ -336,7 +339,7 @@ static os_result ltdc_configure_layer1_noreload(stm32h7_ltdc_state *st,
   LTDC_Layer_TypeDef *l1 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_1);
   os_result rc;
 
-  rc = validate_fb_hw_limits(st, fb, &bpp, &hal_fmt);
+  rc = validate_fb_hw_limits(st, fb, dma_addr, &bpp, &hal_fmt);
   if (rc.code != OS_OK)
     {
       return rc;
@@ -356,7 +359,7 @@ static os_result ltdc_configure_layer1_noreload(stm32h7_ltdc_state *st,
   l1->CACR   = 0xFFu;
   l1->DCCR   = 0u;
   l1->BFCR   = LTDC_BLENDING_FACTOR1_CA | LTDC_BLENDING_FACTOR2_CA;
-  l1->CFBAR  = (uint32_t)fb->_dma_addr;
+  l1->CFBAR  = (uint32_t)dma_addr;
   l1->CFBLR  = (((uint32_t)fb->stride_bytes << LTDC_LxCFBLR_CFBP_Pos) &
                 LTDC_LxCFBLR_CFBP_Msk) |
                ((cfbll << LTDC_LxCFBLR_CFBLL_Pos) & LTDC_LxCFBLR_CFBLL_Msk);
@@ -602,7 +605,8 @@ static void stm32h7_ltdc_session_close(os_display_backend *backend)
 }
 
 static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
-                                            const os_display_fb *initial_fb,
+                                            const os_surface *initial_fb,
+                                            uintptr_t initial_dma_addr,
                                             uint32_t default_bg_rgb888)
 {
   stm32h7_ltdc_state *st =
@@ -622,7 +626,8 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
 
   if (initial_fb != NULL)
     {
-      OS_TRY(validate_fb_hw_limits(st, initial_fb, NULL, NULL));
+      OS_TRY(validate_fb_hw_limits(st, initial_fb, initial_dma_addr,
+                                   NULL, NULL));
     }
 
   OS_TRY(ensure_pll3r_configured(cfg));
@@ -675,7 +680,7 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
 
   if (initial_fb != NULL)
     {
-      rc = ltdc_configure_layer1_noreload(st, initial_fb);
+      rc = ltdc_configure_layer1_noreload(st, initial_fb, initial_dma_addr);
       if (rc.code != OS_OK)
         {
           goto err_clock_off;
@@ -726,7 +731,8 @@ err_clock_off:
 }
 
 static os_result stm32h7_ltdc_submit_scanout(os_display_backend *backend,
-                                             const os_display_fb *fb)
+                                             const os_surface *fb,
+                                             uintptr_t dma_addr)
 {
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(backend, stm32h7_ltdc_state, backend);
@@ -748,7 +754,7 @@ static os_result stm32h7_ltdc_submit_scanout(os_display_backend *backend,
       /* First frame after power-on with initial_fb == NULL: configure Layer 1
        * directly via CMSIS-LL, then commit via VBR.
        */
-      rc = ltdc_configure_layer1_noreload(st, fb);
+      rc = ltdc_configure_layer1_noreload(st, fb, dma_addr);
       if (rc.code != OS_OK)
         {
           spin_unlock_irqrestore(&st->lock, flags);
@@ -757,7 +763,7 @@ static os_result stm32h7_ltdc_submit_scanout(os_display_backend *backend,
     }
   else
     {
-      rc = validate_fb_hw_limits(st, fb, NULL, NULL);
+      rc = validate_fb_hw_limits(st, fb, dma_addr, NULL, NULL);
       if (rc.code != OS_OK)
         {
           spin_unlock_irqrestore(&st->lock, flags);
@@ -765,7 +771,7 @@ static os_result stm32h7_ltdc_submit_scanout(os_display_backend *backend,
         }
 
       /* Fast-path CMSIS-LL shadow address update (< 500 ns) */
-      l1->CFBAR = (uint32_t)fb->_dma_addr;
+      l1->CFBAR = (uint32_t)dma_addr;
     }
 
   /* Commit exclusively via vertical blanking reload (NEVER IMR during scanout!) */
@@ -825,7 +831,7 @@ static os_result validate_hw_config(
       return LTDC_RES(OS_CONFIG_CONFLICT);
     }
 
-  bpp = os_display_format_bpp((os_display_pixel_format)cfg->default_format);
+  bpp = os_pixel_format_bpp((os_pixel_format)cfg->default_format);
   if (bpp == 0u)
     {
       return LTDC_RES(OS_CONFIG_CONFLICT);
@@ -867,7 +873,7 @@ static os_result stm32h7_ltdc_probe(
 
   supported_fmts = ltdc_supported_formats_for_width(cfg->width);
   if ((supported_fmts &
-       OS_DISPLAY_FMT_BIT((os_display_pixel_format)cfg->default_format)) == 0u)
+       OS_PIXEL_FMT_BIT((os_pixel_format)cfg->default_format)) == 0u)
     {
       return LTDC_RES(OS_CONFIG_CONFLICT);
     }
@@ -920,7 +926,7 @@ static os_result stm32h7_ltdc_probe(
   st->backend.info.height            = cfg->height;
   st->backend.info.pixel_clock_hz    = pclk_hz;
   st->backend.info.refresh_mhz       = compute_refresh_mhz(cfg, pclk_hz);
-  st->backend.info.default_format    = (os_display_pixel_format)cfg->default_format;
+  st->backend.info.default_format    = (os_pixel_format)cfg->default_format;
   st->backend.info.supported_formats = supported_fmts;
   st->backend.info.caps              = OS_DISPLAY_CAP_HW_SCANOUT |
                                        OS_DISPLAY_CAP_VSYNC |

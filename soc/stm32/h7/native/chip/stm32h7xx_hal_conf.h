@@ -43,6 +43,9 @@
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  define HAL_LTDC_MODULE_ENABLED
 #endif
+#ifdef CONFIG_STM32H7_DMA2D
+#  define HAL_DMA2D_MODULE_ENABLED
+#endif
 #define HAL_RCC_MODULE_ENABLED
 #define HAL_GPIO_MODULE_ENABLED
 #define HAL_CORTEX_MODULE_ENABLED
@@ -103,6 +106,9 @@ extern uint32_t g_stm32h7_hse_hz;
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  define USE_HAL_LTDC_REGISTER_CALLBACKS 0U
 #endif
+#ifdef CONFIG_STM32H7_DMA2D
+#  define USE_HAL_DMA2D_REGISTER_CALLBACKS 0U
+#endif
 
 #include <stm32h7xx_hal_flash.h>
 #include <stm32h7xx_hal_pwr.h>
@@ -139,6 +145,9 @@ extern uint32_t g_stm32h7_hse_hz;
 #endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  include <stm32h7xx_hal_ltdc.h>
+#endif
+#ifdef CONFIG_STM32H7_DMA2D
+#  include <stm32h7xx_hal_dma2d.h>
 #endif
 
 #define assert_param(expr) ((void)0U)
