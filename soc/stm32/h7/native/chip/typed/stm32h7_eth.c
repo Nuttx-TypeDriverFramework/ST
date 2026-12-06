@@ -9,6 +9,7 @@
  *  - Control plane uses ST official HAL_ETH_* (HAL_ETH_Init,
  *    HAL_ETH_SetMDIOClockRange, HAL_ETH_ReadPHYRegister,
  *    HAL_ETH_WritePHYRegister, HAL_ETH_GetMACConfig, HAL_ETH_SetMACConfig,
+ *    HAL_ETH_GetMACFilterConfig, HAL_ETH_SetMACFilterConfig,
  *    HAL_ETH_SetHashTable) for clarity and vendor silicon alignment.
  *  - Data-plane takeover in ifup(): allocates single contiguous 32B-aligned
  *    D2_SRAM slab via os_dma_alloc(STM32H7_ETH_DMA_MASTER_ID, ...), calls
@@ -874,7 +875,7 @@ static uint8_t eth_mcast_hash_bit(const uint8_t mac[6])
 
 static void eth_update_mcast_hash_regs(stm32h7_eth_state *st)
 {
-  ETH_TypeDef *eth = st->cfg->instance;
+  ETH_MACFilterConfigTypeDef filter_cfg;
   uint32_t ht[2] = { 0u, 0u };
   uint32_t i;
 
@@ -887,13 +888,10 @@ static void eth_update_mcast_hash_regs(stm32h7_eth_state *st)
     }
 
   (void)HAL_ETH_SetHashTable(&st->heth, ht);
-  if ((ht[0] | ht[1]) != 0u)
+  if (HAL_ETH_GetMACFilterConfig(&st->heth, &filter_cfg) == HAL_OK)
     {
-      SET_BIT(eth->MACPFR, ETH_MACPFR_HMC);
-    }
-  else
-    {
-      CLEAR_BIT(eth->MACPFR, ETH_MACPFR_HMC);
+      filter_cfg.HashMulticast = ((ht[0] | ht[1]) != 0u) ? ENABLE : DISABLE;
+      (void)HAL_ETH_SetMACFilterConfig(&st->heth, &filter_cfg);
     }
 }
 

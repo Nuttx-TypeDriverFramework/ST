@@ -24,7 +24,7 @@
    (UINT64_C(1) << STM32H7_MDMA_MASTER_ID) | \
    (UINT64_C(1) << STM32H7_SDMMC1_IDMA_MASTER_ID) | \
    (UINT64_C(1) << STM32H7_SDMMC2_IDMA_MASTER_ID) | \
-   (UINT64_C(1) << STM32H7_USB1_DMA_MASTER_ID) | \
+   (UINT64_C(1) << STM32H7_USB_OTG_DMA_MASTER_ID) | \
    (UINT64_C(1) << STM32H7_LTDC_MASTER_ID))
 
 /* Lock C <-> C# PartSelection (Stm32H7Chip.cs) RM0468 Table 6 master IDs */
@@ -36,7 +36,7 @@ _Static_assert(STM32H7_MDMA_MASTER_ID        == 5u, "MDMA MasterId mismatch");
 _Static_assert(STM32H7_SDMMC1_IDMA_MASTER_ID == 6u, "SDMMC1 IDMA MasterId mismatch");
 _Static_assert(STM32H7_SDMMC2_IDMA_MASTER_ID == 7u, "SDMMC2 IDMA MasterId mismatch");
 _Static_assert(STM32H7_ETH_DMA_MASTER_ID     == 8u, "ETH DMA MasterId mismatch");
-_Static_assert(STM32H7_USB1_DMA_MASTER_ID    == 9u, "USB1 DMA MasterId mismatch");
+_Static_assert(STM32H7_USB_OTG_DMA_MASTER_ID == 9u, "USB OTG DMA MasterId mismatch");
 _Static_assert(STM32H7_LTDC_MASTER_ID        == 10u, "LTDC MasterId mismatch");
 _Static_assert(STM32H7_DCACHE_LINE_BYTES     == 32u, "Cortex-M7 cache line mismatch");
 

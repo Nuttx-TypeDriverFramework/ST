@@ -8,8 +8,13 @@ namespace ST.STM32.STM32H7.Host;
 public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
 {
     public const uint MaxMessageRamWords = 2559u; // 2560 - 1 guard for ST HAL L6161 off-by-one bug
+    public const ushort DefaultStdFilters = 32;
+    public const ushort DefaultExtFilters = 16;
     public const ushort MaxStdFilters = 128;
     public const ushort MaxExtFilters = 64;
+    public const uint StdFilterWordBytes = 4u;
+    public const uint ExtFilterWordBytes = 8u;
+    public const uint FilterShadowAlign = 4u;
     public const byte MaxHwRxFifo0Depth = 64;
     public const byte MaxHwTxFifoDepth = 32;
 
@@ -23,6 +28,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         [
             new CField("instance", new CIdent("FDCAN1_BASE", HalHeader, 0x4000A000UL, CIntKind.UIntPtr)),
             new CField("rx_ring_buf", new CRefStorage(new StorageRequest("proto_can_rx_ring", CanFamily.DefaultRxRingBytes, CanFamily.FrameAlign))),
+            new CField("std_filter_shadow", new CRefStorage(new StorageRequest("proto_can_std_filters", DefaultStdFilters * StdFilterWordBytes, FilterShadowAlign))),
+            new CField("ext_filter_shadow", new CRefStorage(new StorageRequest("proto_can_ext_filters", DefaultExtFilters * ExtFilterWordBytes, FilterShadowAlign))),
             new CField("instance_number", new CInt(1u, CIntKind.U32)),
             new CField("rx_ring_frames", new CInt(CanFamily.DefaultSwRxRingFrames, CIntKind.U32)),
             new CField("frame_format", new CIdent("FDCAN_FRAME_FD_BRS", HalHeader, 0x00000300UL, CIntKind.U32)),
@@ -65,6 +72,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
 
     private ushort compiledMessageRamOffset;
     private ushort compiledMessageRamWords;
+    private StorageRequest? stdFilterShadowStorage;
+    private StorageRequest? extFilterShadowStorage;
 
     public PartSelection Part { get; }
     public Stm32H7ClockPlanAdapter ClockPlan { get; }
@@ -94,8 +103,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
         uint nominalSamplePointPermille = 800,
         uint dataSamplePointPermille = 750,
         byte maxPayloadBytes = 64,
-        ushort stdFilters = 32,
-        ushort extFilters = 16,
+        ushort stdFilters = DefaultStdFilters,
+        ushort extFilters = DefaultExtFilters,
         byte hwRxFifo0Depth = 32,
         byte hwTxFifoDepth = 16,
         ushort swRxRingFrames = CanFamily.DefaultSwRxRingFrames,
@@ -149,6 +158,40 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
     }
 
     public override DriverRef Driver => DriverRef;
+
+    public uint EffectiveStdFilterShadowBytes =>
+        StdFilterCapacity > 0
+            ? AlignShadowBytes(checked((uint)StdFilterCapacity * StdFilterWordBytes))
+            : 0u;
+
+    public uint EffectiveExtFilterShadowBytes =>
+        checked((uint)ExtFilterCapacity * ExtFilterWordBytes);
+
+    private StorageRequest? StdFilterShadowStorage =>
+        EffectiveStdFilterShadowBytes > 0u
+            ? (stdFilterShadowStorage ??= new StorageRequest($"{Name}_std_filters", EffectiveStdFilterShadowBytes, FilterShadowAlign, RxRingMemoryDomain))
+            : null;
+
+    private StorageRequest? ExtFilterShadowStorage =>
+        EffectiveExtFilterShadowBytes > 0u
+            ? (extFilterShadowStorage ??= new StorageRequest($"{Name}_ext_filters", EffectiveExtFilterShadowBytes, FilterShadowAlign, RxRingMemoryDomain))
+            : null;
+
+    public override IEnumerable<StorageRequest> Storage
+    {
+        get
+        {
+            foreach (var st in base.Storage)
+                yield return st;
+            if (StdFilterShadowStorage is { } std)
+                yield return std;
+            if (ExtFilterShadowStorage is { } ext)
+                yield return ext;
+        }
+    }
+
+    internal static uint AlignShadowBytes(uint rawBytes) =>
+        checked((rawBytes + (CanFamily.FrameAlign - 1u)) & ~(CanFamily.FrameAlign - 1u));
 
     public ushort ComputeMessageRamWords()
     {
@@ -277,6 +320,8 @@ public sealed class Stm32H7FdcanNode : CanBusNodeBase, IStm32H7ClockConsumer
                 [
                     new CField("instance", new CIdent(Instance.InstanceMacro + "_BASE", HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
                     new CField("rx_ring_buf", RxRingStorage is { } rs ? new CRefStorage(rs) : CNull.Value),
+                    new CField("std_filter_shadow", StdFilterShadowStorage is { } ss ? new CRefStorage(ss) : CNull.Value),
+                    new CField("ext_filter_shadow", ExtFilterShadowStorage is { } es ? new CRefStorage(es) : CNull.Value),
                     new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
                     new CField("rx_ring_frames", new CInt(SwRxRingFrames, CIntKind.U32)),
                     new CField("frame_format", frameFormatIdent),
@@ -617,8 +662,8 @@ public static class Stm32H7Fdcan
         uint nominalSamplePointPermille = 800,
         uint dataSamplePointPermille = 750,
         byte maxPayloadBytes = 64,
-        ushort stdFilters = 32,
-        ushort extFilters = 16,
+        ushort stdFilters = Stm32H7FdcanNode.DefaultStdFilters,
+        ushort extFilters = Stm32H7FdcanNode.DefaultExtFilters,
         byte hwRxFifo0Depth = 32,
         byte hwTxFifoDepth = 16,
         ushort swRxRingFrames = CanFamily.DefaultSwRxRingFrames,
@@ -666,7 +711,36 @@ public static class Stm32H7Fdcan
         int maxDevices = 1,
         uint? swRxRingFrames = null,
         TransportMode transport = TransportMode.Irq,
+        uint? stdFilters = null,
+        uint? extFilters = null,
         [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        CanFamily.Support(Stm32H7FdcanNode.DriverRef, maxDevices, swRxRingFrames, transport, file, member);
+        [CallerMemberName] string member = "")
+    {
+        if (maxDevices <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxDevices),
+                "FDCAN DriverSupport maxDevices must be greater than 0.");
+        }
+
+        uint baseFrames = swRxRingFrames ?? checked((uint)maxDevices * CanFamily.DefaultSwRxRingFrames);
+        uint effStd = stdFilters ?? checked((uint)maxDevices * Stm32H7FdcanNode.DefaultStdFilters);
+        uint effExt = extFilters ?? checked((uint)maxDevices * Stm32H7FdcanNode.DefaultExtFilters);
+        uint maxOdd = Math.Min(effStd, (uint)maxDevices);
+        if (((maxOdd ^ effStd) & 1u) != 0u)
+            maxOdd--;
+        uint shadowBytes = checked(
+            (effStd + maxOdd) * Stm32H7FdcanNode.StdFilterWordBytes +
+            effExt * Stm32H7FdcanNode.ExtFilterWordBytes);
+        uint extraFrames = shadowBytes == 0u
+            ? 0u
+            : checked((shadowBytes + CanFamily.FrameBytes - 1u) / CanFamily.FrameBytes);
+        return CanFamily.Support(
+            Stm32H7FdcanNode.DriverRef,
+            maxDevices,
+            checked(baseFrames + extraFrames),
+            transport,
+            file,
+            member);
+    }
 }

@@ -21,7 +21,7 @@ struct stm32h7_ospi_flash_driver_config
   uint32_t  erase_size;            /* 4096 */
   uint32_t  block_erase_size;      /* 65536 */
   uint32_t  page_size;             /* 256 */
-  uint32_t  expected_jedec_id;     /* 0x00EF4020 */
+  uint32_t  expected_jedec_id;     /* Expected 24-bit JEDEC ID (RDID 0x9F) */
   uint32_t  clock_prescaler;       /* 1..256 (V1.3 = 2 -> 100 MHz) */
   uint8_t   io_port;               /* 1 = OCTOSPIM Port 1, 2 = OCTOSPIM Port 2 */
   uint8_t   mpu_region;            /* MPU_REGION_NUMBER12 (OCTOSPI1) or MPU_REGION_NUMBER13 (OCTOSPI2) */

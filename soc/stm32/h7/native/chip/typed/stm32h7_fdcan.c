@@ -15,7 +15,6 @@
 #include <nuttx/config.h>
 #include <nuttx/arch.h>
 #include <nuttx/irq.h>
-#include <nuttx/kmalloc.h>
 #include <nuttx/mutex.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/can.h>
@@ -96,8 +95,6 @@ typedef struct stm32h7_fdcan_port
   uint32_t                                  rx_elmt_words;
   uint32_t                                  abort_gen;
   os_can_frame                              isr_rx_frame;
-  uint32_t                                 *saved_std_ram;
-  uint32_t                                 *saved_ext_ram;
   bool                                      filters_saved;
   bool                                      opened;
   bool                                      started;
@@ -128,23 +125,6 @@ static void fdcan_unlink_port(stm32h7_fdcan_port *port)
 
       pp = &(*pp)->next;
     }
-}
-
-static void fdcan_free_saved_filters(stm32h7_fdcan_port *port)
-{
-  if (port->saved_std_ram != NULL)
-    {
-      kmm_free(port->saved_std_ram);
-      port->saved_std_ram = NULL;
-    }
-
-  if (port->saved_ext_ram != NULL)
-    {
-      kmm_free(port->saved_ext_ram);
-      port->saved_ext_ram = NULL;
-    }
-
-  port->filters_saved = false;
 }
 
 static FDCAN_GlobalTypeDef *expected_fdcan_instance(uint32_t instance_number)
@@ -281,24 +261,24 @@ static void fdcan_snapshot_filter_ram(stm32h7_fdcan_port *port)
   uint32_t i;
 
   if (cfg->std_filters > 0u &&
-      port->saved_std_ram != NULL &&
+      cfg->std_filter_shadow != NULL &&
       port->hal.msgRam.StandardFilterSA != 0u)
     {
       src = (const volatile uint32_t *)(uintptr_t)port->hal.msgRam.StandardFilterSA;
       for (i = 0u; i < cfg->std_filters; i++)
         {
-          port->saved_std_ram[i] = src[i];
+          cfg->std_filter_shadow[i] = src[i];
         }
     }
 
   if (cfg->ext_filters > 0u &&
-      port->saved_ext_ram != NULL &&
+      cfg->ext_filter_shadow != NULL &&
       port->hal.msgRam.ExtendedFilterSA != 0u)
     {
       src = (const volatile uint32_t *)(uintptr_t)port->hal.msgRam.ExtendedFilterSA;
       for (i = 0u; i < (uint32_t)cfg->ext_filters * 2u; i++)
         {
-          port->saved_ext_ram[i] = src[i];
+          cfg->ext_filter_shadow[i] = src[i];
         }
     }
 
@@ -317,24 +297,24 @@ static void fdcan_restore_filter_ram(stm32h7_fdcan_port *port)
     }
 
   if (cfg->std_filters > 0u &&
-      port->saved_std_ram != NULL &&
+      cfg->std_filter_shadow != NULL &&
       port->hal.msgRam.StandardFilterSA != 0u)
     {
       dst = (volatile uint32_t *)(uintptr_t)port->hal.msgRam.StandardFilterSA;
       for (i = 0u; i < cfg->std_filters; i++)
         {
-          dst[i] = port->saved_std_ram[i];
+          dst[i] = cfg->std_filter_shadow[i];
         }
     }
 
   if (cfg->ext_filters > 0u &&
-      port->saved_ext_ram != NULL &&
+      cfg->ext_filter_shadow != NULL &&
       port->hal.msgRam.ExtendedFilterSA != 0u)
     {
       dst = (volatile uint32_t *)(uintptr_t)port->hal.msgRam.ExtendedFilterSA;
       for (i = 0u; i < (uint32_t)cfg->ext_filters * 2u; i++)
         {
-          dst[i] = port->saved_ext_ram[i];
+          dst[i] = cfg->ext_filter_shadow[i];
         }
     }
 }
@@ -1473,7 +1453,7 @@ static os_result fdcan_shutdown(os_can_backend *hw)
       port->poll_lock_init = false;
     }
 
-  fdcan_free_saved_filters(port);
+  port->filters_saved = false;
   fdcan_unlink_port(port);
   port->in_use = false;
   return OS_RESULT_OK;
@@ -1592,6 +1572,12 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
 
   if (cfg->std_filters > STM32H7_FDCAN_MAX_STD_FILT ||
       cfg->ext_filters > STM32H7_FDCAN_MAX_EXT_FILT ||
+      (cfg->std_filters > 0u &&
+       (cfg->std_filter_shadow == NULL ||
+        ((uintptr_t)cfg->std_filter_shadow & (_Alignof(uint32_t) - 1u)) != 0u)) ||
+      (cfg->ext_filters > 0u &&
+       (cfg->ext_filter_shadow == NULL ||
+        ((uintptr_t)cfg->ext_filter_shadow & (_Alignof(uint32_t) - 1u)) != 0u)) ||
       cfg->hw_rx_fifo0_depth == 0u ||
       cfg->hw_rx_fifo0_depth > STM32H7_FDCAN_MAX_RXFIFO0 ||
       cfg->hw_tx_fifo_depth == 0u ||
@@ -1663,7 +1649,6 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       nxmutex_destroy(&port->poll_lock);
       port->poll_lock_init = false;
     }
-  fdcan_free_saved_filters(port);
 
   memset(port, 0, sizeof(*port));
   port->backend.ops             = cfg->transport_mode == OS_TRANSPORT_POLL ?
@@ -1683,27 +1668,14 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
 
   if (cfg->std_filters > 0u)
     {
-      port->saved_std_ram = (uint32_t *)kmm_zalloc(
-          (size_t)cfg->std_filters * sizeof(uint32_t));
-      if (port->saved_std_ram == NULL)
-        {
-          nxmutex_destroy(&port->poll_lock);
-          memset(port, 0, sizeof(*port));
-          return CAN_HW_RES(OS_NO_MEMORY);
-        }
+      memset(cfg->std_filter_shadow, 0,
+             (size_t)cfg->std_filters * sizeof(uint32_t));
     }
 
   if (cfg->ext_filters > 0u)
     {
-      port->saved_ext_ram = (uint32_t *)kmm_zalloc(
-          (size_t)cfg->ext_filters * 2u * sizeof(uint32_t));
-      if (port->saved_ext_ram == NULL)
-        {
-          fdcan_free_saved_filters(port);
-          nxmutex_destroy(&port->poll_lock);
-          memset(port, 0, sizeof(*port));
-          return CAN_HW_RES(OS_NO_MEMORY);
-        }
+      memset(cfg->ext_filter_shadow, 0,
+             (size_t)cfg->ext_filters * 2u * sizeof(uint32_t));
     }
 
   /* P1-1: pin_apply is owned by boot.c (session-parked CAN family) */
@@ -1712,7 +1684,6 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       rc = os_device_irq_attach(dev, 0u, &port->it0_irq_listener);
       if (rc.code != OS_OK)
         {
-          fdcan_free_saved_filters(port);
           nxmutex_destroy(&port->poll_lock);
           memset(port, 0, sizeof(*port));
           return rc;
@@ -1732,7 +1703,6 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
               stm32h7_irq_detach(irq_cfg->irqn);
             }
         }
-      fdcan_free_saved_filters(port);
       nxmutex_destroy(&port->poll_lock);
       memset(port, 0, sizeof(*port));
       return CAN_HW_RES(OS_NO_MEMORY);

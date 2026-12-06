@@ -17,6 +17,8 @@ struct stm32h7_fdcan_driver_config
 {
   FDCAN_GlobalTypeDef *instance;
   os_can_frame        *rx_ring_buf;
+  uint32_t            *std_filter_shadow;   /* DTB storage: std_filters * 4 B (NULL if 0) */
+  uint32_t            *ext_filter_shadow;   /* DTB storage: ext_filters * 8 B (NULL if 0) */
   uint32_t             instance_number;     /* 1..3 */
   uint32_t             rx_ring_frames;      /* SW RX ring capacity in frames */
   uint32_t             frame_format;        /* FDCAN_FRAME_CLASSIC / FD_NO_BRS / FD_BRS */

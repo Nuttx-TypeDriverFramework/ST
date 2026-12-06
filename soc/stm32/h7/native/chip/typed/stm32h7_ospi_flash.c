@@ -44,7 +44,7 @@
 #define STM32H7_OSPI_POLL_CHUNK_BYTES UINT32_C(4096)
 #define STM32H7_OSPI_PROBE_TIMEOUT_MS UINT32_C(200)
 
-/* Standard Winbond / JEDEC 1-line control commands */
+/* Standard JEDEC quad/octal SPI NOR 1-line control commands */
 #define OSPI_CMD_ENABLE_RESET         0x66u
 #define OSPI_CMD_RESET_DEVICE         0x99u
 #define OSPI_CMD_READ_JEDEC_ID        0x9Fu

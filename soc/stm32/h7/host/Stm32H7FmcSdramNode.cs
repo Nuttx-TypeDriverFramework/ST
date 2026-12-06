@@ -22,7 +22,6 @@ public sealed record FmcSdramTiming(
 
 public sealed class Stm32H7FmcSdramNode : IDeviceNode, IMemoryWindowContributor, IExternalRamBandwidthProvider, IStm32H7ClockConsumer
 {
-    public const uint MaxSdclkHz = 137_500_000u;
     public const ulong MinSizeBytes = 1UL * 1024UL * 1024UL;
     public const ulong MaxSizeBytes = 256UL * 1024UL * 1024UL;
     public const ushort MinRefreshCount = 41;
