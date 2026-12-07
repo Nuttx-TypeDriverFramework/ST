@@ -143,7 +143,7 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_ETH)
 endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND
-   (CONFIG_STM32H7_OSPI_FLASH OR CONFIG_STM32H7_JPEG))
+   (CONFIG_STM32H7_OSPI_FLASH OR CONFIG_STM32H7_QSPI_FLASH OR CONFIG_STM32H7_JPEG))
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_hal_mdma.c")
 endif()
@@ -153,6 +153,13 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_OSPI_FLASH)
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_ospi_flash.c")
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_hal_ospi.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_QSPI_FLASH)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_qspi_flash.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_qspi.c")
 endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_LTDC)
@@ -175,6 +182,36 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_JPEG)
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_jpeg.c")
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_hal_jpeg.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_CRC)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_crc.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_crc.c"
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_crc_ex.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_IWDG)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_iwdg.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_iwdg.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_WWDG)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_wwdg.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_wwdg.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_RTC)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_rtc.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_rtc.c"
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_rtc_ex.c")
 endif()
 
 set(_stm32h7_sources ${_stm32h7_own_sources} ${_stm32h7_vendor_sources})

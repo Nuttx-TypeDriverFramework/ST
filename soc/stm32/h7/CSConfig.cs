@@ -19,9 +19,14 @@ internal sealed class Stm32H7DriversMenu : Menu
     public Config<bool> Stm32h7Fdcan { get; private set; } = null!;
     public Config<bool> Stm32h7Eth { get; private set; } = null!;
     public Config<bool> Stm32h7OspiFlash { get; private set; } = null!;
+    public Config<bool> Stm32h7QspiFlash { get; private set; } = null!;
     public Config<bool> Stm32h7Ltdc { get; private set; } = null!;
     public Config<bool> Stm32h7Dma2d { get; private set; } = null!;
     public Config<bool> Stm32h7Jpeg { get; private set; } = null!;
+    public Config<bool> Stm32h7Rtc { get; private set; } = null!;
+    public Config<bool> Stm32h7Iwdg { get; private set; } = null!;
+    public Config<bool> Stm32h7Wwdg { get; private set; } = null!;
+    public Config<bool> Stm32h7Crc { get; private set; } = null!;
     public Config<bool> Stm32h7UartDebug { get; private set; } = null!;
     public Config<bool> Stm32h7SpiDebug { get; private set; } = null!;
     public Config<bool> Stm32h7SdmmcDebug { get; private set; } = null!;
@@ -76,6 +81,9 @@ internal sealed class Stm32H7DriversMenu : Menu
             Stm32h7OspiFlash = this.Config<bool>("STM32H7_OSPI_FLASH")
                 .Default(false);
 
+            Stm32h7QspiFlash = this.Config<bool>("STM32H7_QSPI_FLASH")
+                .Default(false);
+
             Stm32h7Ltdc = this.Config<bool>("STM32H7_LTDC")
                 .Default(false);
 
@@ -83,6 +91,18 @@ internal sealed class Stm32H7DriversMenu : Menu
                 .Default(false);
 
             Stm32h7Jpeg = this.Config<bool>("STM32H7_JPEG")
+                .Default(false);
+
+            Stm32h7Rtc = this.Config<bool>("STM32H7_RTC")
+                .Default(false);
+
+            Stm32h7Iwdg = this.Config<bool>("STM32H7_IWDG")
+                .Default(false);
+
+            Stm32h7Wwdg = this.Config<bool>("STM32H7_WWDG")
+                .Default(false);
+
+            Stm32h7Crc = this.Config<bool>("STM32H7_CRC")
                 .Default(false);
 
             if (Stm32h7Uart.Value)

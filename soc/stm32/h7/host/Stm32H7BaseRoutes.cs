@@ -69,6 +69,36 @@ internal readonly record struct OctospiRoute(
     string IoMgrBusPeriphMacro, ulong IoMgrBusPeriphVal,
     string PeriphClkMacro, ulong PeriphClkVal);
 
+internal readonly record struct QuadspiRoute(
+    uint RegisterBase, string RegisterBaseMacro,
+    uint XipBase, string XipBaseMacro,
+    int Irq, string IrqMacro,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal,
+    string PeriphClkMacro, ulong PeriphClkVal);
+
+internal readonly record struct CrcRoute(
+    uint RegisterBase, string RegisterBaseMacro,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
+internal readonly record struct IwdgRoute(
+    uint Id, uint RegisterBase, string RegisterBaseMacro);
+
+internal readonly record struct WwdgRoute(
+    uint Id, uint RegisterBase, string RegisterBaseMacro,
+    int Irq, string IrqMacro,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
+internal readonly record struct RtcRoute(
+    uint RegisterBase, string RegisterBaseMacro,
+    int AlarmIrq, string AlarmIrqMacro,
+    int WakeupIrq, string WakeupIrqMacro,
+    byte BackupRegCount,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
 internal readonly record struct EthRoute(
     uint RegisterBase, int Irq, string IrqMacro, uint DmaMasterId,
     string BusGroupMacro, ulong BusGroupVal,
@@ -112,12 +142,17 @@ internal sealed class Stm32H7RouteTable
     public required IReadOnlyDictionary<string, AdcRoute> Adcs { get; init; }
     public required IReadOnlyDictionary<string, FdcanRoute> Fdcans { get; init; }
     public IReadOnlyDictionary<string, OctospiRoute> Octospis { get; init; } = Stm32H7BaseRoutes.EmptyOctospis;
+    public QuadspiRoute? Quadspi { get; init; }
     public FmcRoute Fmc { get; init; } = Stm32H7BaseRoutes.CommonFmc;
     public LtdcRoute Ltdc { get; init; } = Stm32H7BaseRoutes.CommonLtdc;
     public Dma2dRoute Dma2d { get; init; } = Stm32H7BaseRoutes.CommonDma2d;
     public JpegRoute Jpeg { get; init; } = Stm32H7BaseRoutes.CommonJpeg;
     public MdmaRoute Mdma { get; init; } = Stm32H7BaseRoutes.CommonMdma;
     public EthRoute Eth { get; init; } = Stm32H7BaseRoutes.CommonEth;
+    public CrcRoute Crc { get; init; } = Stm32H7BaseRoutes.CommonCrc;
+    public IwdgRoute Iwdg1 { get; init; } = Stm32H7BaseRoutes.CommonIwdg1;
+    public WwdgRoute Wwdg1 { get; init; } = Stm32H7BaseRoutes.CommonWwdg1;
+    public RtcRoute Rtc { get; init; } = Stm32H7BaseRoutes.CommonRtc;
     public int[][] DmaStreamIrqs { get; init; } = Stm32H7BaseRoutes.DmaStreamIrqs;
     public int[] BdmaChannelIrqs { get; init; } = Stm32H7BaseRoutes.BdmaChannelIrqs;
 }
@@ -211,6 +246,31 @@ internal static class Stm32H7BaseRoutes
         "LL_AHB1_GRP1_PERIPH_ETH1MAC", 0x00008000UL,
         "LL_AHB1_GRP1_PERIPH_ETH1TX",  0x00010000UL,
         "LL_AHB1_GRP1_PERIPH_ETH1RX",  0x00020000UL);
+
+    // CRC (D3 AHB4 @ 0x58024C00 CRC_BASE, RCC_AHB4ENR_CRCEN = 0x00080000, kernel clk = HCLK4)
+    internal static readonly CrcRoute CommonCrc = new(
+        0x58024C00u, "CRC_BASE",
+        "STM32H7_LL_BUS_AHB4_GRP1", 4UL,
+        "LL_AHB4_GRP1_PERIPH_CRC", 0x00080000UL);
+
+    // IWDG1 (D3 APB4 @ 0x58004800 IWDG1_BASE, LSI 32 kHz, no RCC gate / no IRQ)
+    internal static readonly IwdgRoute CommonIwdg1 = new(
+        1u, 0x58004800u, "IWDG1_BASE");
+
+    // WWDG1 (D1 APB3 @ 0x50003000 WWDG1_BASE, WWDG_IRQn = 0, RCC_APB3ENR_WWDG1EN = 0x40, clock = PCLK3)
+    internal static readonly WwdgRoute CommonWwdg1 = new(
+        1u, 0x50003000u, "WWDG1_BASE", 0, "WWDG_IRQn",
+        "STM32H7_LL_BUS_APB3_GRP1", 8UL,
+        "LL_APB3_GRP1_PERIPH_WWDG1", 0x00000040UL);
+
+    // RTC (D3 APB4 @ 0x58004000 RTC_BASE, RTC_Alarm_IRQn = 41, RTC_WKUP_IRQn = 3, 32 BKPxR, RCC_APB4ENR_RTCAPBEN = 0x00010000)
+    internal static readonly RtcRoute CommonRtc = new(
+        0x58004000u, "RTC_BASE",
+        41, "RTC_Alarm_IRQn",
+        3, "RTC_WKUP_IRQn",
+        32,
+        "STM32H7_LL_BUS_APB4_GRP1", 9UL,
+        "LL_APB4_GRP1_PERIPH_RTCAPB", 0x00010000UL);
 
     internal static readonly IReadOnlyDictionary<string, TimRoute> CommonTims =
         new Dictionary<string, TimRoute>(StringComparer.Ordinal)

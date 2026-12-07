@@ -12,7 +12,8 @@ internal static class H743HalRoutes
         maxAdcKernelHz: 100_000_000u,
         maxFdcanKernelHz: 100_000_000u,
         maxFmcSdclkHz: 100_000_000u,
-        maxPll3WideVcoHz: 960_000_000UL);
+        maxPll3WideVcoHz: 960_000_000UL,
+        hasQuadspi: true);
 
     internal static readonly Stm32H7RouteTable Table = new()
     {
@@ -37,5 +38,12 @@ internal static class H743HalRoutes
         Tims = Stm32H7BaseRoutes.CommonTims,
         Adcs = Stm32H7BaseRoutes.BuildAdcs(isAdc3V90: false, adc3MaxResBits: 16),
         Fdcans = Stm32H7BaseRoutes.CommonFdcans,
+        Quadspi = new QuadspiRoute(
+            0x52005000u, "QSPI_R_BASE",
+            0x90000000u, "QSPI_BASE",
+            92, "QUADSPI_IRQn",
+            "STM32H7_LL_BUS_AHB3_GRP1", 3UL,
+            "LL_AHB3_GRP1_PERIPH_QSPI", 0x00004000UL,
+            "RCC_PERIPHCLK_QSPI", 0x02000000UL),
     };
 }

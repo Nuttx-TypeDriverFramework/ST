@@ -72,6 +72,7 @@ internal static class Stm32H7AlsoSupportClockRegistry
             [Sdmmc.DriverRef.ConfigSymbol] = Sdmmc.ValidateAlsoSupportClock,
             [FmcSdram.DriverRef.ConfigSymbol] = FmcSdram.ValidateAlsoSupportClock,
             [OspiFlash.DriverRef.ConfigSymbol] = OspiFlash.ValidateAlsoSupportClock,
+            [QspiFlash.DriverRef.ConfigSymbol] = QspiFlash.ValidateAlsoSupportClock,
             [UsbDev.DriverRef.ConfigSymbol] = UsbDev.ValidateAlsoSupportClock,
             [I2c.DriverRef.ConfigSymbol] = I2c.ValidateAlsoSupportClock,
             [Tim.DriverRef.ConfigSymbol] = Tim.ValidateAlsoSupportClock,

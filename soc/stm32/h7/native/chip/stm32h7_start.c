@@ -74,6 +74,7 @@ const uintptr_t g_idle_topstack =
     (uintptr_t)_ebss + CONFIG_IDLETHREAD_STACKSIZE;
 
 static uint32_t g_core_clock_hz;
+static uint32_t g_stm32h7_boot_reset_flags;
 static uint32_t g_hal_tick_ms;
 static uint32_t g_hal_last_cyccnt;
 static uint32_t g_hal_cyc_rem;
@@ -518,6 +519,54 @@ static noinstrument_function void copy_initialized_section(
     }
 }
 
+static noinstrument_function void stm32h7_latch_boot_reset_flags(void)
+{
+  uint32_t flags = STM32H7_RESET_FLAG_NONE;
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDG1RST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_IWDG1;
+    }
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_WWDG1RST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_WWDG1;
+    }
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_SFT;
+    }
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_PINRST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_PIN;
+    }
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_PORRST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_POR;
+    }
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_BORRST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_BOR;
+    }
+
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_LPWR1RST) != 0u)
+    {
+      flags |= STM32H7_RESET_FLAG_LPWR1;
+    }
+
+  g_stm32h7_boot_reset_flags = flags;
+  __HAL_RCC_CLEAR_RESET_FLAGS();
+}
+
+uint32_t stm32h7_boot_reset_flags(void)
+{
+  return g_stm32h7_boot_reset_flags;
+}
+
 static __attribute__((used, no_instrument_function)) void stm32h7_boot_c(void);
 
 /* Common ARMv7-M start sets MSP. STM32H7 power supply commit must execute
@@ -583,6 +632,9 @@ static __attribute__((used, no_instrument_function)) void stm32h7_boot_c(void)
   copy_initialized_section(_sramfuncs, _eramfuncs,
                            (const uint32_t *)(uintptr_t)_framfuncs);
 #endif
+
+  /* Latch RCC->RSR reset causes once after .bss/.data init and clear sticky flags */
+  stm32h7_latch_boot_reset_flags();
 
   /* Enable Cortex-M7 DWT cycle counter so HAL_GetTick advances pre-OS */
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;

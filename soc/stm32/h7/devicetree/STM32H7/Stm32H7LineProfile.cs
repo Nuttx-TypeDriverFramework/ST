@@ -34,7 +34,8 @@ public sealed class Stm32H7LineProfile
         uint maxAdcKernelHz,
         uint maxFdcanKernelHz,
         uint maxFmcSdclkHz,
-        ulong maxPll3WideVcoHz)
+        ulong maxPll3WideVcoHz,
+        bool hasQuadspi = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(lineName);
         ArgumentNullException.ThrowIfNull(adc12TimTrgoExtsel);
@@ -46,6 +47,7 @@ public sealed class Stm32H7LineProfile
         MaxFdcanKernelHz = maxFdcanKernelHz;
         MaxFmcSdclkHz = maxFmcSdclkHz;
         MaxPll3WideVcoHz = maxPll3WideVcoHz;
+        HasQuadspi = hasQuadspi;
     }
 
     public string LineName { get; }
@@ -56,4 +58,5 @@ public sealed class Stm32H7LineProfile
     public uint MaxFdcanKernelHz { get; }
     public uint MaxFmcSdclkHz { get; }
     public ulong MaxPll3WideVcoHz { get; }
+    public bool HasQuadspi { get; }
 }

@@ -134,6 +134,22 @@ typedef enum stm32h7_supply_mode
   STM32H7_SUPPLY_EXTERNAL_BYPASS = 1u
 } stm32h7_supply_mode;
 
+/* Boot-time RCC->RSR reset-cause flags latched once in Stage 0 before
+ * clearing RCC->RSR via __HAL_RCC_CLEAR_RESET_FLAGS().
+ */
+
+typedef enum stm32h7_reset_flag
+{
+  STM32H7_RESET_FLAG_NONE  = 0u,
+  STM32H7_RESET_FLAG_IWDG1 = 1u << 0,
+  STM32H7_RESET_FLAG_WWDG1 = 1u << 1,
+  STM32H7_RESET_FLAG_SFT   = 1u << 2,
+  STM32H7_RESET_FLAG_PIN   = 1u << 3,
+  STM32H7_RESET_FLAG_POR   = 1u << 4,
+  STM32H7_RESET_FLAG_BOR   = 1u << 5,
+  STM32H7_RESET_FLAG_LPWR1 = 1u << 6
+} stm32h7_reset_flag;
+
 typedef struct stm32h7_clock_config_t
 {
   uint32_t hse_hz;
@@ -186,6 +202,7 @@ uint32_t stm32h7_periph_clock_hz(uint64_t hal_periph_clk);
 uint32_t stm32h7_tim_clock_hz(uint8_t apb_bus);
 uint32_t stm32h7_adc_clock_hz(void);
 uint32_t stm32h7_fdcan_clock_hz(void);
+uint32_t stm32h7_boot_reset_flags(void);
 
 /* Sub-series silicon hooks (chip/stm32h7<line>/) */
 

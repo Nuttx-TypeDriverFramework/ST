@@ -85,8 +85,33 @@ public sealed class CORDICPeripheral : Peripheral
 }
 public sealed class CRCPeripheral : Peripheral
 {
-    internal CRCPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal CRCPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
 }
 public sealed class CRSPeripheral : Peripheral
 {
@@ -404,8 +429,24 @@ public sealed class I2CPeripheral : Peripheral
 }
 public sealed class IWDGPeripheral : Peripheral
 {
-    internal IWDGPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal IWDGPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint instanceNumber = 0,
+        uint registerBase = 0,
+        string registerBaseMacro = "")
+        : base(part, name, instanceMacro, source)
+    {
+        InstanceNumber = instanceNumber;
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+    }
+
+    public uint InstanceNumber { get; }
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
 }
 public sealed class JPEGPeripheral : Peripheral
 {
@@ -588,8 +629,51 @@ public sealed class PWRPeripheral : Peripheral
 }
 public sealed class QUADSPIPeripheral : Peripheral
 {
-    internal QUADSPIPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal QUADSPIPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        uint xipBase = 0,
+        string xipBaseMacro = "",
+        int irq = -1,
+        string irqMacro = "",
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0,
+        string periphClkMacro = "",
+        ulong periphClkVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        XipBase = xipBase;
+        XipBaseMacro = xipBaseMacro;
+        InterruptNumber = irq;
+        IrqMacro = irqMacro;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+        PeriphClkMacro = periphClkMacro;
+        PeriphClkVal = periphClkVal;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public uint XipBase { get; }
+    public string XipBaseMacro { get; }
+    public int InterruptNumber { get; }
+    public string IrqMacro { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
+    public string PeriphClkMacro { get; }
+    public ulong PeriphClkVal { get; }
 }
 public sealed class RAMECCPeripheral : Peripheral
 {
@@ -608,8 +692,48 @@ public sealed class RNGPeripheral : Peripheral
 }
 public sealed class RTCPeripheral : Peripheral
 {
-    internal RTCPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal RTCPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        int alarmIrq = -1,
+        string alarmIrqMacro = "",
+        int wakeupIrq = -1,
+        string wakeupIrqMacro = "",
+        byte backupRegCount = 0,
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        AlarmInterruptNumber = alarmIrq;
+        AlarmIrqMacro = alarmIrqMacro;
+        WakeupInterruptNumber = wakeupIrq;
+        WakeupIrqMacro = wakeupIrqMacro;
+        BackupRegCount = backupRegCount;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public int AlarmInterruptNumber { get; }
+    public string AlarmIrqMacro { get; }
+    public int WakeupInterruptNumber { get; }
+    public string WakeupIrqMacro { get; }
+    public byte BackupRegCount { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
 }
 public sealed class SAIPeripheral : Peripheral
 {
@@ -859,8 +983,42 @@ public sealed class VREFBUFPeripheral : Peripheral
 }
 public sealed class WWDGPeripheral : Peripheral
 {
-    internal WWDGPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal WWDGPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint instanceNumber = 0,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        int irq = -1,
+        string irqMacro = "",
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        InstanceNumber = instanceNumber;
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        InterruptNumber = irq;
+        IrqMacro = irqMacro;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+    }
+
+    public uint InstanceNumber { get; }
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public int InterruptNumber { get; }
+    public string IrqMacro { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
 }
 public sealed partial class PartSelection
 {

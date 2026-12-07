@@ -36,11 +36,15 @@
 #ifdef CONFIG_STM32H7_ETH
 #  define HAL_ETH_MODULE_ENABLED
 #endif
-#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
+#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_QSPI_FLASH) || \
+    defined(CONFIG_STM32H7_JPEG)
 #  define HAL_MDMA_MODULE_ENABLED
 #endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
 #  define HAL_OSPI_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_QSPI_FLASH
+#  define HAL_QSPI_MODULE_ENABLED
 #endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  define HAL_LTDC_MODULE_ENABLED
@@ -50,6 +54,18 @@
 #endif
 #ifdef CONFIG_STM32H7_JPEG
 #  define HAL_JPEG_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_CRC
+#  define HAL_CRC_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_IWDG
+#  define HAL_IWDG_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_WWDG
+#  define HAL_WWDG_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_RTC
+#  define HAL_RTC_MODULE_ENABLED
 #endif
 #define HAL_RCC_MODULE_ENABLED
 #define HAL_GPIO_MODULE_ENABLED
@@ -104,11 +120,15 @@ extern uint32_t g_stm32h7_hse_hz;
 #  define USE_HAL_ETH_REGISTER_CALLBACKS 0U
 #  define ETH_MDIO_BUS_TIMEOUT           5U
 #endif
-#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
+#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_QSPI_FLASH) || \
+    defined(CONFIG_STM32H7_JPEG)
 #  define USE_HAL_MDMA_REGISTER_CALLBACKS 0U
 #endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
 #  define USE_HAL_OSPI_REGISTER_CALLBACKS 0U
+#endif
+#ifdef CONFIG_STM32H7_QSPI_FLASH
+#  define USE_HAL_QSPI_REGISTER_CALLBACKS 0U
 #endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  define USE_HAL_LTDC_REGISTER_CALLBACKS 0U
@@ -118,6 +138,12 @@ extern uint32_t g_stm32h7_hse_hz;
 #endif
 #ifdef CONFIG_STM32H7_JPEG
 #  define USE_HAL_JPEG_REGISTER_CALLBACKS 1U
+#endif
+#ifdef CONFIG_STM32H7_WWDG
+#  define USE_HAL_WWDG_REGISTER_CALLBACKS 0U
+#endif
+#ifdef CONFIG_STM32H7_RTC
+#  define USE_HAL_RTC_REGISTER_CALLBACKS 0U
 #endif
 
 #include <stm32h7xx_hal_flash.h>
@@ -136,7 +162,7 @@ extern uint32_t g_stm32h7_hse_hz;
 #  include <stm32h7xx_hal_pcd.h>
 #endif
 #if defined(CONFIG_STM32H7_FMC_SDRAM) || defined(CONFIG_STM32H7_OSPI_FLASH) || \
-    defined(CONFIG_STM32H7_JPEG)
+    defined(CONFIG_STM32H7_QSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
 #  include <stm32h7xx_hal_mdma.h>
 #endif
 #ifdef CONFIG_STM32H7_FMC_SDRAM
@@ -155,6 +181,9 @@ extern uint32_t g_stm32h7_hse_hz;
 #ifdef CONFIG_STM32H7_OSPI_FLASH
 #  include <stm32h7xx_hal_ospi.h>
 #endif
+#ifdef CONFIG_STM32H7_QSPI_FLASH
+#  include <stm32h7xx_hal_qspi.h>
+#endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  include <stm32h7xx_hal_ltdc.h>
 #endif
@@ -163,6 +192,18 @@ extern uint32_t g_stm32h7_hse_hz;
 #endif
 #ifdef CONFIG_STM32H7_JPEG
 #  include <stm32h7xx_hal_jpeg.h>
+#endif
+#ifdef CONFIG_STM32H7_CRC
+#  include <stm32h7xx_hal_crc.h>
+#endif
+#ifdef CONFIG_STM32H7_IWDG
+#  include <stm32h7xx_hal_iwdg.h>
+#endif
+#ifdef CONFIG_STM32H7_WWDG
+#  include <stm32h7xx_hal_wwdg.h>
+#endif
+#ifdef CONFIG_STM32H7_RTC
+#  include <stm32h7xx_hal_rtc.h>
 #endif
 
 #define assert_param(expr) ((void)0U)
