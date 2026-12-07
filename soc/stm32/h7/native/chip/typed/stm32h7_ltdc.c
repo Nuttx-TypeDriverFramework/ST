@@ -4,12 +4,17 @@
  * designs/display-overlay.md):
  *  - HAL-first dual-layer hardware overlay backend using official ST
  *    HAL_LTDC_Init(), HAL_LTDC_ConfigLayer_NoReload(),
- *    HAL_LTDC_SetPitch_NoReload(), HAL_LTDC_*ColorKeying_NoReload(),
- *    HAL_LTDC_DisableCLUT_NoReload(), HAL_LTDC_ProgramLineEvent(),
+ *    HAL_LTDC_ConfigColorKeying_NoReload(), HAL_LTDC_ProgramLineEvent(),
  *    HAL_LTDC_Reload(), and __HAL_LTDC_* / LL_RCC_PLL3* APIs.
- *  - Only two unavoidable silicon-level supplements remain:
- *    1. Masked CFBP byte-stride restore when stride_bytes % bpp != 0
- *       (ST HAL LTDC_SetConfig / SetPitch only express integer pixel pitch).
+ *  - Unavoidable RM0433 silicon-level supplements (SKILL.md §6):
+ *    1. Shadow-register non-RMW writes to LTDC_LxCR & LTDC_LxCFBLR: in STM32H7
+ *       LTDC silicon, writes to shadowed layer registers target the preload
+ *       shadow bank while reads return the CURRENTLY ACTIVE (previously
+ *       reloaded) bank. Calling RMW _NoReload helpers (SetPitch/Enable/Disable
+ *       ColorKeying/CLUT) after HAL_LTDC_ConfigLayer_NoReload() reads stale
+ *       active LEN=0/CFBLL=0 and wipes out newly staged LEN=1/CFBLL bits; all
+ *       post-config CFBLR stride overrides (including stride_bytes % bpp != 0)
+ *       and CR updates MUST therefore use full-register WRITE_REG() with 0 RMW.
  *    2. GPV->AXI_INI6_READ_QOS = 0x0Fu (no ST HAL/LL GPV wrapper; prevents
  *       dual-layer SDRAM FIFO underrun).
  *  - Two-phase all-or-nothing submit_layers(): validates every layer in the
@@ -179,8 +184,8 @@ static void ltdc_park_regs(stm32h7_ltdc_state *st)
 {
   __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
   __HAL_LTDC_DISABLE(&st->hltdc);
-  __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
-  __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+  WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_1)->CR, 0u);
+  WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_2)->CR, 0u);
   __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_ALL);
 }
 
@@ -508,12 +513,8 @@ static os_result ltdc_apply_layer_noreload(stm32h7_ltdc_state *st,
 
   if (layer->surface == NULL)
     {
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, hal_layer);
-      if (HAL_LTDC_DisableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK)
-        {
-          return LTDC_RES(OS_IO_ERROR);
-        }
-
+      /* RM0433 shadow-RMW rule: single non-RMW write clears LEN|COLKEN|CLUTEN */
+      WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CR, 0u);
       return OS_RESULT_OK;
     }
 
@@ -540,48 +541,40 @@ static os_result ltdc_apply_layer_noreload(stm32h7_ltdc_state *st,
       return LTDC_RES(OS_IO_ERROR);
     }
 
+  /* RM0433 shadow-RMW rule: reads from shadowed CFBLR return the active bank,
+   * not the value just staged by HAL_LTDC_ConfigLayer_NoReload(). Write the
+   * complete CFBP|CFBLL word in one non-RMW WRITE_REG when stride differs.
+   */
   active_bytes = (uint32_t)fb->width * resolved.bpp;
   if (fb->stride_bytes != active_bytes)
     {
-      if ((fb->stride_bytes % resolved.bpp) == 0u)
-        {
-          if (HAL_LTDC_SetPitch_NoReload(&st->hltdc,
-                                         fb->stride_bytes / resolved.bpp,
-                                         hal_layer) != HAL_OK)
-            {
-              return LTDC_RES(OS_IO_ERROR);
-            }
-        }
-      else
-        {
-          /* Unavoidable supplement #1: HAL_LTDC_SetPitch_NoReload takes pixel
-           * units and cannot express 64B-aligned RGB888 byte strides where
-           * stride_bytes % 3 != 0 (e.g., width=200 -> stride=640 B).
-           */
-          MODIFY_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CFBLR,
-                     LTDC_LxCFBLR_CFBP_Msk,
-                     (((uint32_t)fb->stride_bytes << LTDC_LxCFBLR_CFBP_Pos) &
-                      LTDC_LxCFBLR_CFBP_Msk));
-        }
+      uint32_t cfbll = active_bytes + 7u;
+
+      WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CFBLR,
+                (((uint32_t)fb->stride_bytes << LTDC_LxCFBLR_CFBP_Pos) &
+                 LTDC_LxCFBLR_CFBP_Msk) |
+                ((cfbll << LTDC_LxCFBLR_CFBLL_Pos) &
+                 LTDC_LxCFBLR_CFBLL_Msk));
     }
 
   if (layer->color_key_enable)
     {
-      if (HAL_LTDC_ConfigColorKeying_NoReload(&st->hltdc,
-                                              layer->color_key_rgb888 & 0x00FFFFFFu,
-                                              hal_layer) != HAL_OK ||
-          HAL_LTDC_EnableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK)
+      if (HAL_LTDC_ConfigColorKeying_NoReload(
+              &st->hltdc,
+              layer->color_key_rgb888 & 0x00FFFFFFu,
+              hal_layer) != HAL_OK)
         {
           return LTDC_RES(OS_IO_ERROR);
         }
     }
-  else
-    {
-      if (HAL_LTDC_DisableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK)
-        {
-          return LTDC_RES(OS_IO_ERROR);
-        }
-    }
+
+  /* RM0433 shadow-RMW rule: NEVER RMW LxCR via HAL_*ColorKeying_NoReload after
+   * ConfigLayer_NoReload() — reading active LxCR==0 would wipe out LEN=1!
+   * Write the complete LxCR (LEN | optional COLKEN, CLUTEN=0) atomically.
+   */
+  WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CR,
+            (uint32_t)LTDC_LxCR_LEN |
+            (layer->color_key_enable ? (uint32_t)LTDC_LxCR_COLKEN : 0u));
 
   return OS_RESULT_OK;
 }
@@ -675,8 +668,8 @@ static void stm32h7_ltdc_er_isr(os_irq_listener *listener)
       flags = spin_lock_irqsave(&st->lock);
       __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_TE);
       __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+      WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_1)->CR, 0u);
+      WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_2)->CR, 0u);
       __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc);
       __HAL_LTDC_DISABLE(&st->hltdc);
       __DSB();
@@ -757,8 +750,8 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
       __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
       __DSB();
       __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_ALL);
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+      WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_1)->CR, 0u);
+      WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_2)->CR, 0u);
       st->pending_layer_mask = 0u;
       st->stop_reload_done = false;
       if (HAL_LTDC_Reload(&st->hltdc, LTDC_RELOAD_VERTICAL_BLANKING) != HAL_OK)
@@ -814,8 +807,8 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
   __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
   if (!graceful_vbr)
     {
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+      WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_1)->CR, 0u);
+      WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_2)->CR, 0u);
       __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc);
     }
   __HAL_LTDC_DISABLE(&st->hltdc);
@@ -957,16 +950,10 @@ static os_result stm32h7_ltdc_start_scanout(
   __HAL_LTDC_DISABLE(&st->hltdc);
   __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
 
-  /* Clear cold/warm-restart residual state on all hardware layers */
+  /* Clear cold/warm-restart residual state on all hardware layers without RMW */
   for (hal_layer = LTDC_LAYER_1; hal_layer < MAX_LAYER; hal_layer++)
     {
-      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, hal_layer);
-      if (HAL_LTDC_DisableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK ||
-          HAL_LTDC_DisableCLUT_NoReload(&st->hltdc, hal_layer) != HAL_OK)
-        {
-          rc = LTDC_RES(OS_IO_ERROR);
-          goto err_clock_off;
-        }
+      WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CR, 0u);
     }
 
   /* Pass 2: Apply preloaded initial layers without reload */
