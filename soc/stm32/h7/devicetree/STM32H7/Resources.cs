@@ -125,8 +125,51 @@ public sealed class CRYPPeripheral : Peripheral
 }
 public sealed class DACPeripheral : Peripheral
 {
-    internal DACPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal DACPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        int irq = -1,
+        string irqMacro = "",
+        int ch1DmaRequest = -1,
+        string ch1DmaRequestMacro = "",
+        int ch2DmaRequest = -1,
+        string ch2DmaRequestMacro = "",
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        InterruptNumber = irq;
+        IrqMacro = irqMacro;
+        Ch1DmaRequest = ch1DmaRequest;
+        Ch1DmaRequestMacro = ch1DmaRequestMacro;
+        Ch2DmaRequest = ch2DmaRequest;
+        Ch2DmaRequestMacro = ch2DmaRequestMacro;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public int InterruptNumber { get; }
+    public string IrqMacro { get; }
+    public int Ch1DmaRequest { get; }
+    public string Ch1DmaRequestMacro { get; }
+    public int Ch2DmaRequest { get; }
+    public string Ch2DmaRequestMacro { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
 }
 public sealed class DBGMCUPeripheral : Peripheral
 {
@@ -298,8 +341,21 @@ public sealed class FDCANPeripheral : Peripheral
 }
 public sealed class FLASHPeripheral : Peripheral
 {
-    internal FLASHPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal FLASHPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "")
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
 }
 public sealed class FMACPeripheral : Peripheral
 {
@@ -687,8 +743,39 @@ public sealed class RCCPeripheral : Peripheral
 }
 public sealed class RNGPeripheral : Peripheral
 {
-    internal RNGPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal RNGPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0,
+        string periphClkMacro = "",
+        ulong periphClkVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+        PeriphClkMacro = periphClkMacro;
+        PeriphClkVal = periphClkVal;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
+    public string PeriphClkMacro { get; }
+    public ulong PeriphClkVal { get; }
 }
 public sealed class RTCPeripheral : Peripheral
 {
@@ -876,7 +963,13 @@ public sealed class TIMPeripheral : Peripheral
         string busGroupMacro = "",
         ulong busGroupVal = 0,
         string busPeriphMacro = "",
-        ulong busPeriphVal = 0)
+        ulong busPeriphVal = 0,
+        int updateIrq = -1,
+        string updateIrqMacro = "",
+        int? ccIrq = null,
+        string ccIrqMacro = "",
+        bool hasEncoder = false,
+        bool hasSlaveMode = false)
         : base(part, name, instanceMacro, source)
     {
         InstanceNumber = instanceNumber;
@@ -890,6 +983,12 @@ public sealed class TIMPeripheral : Peripheral
         BusGroupVal = busGroupVal;
         BusPeriphMacro = busPeriphMacro;
         BusPeriphVal = busPeriphVal;
+        UpdateIrq = updateIrq;
+        UpdateIrqMacro = updateIrqMacro;
+        CcIrq = ccIrq;
+        CcIrqMacro = ccIrqMacro;
+        HasEncoder = hasEncoder;
+        HasSlaveMode = hasSlaveMode;
     }
 
     public uint InstanceNumber { get; }
@@ -903,6 +1002,12 @@ public sealed class TIMPeripheral : Peripheral
     public ulong BusGroupVal { get; }
     public string BusPeriphMacro { get; }
     public ulong BusPeriphVal { get; }
+    public int UpdateIrq { get; }
+    public string UpdateIrqMacro { get; }
+    public int? CcIrq { get; }
+    public string CcIrqMacro { get; }
+    public bool HasEncoder { get; }
+    public bool HasSlaveMode { get; }
 }
 public sealed class USBPeripheral : Peripheral
 {

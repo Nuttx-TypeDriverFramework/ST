@@ -1388,6 +1388,12 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
                 ctx.Error(Source, "OSCFG_TOPOLOGY",
                     $"ADC stream '{Name}' trigger timer '{tim.Name}' ({tim.Instance.Name}_TRGO) has no {Part.LineProfile.LineName} ADC regular EXTSEL trigger route (supported: {supported}).");
             }
+
+            ctx.Claim(
+                new ResourceKey("tim-trgo", tim.Name),
+                Source,
+                Name,
+                "OSCFG_RESOURCE_CONFLICT");
         }
 
         int channelCount = Channels?.Count ?? 0;

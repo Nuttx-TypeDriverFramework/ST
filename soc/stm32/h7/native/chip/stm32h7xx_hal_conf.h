@@ -67,6 +67,17 @@
 #ifdef CONFIG_STM32H7_RTC
 #  define HAL_RTC_MODULE_ENABLED
 #endif
+#ifdef CONFIG_STM32H7_RNG
+#  define HAL_RNG_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_DAC
+#  define HAL_DAC_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_TIMER
+#  ifndef HAL_TIM_MODULE_ENABLED
+#    define HAL_TIM_MODULE_ENABLED
+#  endif
+#endif
 #define HAL_RCC_MODULE_ENABLED
 #define HAL_GPIO_MODULE_ENABLED
 #define HAL_CORTEX_MODULE_ENABLED
@@ -145,6 +156,17 @@ extern uint32_t g_stm32h7_hse_hz;
 #ifdef CONFIG_STM32H7_RTC
 #  define USE_HAL_RTC_REGISTER_CALLBACKS 0U
 #endif
+#ifdef CONFIG_STM32H7_RNG
+#  define USE_HAL_RNG_REGISTER_CALLBACKS 0U
+#endif
+#ifdef CONFIG_STM32H7_DAC
+#  define USE_HAL_DAC_REGISTER_CALLBACKS 0U
+#endif
+#ifdef CONFIG_STM32H7_TIMER
+#  ifndef USE_HAL_TIM_REGISTER_CALLBACKS
+#    define USE_HAL_TIM_REGISTER_CALLBACKS 0U
+#  endif
+#endif
 
 #include <stm32h7xx_hal_flash.h>
 #include <stm32h7xx_hal_pwr.h>
@@ -204,6 +226,15 @@ extern uint32_t g_stm32h7_hse_hz;
 #endif
 #ifdef CONFIG_STM32H7_RTC
 #  include <stm32h7xx_hal_rtc.h>
+#endif
+#ifdef CONFIG_STM32H7_RNG
+#  include <stm32h7xx_hal_rng.h>
+#endif
+#ifdef CONFIG_STM32H7_DAC
+#  include <stm32h7xx_hal_dac.h>
+#endif
+#ifdef CONFIG_STM32H7_TIMER
+#  include <stm32h7xx_hal_tim.h>
 #endif
 
 #define assert_param(expr) ((void)0U)

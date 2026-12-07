@@ -18,7 +18,11 @@ internal static class H723HalRoutes
         maxAdcKernelHz: 100_000_000u,
         maxFdcanKernelHz: 100_000_000u,
         maxFmcSdclkHz: 137_500_000u,
-        maxPll3WideVcoHz: 836_000_000UL);
+        maxPll3WideVcoHz: 836_000_000UL,
+        dac1TimTrgoTriggers: Stm32H7BaseRoutes.Merge(
+            Stm32H7BaseRoutes.CommonDac1TimTrgoTriggers,
+            ("TIM23", new DacTimTrgoTrigger("DAC_TRIGGER_T23_TRGO", 0x0000003AUL)),
+            ("TIM24", new DacTimTrgoTrigger("DAC_TRIGGER_T24_TRGO", 0x0000003EUL))));
 
     internal static readonly Stm32H7RouteTable Table = new()
     {
@@ -34,8 +38,8 @@ internal static class H723HalRoutes
         Usbs = Stm32H7BaseRoutes.CommonUsbs,
         Tims = Stm32H7BaseRoutes.Merge(
             Stm32H7BaseRoutes.CommonTims,
-            ("TIM23", new TimRoute(23u, 0x4000E000u, 4, 1, true, false, true, "STM32H7_LL_BUS_APB1_GRP2", 6UL, "LL_APB1_GRP2_PERIPH_TIM23", 0x01000000UL)),
-            ("TIM24", new TimRoute(24u, 0x4000E400u, 4, 1, true, false, true, "STM32H7_LL_BUS_APB1_GRP2", 6UL, "LL_APB1_GRP2_PERIPH_TIM24", 0x02000000UL))),
+            ("TIM23", new TimRoute(23u, 0x4000E000u, 4, 1, true, false, true, "STM32H7_LL_BUS_APB1_GRP2", 6UL, "LL_APB1_GRP2_PERIPH_TIM23", 0x01000000UL, 161, "TIM23_IRQn", null, "", true, true)),
+            ("TIM24", new TimRoute(24u, 0x4000E400u, 4, 1, true, false, true, "STM32H7_LL_BUS_APB1_GRP2", 6UL, "LL_APB1_GRP2_PERIPH_TIM24", 0x02000000UL, 162, "TIM24_IRQn", null, "", true, true))),
         Adcs = Stm32H7BaseRoutes.BuildAdcs(isAdc3V90: true, adc3MaxResBits: 12),
         Fdcans = Stm32H7BaseRoutes.Merge(
             Stm32H7BaseRoutes.CommonFdcans,

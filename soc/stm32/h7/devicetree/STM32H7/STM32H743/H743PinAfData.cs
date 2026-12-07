@@ -275,6 +275,14 @@ public static class H743PinAfData
             {
                 foreach (var s in exact) pinSigs.Add(s);
             }
+            if (pad == "PA4")
+            {
+                pinSigs.Add("DAC1_OUT1");
+            }
+            else if (pad == "PA5")
+            {
+                pinSigs.Add("DAC1_OUT2");
+            }
             result[i] = new ChipPinData(pad, string.Empty, 0, pinSigs.Order(StringComparer.Ordinal).ToArray());
         }
         return result;

@@ -1120,6 +1120,32 @@ uint32_t stm32h7_periph_clock_hz(uint64_t hal_periph_clk)
         }
     }
 
+  if (hal_periph_clk == RCC_PERIPHCLK_RNG)
+    {
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+      if (g_stm32h7_clock_config.rng_source == STM32H7_RNG_CLK_NONE)
+        {
+          return 0u;
+        }
+#endif
+      switch (__HAL_RCC_GET_RNG_SOURCE())
+        {
+          case RCC_RNGCLKSOURCE_HSI48:
+            return __HAL_RCC_GET_FLAG(RCC_FLAG_HSI48RDY) ?
+                   (uint32_t)HSI48_VALUE : 0u;
+          case RCC_RNGCLKSOURCE_PLL:
+            return hal_pll1_q_hz();
+          case RCC_RNGCLKSOURCE_LSE:
+            return __HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) ?
+                   (uint32_t)LSE_VALUE : 0u;
+          case RCC_RNGCLKSOURCE_LSI:
+            return __HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY) ?
+                   (uint32_t)LSI_VALUE : 0u;
+          default:
+            return 0u;
+        }
+    }
+
   if (hal_periph_clk == RCC_PERIPHCLK_FMC)
     {
       switch (__HAL_RCC_GET_FMC_SOURCE())

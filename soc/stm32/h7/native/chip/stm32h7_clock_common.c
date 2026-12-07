@@ -213,7 +213,8 @@ uint32_t stm32h7_variant_clock_init(const stm32h7_clock_config_t *cfg)
              (cfg->i2c4_source == STM32H7_I2C4_CLK_PLL3R) ||
              (cfg->adc_source == STM32H7_ADC_CLK_PLL3R) ||
              use_pll3r_direct;
-  use_hsi48 = (cfg->usb_source == STM32H7_USB_CLK_HSI48);
+  use_hsi48 = (cfg->usb_source == STM32H7_USB_CLK_HSI48) ||
+              (cfg->rng_source == STM32H7_RNG_CLK_HSI48);
   use_csi = (cfg->i2c1235_source == STM32H7_I2C1235_CLK_CSI) ||
             (cfg->i2c4_source == STM32H7_I2C4_CLK_CSI);
 
@@ -530,7 +531,28 @@ uint32_t stm32h7_variant_clock_init(const stm32h7_clock_config_t *cfg)
         clock_failed(CLOCK_STAGE_PERIPH_MUX);
     }
 
-  if (use_hsi48)
+  switch (cfg->rng_source)
+    {
+      case STM32H7_RNG_CLK_NONE:
+        break;
+      case STM32H7_RNG_CLK_HSI48:
+        g_periph_init.PeriphClockSelection |= RCC_PERIPHCLK_RNG;
+        g_periph_init.RngClockSelection = RCC_RNGCLKSOURCE_HSI48;
+        break;
+      case STM32H7_RNG_CLK_PLL1Q:
+        if (!use_pll1)
+          {
+            clock_failed(CLOCK_STAGE_PERIPH_MUX);
+          }
+
+        g_periph_init.PeriphClockSelection |= RCC_PERIPHCLK_RNG;
+        g_periph_init.RngClockSelection = RCC_RNGCLKSOURCE_PLL;
+        break;
+      default:
+        clock_failed(CLOCK_STAGE_PERIPH_MUX);
+    }
+
+  if (cfg->usb_source == STM32H7_USB_CLK_HSI48)
     {
       g_periph_init.PeriphClockSelection |= RCC_PERIPHCLK_USB;
       g_periph_init.UsbClockSelection = RCC_USBCLKSOURCE_HSI48;
@@ -598,7 +620,7 @@ uint32_t stm32h7_variant_clock_init(const stm32h7_clock_config_t *cfg)
       clock_failed(CLOCK_STAGE_PERIPH_MUX);
     }
 
-  if (use_hsi48 && cfg->usb_crs_sync)
+  if (cfg->usb_source == STM32H7_USB_CLK_HSI48 && cfg->usb_crs_sync)
     {
       RCC_CRSInitTypeDef crs;
 

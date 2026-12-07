@@ -99,6 +99,15 @@ internal readonly record struct RtcRoute(
     string BusGroupMacro, ulong BusGroupVal,
     string BusPeriphMacro, ulong BusPeriphVal);
 
+internal readonly record struct RngRoute(
+    uint RegisterBase, string RegisterBaseMacro,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal,
+    string PeriphClkMacro, ulong PeriphClkVal);
+
+internal readonly record struct FlashRoute(
+    uint RegisterBase, string RegisterBaseMacro);
+
 internal readonly record struct EthRoute(
     uint RegisterBase, int Irq, string IrqMacro, uint DmaMasterId,
     string BusGroupMacro, ulong BusGroupVal,
@@ -106,10 +115,20 @@ internal readonly record struct EthRoute(
     string TxBusPeriphMacro, ulong TxBusPeriphVal,
     string RxBusPeriphMacro, ulong RxBusPeriphVal);
 
+internal readonly record struct DacRoute(
+    uint RegisterBase, string RegisterBaseMacro,
+    int Irq, string IrqMacro,
+    int Ch1DmaRequest, string Ch1DmaRequestMacro,
+    int Ch2DmaRequest, string Ch2DmaRequestMacro,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
 internal readonly record struct TimRoute(
     uint Id, uint RegisterBase, byte MaxChannels, byte ApbBus, bool Is32Bit, bool HasBdtr, bool HasTrgo,
     string BusGroupMacro, ulong BusGroupVal,
-    string BusPeriphMacro, ulong BusPeriphVal);
+    string BusPeriphMacro, ulong BusPeriphVal,
+    int UpdateIrq, string UpdateIrqMacro, int? CcIrq, string CcIrqMacro,
+    bool HasEncoder, bool HasSlaveMode);
 
 internal readonly record struct AdcRoute(
     uint Id, uint RegisterBase, int Irq, string IrqMacro, int? DmaReq, string DmaReqMacro,
@@ -153,6 +172,9 @@ internal sealed class Stm32H7RouteTable
     public IwdgRoute Iwdg1 { get; init; } = Stm32H7BaseRoutes.CommonIwdg1;
     public WwdgRoute Wwdg1 { get; init; } = Stm32H7BaseRoutes.CommonWwdg1;
     public RtcRoute Rtc { get; init; } = Stm32H7BaseRoutes.CommonRtc;
+    public RngRoute Rng { get; init; } = Stm32H7BaseRoutes.CommonRng;
+    public DacRoute Dac1 { get; init; } = Stm32H7BaseRoutes.CommonDac1;
+    public FlashRoute Flash { get; init; } = Stm32H7BaseRoutes.CommonFlash;
     public int[][] DmaStreamIrqs { get; init; } = Stm32H7BaseRoutes.DmaStreamIrqs;
     public int[] BdmaChannelIrqs { get; init; } = Stm32H7BaseRoutes.BdmaChannelIrqs;
 }
@@ -272,25 +294,43 @@ internal static class Stm32H7BaseRoutes
         "STM32H7_LL_BUS_APB4_GRP1", 9UL,
         "LL_APB4_GRP1_PERIPH_RTCAPB", 0x00010000UL);
 
+    // RNG (D2 AHB2 @ 0x48021800 RNG_BASE, RCC_AHB2ENR_RNGEN = 0x40, RCC_PERIPHCLK_RNG = 0x00020000)
+    internal static readonly RngRoute CommonRng = new(
+        0x48021800u, "RNG_BASE",
+        "STM32H7_LL_BUS_AHB2_GRP1", 2UL,
+        "LL_AHB2_GRP1_PERIPH_RNG", 0x00000040UL,
+        "RCC_PERIPHCLK_RNG", 0x00020000UL);
+
+    // DAC1 (D2 APB1 @ 0x40007400 DAC1_BASE, TIM6_DAC_IRQn = 54, DMAMUX1 req 67/68, RCC_APB1LENR_DAC12EN = 0x20000000)
+    internal static readonly DacRoute CommonDac1 = new(
+        0x40007400u, "DAC1_BASE", 54, "TIM6_DAC_IRQn",
+        67, "DMA_REQUEST_DAC1_CH1", 68, "DMA_REQUEST_DAC1_CH2",
+        "STM32H7_LL_BUS_APB1_GRP1", 5UL,
+        "LL_APB1_GRP1_PERIPH_DAC12", 0x20000000UL);
+
+    // FLASH (D1 AHB3 @ 0x52002000 FLASH_R_BASE)
+    internal static readonly FlashRoute CommonFlash = new(
+        0x52002000u, "FLASH_R_BASE");
+
     internal static readonly IReadOnlyDictionary<string, TimRoute> CommonTims =
         new Dictionary<string, TimRoute>(StringComparer.Ordinal)
         {
             // APB2_GRP1 timers (Advanced + BDTR General-Purpose; TIM16/17 lack TRGO master mode)
-            ["TIM1"]  = new(1u,  0x40010000u, 4, 2, false, true,  true,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM1",  0x00000001UL),
-            ["TIM8"]  = new(8u,  0x40010400u, 4, 2, false, true,  true,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM8",  0x00000002UL),
-            ["TIM15"] = new(15u, 0x40014000u, 2, 2, false, true,  true,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM15", 0x00010000UL),
-            ["TIM16"] = new(16u, 0x40014400u, 1, 2, false, true,  false, "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM16", 0x00020000UL),
-            ["TIM17"] = new(17u, 0x40014800u, 1, 2, false, true,  false, "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM17", 0x00040000UL),
+            ["TIM1"]  = new(1u,  0x40010000u, 4, 2, false, true,  true,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM1",  0x00000001UL, 25,  "TIM1_UP_IRQn",             27,   "TIM1_CC_IRQn", true,  true),
+            ["TIM8"]  = new(8u,  0x40010400u, 4, 2, false, true,  true,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM8",  0x00000002UL, 44,  "TIM8_UP_TIM13_IRQn",       46,   "TIM8_CC_IRQn", true,  true),
+            ["TIM15"] = new(15u, 0x40014000u, 2, 2, false, true,  true,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM15", 0x00010000UL, 116, "TIM15_IRQn",               null, "",             false, true),
+            ["TIM16"] = new(16u, 0x40014400u, 1, 2, false, true,  false, "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM16", 0x00020000UL, 117, "TIM16_IRQn",               null, "",             false, false),
+            ["TIM17"] = new(17u, 0x40014800u, 1, 2, false, true,  false, "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_TIM17", 0x00040000UL, 118, "TIM17_IRQn",               null, "",             false, false),
             // APB1_GRP1 timers (32-bit + 16-bit General-Purpose + Basic; TIM13/14 lack TRGO master mode)
-            ["TIM2"]  = new(2u,  0x40000000u, 4, 1, true,  false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM2",  0x00000001UL),
-            ["TIM3"]  = new(3u,  0x40000400u, 4, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM3",  0x00000002UL),
-            ["TIM4"]  = new(4u,  0x40000800u, 4, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM4",  0x00000004UL),
-            ["TIM5"]  = new(5u,  0x40000C00u, 4, 1, true,  false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM5",  0x00000008UL),
-            ["TIM6"]  = new(6u,  0x40001000u, 0, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM6",  0x00000010UL),
-            ["TIM7"]  = new(7u,  0x40001400u, 0, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM7",  0x00000020UL),
-            ["TIM12"] = new(12u, 0x40001800u, 2, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM12", 0x00000040UL),
-            ["TIM13"] = new(13u, 0x40001C00u, 1, 1, false, false, false, "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM13", 0x00000080UL),
-            ["TIM14"] = new(14u, 0x40002000u, 1, 1, false, false, false, "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM14", 0x00000100UL),
+            ["TIM2"]  = new(2u,  0x40000000u, 4, 1, true,  false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM2",  0x00000001UL, 28,  "TIM2_IRQn",                null, "",             true,  true),
+            ["TIM3"]  = new(3u,  0x40000400u, 4, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM3",  0x00000002UL, 29,  "TIM3_IRQn",                null, "",             true,  true),
+            ["TIM4"]  = new(4u,  0x40000800u, 4, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM4",  0x00000004UL, 30,  "TIM4_IRQn",                null, "",             true,  true),
+            ["TIM5"]  = new(5u,  0x40000C00u, 4, 1, true,  false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM5",  0x00000008UL, 50,  "TIM5_IRQn",                null, "",             true,  true),
+            ["TIM6"]  = new(6u,  0x40001000u, 0, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM6",  0x00000010UL, 54,  "TIM6_DAC_IRQn",            null, "",             false, false),
+            ["TIM7"]  = new(7u,  0x40001400u, 0, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM7",  0x00000020UL, 55,  "TIM7_IRQn",                null, "",             false, false),
+            ["TIM12"] = new(12u, 0x40001800u, 2, 1, false, false, true,  "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM12", 0x00000040UL, 43,  "TIM8_BRK_TIM12_IRQn",      null, "",             false, true),
+            ["TIM13"] = new(13u, 0x40001C00u, 1, 1, false, false, false, "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM13", 0x00000080UL, 44,  "TIM8_UP_TIM13_IRQn",       null, "",             false, false),
+            ["TIM14"] = new(14u, 0x40002000u, 1, 1, false, false, false, "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_TIM14", 0x00000100UL, 45,  "TIM8_TRG_COM_TIM14_IRQn",  null, "",             false, false),
         }.AsReadOnly();
 
     internal static readonly IReadOnlyDictionary<string, AdcRoute> CommonAdc12 =
@@ -325,6 +365,19 @@ internal static class Stm32H7BaseRoutes
             ["TIM6"]  = new("ADC_EXTERNALTRIG_T6_TRGO",  0x000005A0UL),
             ["TIM8"]  = new("ADC_EXTERNALTRIG_T8_TRGO",  0x000004E0UL),
             ["TIM15"] = new("ADC_EXTERNALTRIG_T15_TRGO", 0x000005C0UL),
+        }.AsReadOnly();
+
+    internal static readonly IReadOnlyDictionary<string, DacTimTrgoTrigger> CommonDac1TimTrgoTriggers =
+        new Dictionary<string, DacTimTrgoTrigger>(StringComparer.Ordinal)
+        {
+            ["TIM1"]  = new("DAC_TRIGGER_T1_TRGO",  0x00000006UL),
+            ["TIM2"]  = new("DAC_TRIGGER_T2_TRGO",  0x0000000AUL),
+            ["TIM4"]  = new("DAC_TRIGGER_T4_TRGO",  0x0000000EUL),
+            ["TIM5"]  = new("DAC_TRIGGER_T5_TRGO",  0x00000012UL),
+            ["TIM6"]  = new("DAC_TRIGGER_T6_TRGO",  0x00000016UL),
+            ["TIM7"]  = new("DAC_TRIGGER_T7_TRGO",  0x0000001AUL),
+            ["TIM8"]  = new("DAC_TRIGGER_T8_TRGO",  0x0000001EUL),
+            ["TIM15"] = new("DAC_TRIGGER_T15_TRGO", 0x00000022UL),
         }.AsReadOnly();
 
     internal static readonly int[][] DmaStreamIrqs =

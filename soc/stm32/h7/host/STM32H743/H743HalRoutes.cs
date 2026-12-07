@@ -13,7 +13,9 @@ internal static class H743HalRoutes
         maxFdcanKernelHz: 100_000_000u,
         maxFmcSdclkHz: 100_000_000u,
         maxPll3WideVcoHz: 960_000_000UL,
-        hasQuadspi: true);
+        hasQuadspi: true,
+        flashBankCount: 2,
+        dac1TimTrgoTriggers: Stm32H7BaseRoutes.CommonDac1TimTrgoTriggers);
 
     internal static readonly Stm32H7RouteTable Table = new()
     {

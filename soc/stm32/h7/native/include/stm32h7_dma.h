@@ -51,6 +51,18 @@ os_result stm32h7_dma_start_circular_rx_u16(const os_dma_token *token,
                                             uint32_t count_u16,
                                             stm32h7_dma_listener *listener);
 
+os_result stm32h7_dma_start_circular_tx_u16(const os_dma_token *token,
+                                            uintptr_t periph_addr,
+                                            uintptr_t mem_bus_addr,
+                                            uint32_t count_u16,
+                                            stm32h7_dma_listener *listener);
+
+os_result stm32h7_dma_start_circular_tx_u32(const os_dma_token *token,
+                                            uintptr_t periph_addr,
+                                            uintptr_t mem_bus_addr,
+                                            uint32_t count_u32,
+                                            stm32h7_dma_listener *listener);
+
 os_result stm32h7_dma_start_oneshot(const os_dma_token *token,
                                     bool mem_to_periph,
                                     bool mem_inc,
@@ -65,6 +77,14 @@ os_result stm32h7_dma_start_oneshot_u16(const os_dma_token *token,
                                         uintptr_t periph_addr,
                                         uintptr_t mem_bus_addr,
                                         uint32_t count_u16,
+                                        stm32h7_dma_listener *listener);
+
+os_result stm32h7_dma_start_oneshot_u32(const os_dma_token *token,
+                                        bool mem_to_periph,
+                                        bool mem_inc,
+                                        uintptr_t periph_addr,
+                                        uintptr_t mem_bus_addr,
+                                        uint32_t count_u32,
                                         stm32h7_dma_listener *listener);
 
 uint32_t stm32h7_dma_stop_sync(const os_dma_token *token,

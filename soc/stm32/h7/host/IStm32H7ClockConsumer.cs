@@ -13,6 +13,7 @@ public sealed class Stm32H7FirmwareClockContext
     public UartClockSource Usart16910Mux { get; }
     public UartClockSource Usart234578Mux { get; }
     public UartClockSource Lpuart1Mux { get; }
+    public RngClockSource EffectiveRngSource { get; }
     public IReadOnlyList<IDeviceNode> AllFirmwareDevices { get; }
 
     public Stm32H7FirmwareClockContext(
@@ -21,7 +22,8 @@ public sealed class Stm32H7FirmwareClockContext
         UartClockSource usart16910Mux,
         UartClockSource usart234578Mux,
         UartClockSource lpuart1Mux,
-        IReadOnlyList<IDeviceNode> allFirmwareDevices)
+        IReadOnlyList<IDeviceNode> allFirmwareDevices,
+        RngClockSource effectiveRngSource = RngClockSource.None)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(allFirmwareDevices);
@@ -31,6 +33,7 @@ public sealed class Stm32H7FirmwareClockContext
         Usart16910Mux = usart16910Mux;
         Usart234578Mux = usart234578Mux;
         Lpuart1Mux = lpuart1Mux;
+        EffectiveRngSource = effectiveRngSource;
         AllFirmwareDevices = allFirmwareDevices;
     }
 }
@@ -79,6 +82,9 @@ internal static class Stm32H7AlsoSupportClockRegistry
             [Adc.DriverRef.ConfigSymbol] = Adc.ValidateAlsoSupportClock,
             [AdcStream.DriverRef.ConfigSymbol] = AdcStream.ValidateAlsoSupportClock,
             [Fdcan.DriverRef.ConfigSymbol] = Fdcan.ValidateAlsoSupportClock,
+            [Rng.DriverRef.ConfigSymbol] = Rng.ValidateAlsoSupportClock,
+            [Dac.DriverRef.ConfigSymbol] = Dac.ValidateAlsoSupportClock,
+            [Timer.DriverRef.ConfigSymbol] = Timer.ValidateAlsoSupportClock,
         };
 
     public static void Validate(

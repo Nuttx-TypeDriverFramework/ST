@@ -1,5 +1,6 @@
 using System.Globalization;
 using CSConfig.Hardware;
+using CSConfig.NuttX.Families;
 using ST.STM32.STM32H7.Host;
 
 namespace ST.STM32.STM32H7;
@@ -59,7 +60,10 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
 
     public ulong SystemClockHz => HasZeroDivider() ? 0UL : CpuHz;
 
-    public CValue Config => BuildClockStruct(ResolveMuxFlags(devices: [], enforceConsistency: false), pll3Override: null);
+    public CValue Config => BuildClockStruct(
+        ResolveMuxFlags(devices: [], enforceConsistency: false),
+        pll3Override: null,
+        EffectiveRngSource(rngEnabled: false));
 
     public bool TrySolvePll3ForPixelClocks(
         IReadOnlyList<Stm32H7PixelClockConstraint> constraints,
@@ -114,14 +118,34 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         return solution;
     }
 
-    public CObjectDecl? BuildFirmwareObject(IReadOnlyList<IDeviceNode> firmwareDevices) =>
-        BuildFirmwareObjectCore(firmwareDevices, applyPixelClockSolution: false);
+    private static bool HasRngAlsoSupport(IReadOnlyList<DriverSupport>? alsoSupport) =>
+        alsoSupport is not null &&
+        alsoSupport.Any(s => RngFamily.IsRngFamily(s.Driver.Family));
 
-    internal CObjectDecl? BuildFirmwareObjectAndApply(IReadOnlyList<IDeviceNode> firmwareDevices) =>
-        BuildFirmwareObjectCore(firmwareDevices, applyPixelClockSolution: true);
+    private RngClockSource ResolveEffectiveRngSource(
+        IReadOnlyList<IDeviceNode> devices,
+        IReadOnlyList<DriverSupport>? alsoSupport)
+    {
+        bool rngEnabled = devices.Any(d => d is IRngNode) || HasRngAlsoSupport(alsoSupport);
+        return EffectiveRngSource(rngEnabled);
+    }
+
+    public CObjectDecl? BuildFirmwareObject(IReadOnlyList<IDeviceNode> firmwareDevices) =>
+        BuildFirmwareObjectCore(firmwareDevices, alsoSupport: null, applyPixelClockSolution: false);
+
+    public CObjectDecl? BuildFirmwareObject(
+        IReadOnlyList<IDeviceNode> firmwareDevices,
+        IReadOnlyList<DriverSupport>? alsoSupport) =>
+        BuildFirmwareObjectCore(firmwareDevices, alsoSupport, applyPixelClockSolution: false);
+
+    internal CObjectDecl? BuildFirmwareObjectAndApply(
+        IReadOnlyList<IDeviceNode> firmwareDevices,
+        IReadOnlyList<DriverSupport>? alsoSupport = null) =>
+        BuildFirmwareObjectCore(firmwareDevices, alsoSupport, applyPixelClockSolution: true);
 
     private CObjectDecl? BuildFirmwareObjectCore(
         IReadOnlyList<IDeviceNode> firmwareDevices,
+        IReadOnlyList<DriverSupport>? alsoSupport,
         bool applyPixelClockSolution)
     {
         ArgumentNullException.ThrowIfNull(firmwareDevices);
@@ -130,6 +154,9 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
 
         Validate();
         uint muxFlags = ResolveMuxFlags(firmwareDevices, enforceConsistency: true);
+        RngClockSource effectiveRngSource = ResolveEffectiveRngSource(firmwareDevices, alsoSupport);
+        if (effectiveRngSource != RngClockSource.None)
+            ValidateRngClockConstraints(effectiveRngSource);
 
         Stm32H7Pll3Solution? solvedPll3 = null;
         var pixelConsumers = firmwareDevices
@@ -151,7 +178,7 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
             }
         }
 
-        return new CObjectDecl("g_stm32h7_clock_config", BuildClockStruct(muxFlags, solvedPll3));
+        return new CObjectDecl("g_stm32h7_clock_config", BuildClockStruct(muxFlags, solvedPll3, effectiveRngSource));
     }
 
     internal void ValidateCompatibleFirmwareDevices(
@@ -164,13 +191,15 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
 
         bool zeroDiv = HasZeroDivider();
         var (usart16910Mux, usart234578Mux, lpuart1Mux) = ResolveEffectiveMuxes(mainDevices, enforceConsistency: true);
+        RngClockSource effectiveRngSource = ResolveEffectiveRngSource(allFirmwareDevices, alsoSupport);
         var fwClock = new Stm32H7FirmwareClockContext(
             this,
             zeroDiv,
             usart16910Mux,
             usart234578Mux,
             lpuart1Mux,
-            allFirmwareDevices);
+            allFirmwareDevices,
+            effectiveRngSource);
 
         var ctx = new ValidationContext();
         foreach (var consumer in allFirmwareDevices.OfType<IStm32H7ClockConsumer>())
@@ -207,7 +236,8 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
     internal void ValidateDerivedDevices(
         IReadOnlyList<IDeviceNode> mainDevices,
         IReadOnlyList<IDeviceNode> derivedDevices,
-        ValidationContext ctx)
+        ValidationContext ctx,
+        IReadOnlyList<DriverSupport>? alsoSupport = null)
     {
         ArgumentNullException.ThrowIfNull(mainDevices);
         ArgumentNullException.ThrowIfNull(derivedDevices);
@@ -215,13 +245,15 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
 
         bool zeroDiv = HasZeroDivider();
         var (usart16910Mux, usart234578Mux, lpuart1Mux) = ResolveEffectiveMuxes(mainDevices, enforceConsistency: false);
+        RngClockSource effectiveRngSource = ResolveEffectiveRngSource(mainDevices, alsoSupport);
         var fwClock = new Stm32H7FirmwareClockContext(
             this,
             zeroDiv,
             usart16910Mux,
             usart234578Mux,
             lpuart1Mux,
-            mainDevices);
+            mainDevices,
+            effectiveRngSource);
 
         foreach (var consumer in derivedDevices.OfType<IStm32H7ClockConsumer>())
         {
@@ -344,7 +376,10 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         }
     }
 
-    private CStruct BuildClockStruct(uint muxFlags, Stm32H7Pll3Solution? pll3Override)
+    private CStruct BuildClockStruct(
+        uint muxFlags,
+        Stm32H7Pll3Solution? pll3Override,
+        RngClockSource rngSource)
     {
         bool zeroDivider = HasZeroDivider();
         uint cpuHz = 0u;
@@ -373,6 +408,7 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         I2c4ClockSource i2c4Src = Enum.IsDefined(I2c4Source) ? I2c4Source : I2c4ClockSource.D3Pclk1;
         AdcClockSource adcSrc = Enum.IsDefined(AdcSource) ? AdcSource : AdcClockSource.None;
         FdcanClockSource fdcanSrc = Enum.IsDefined(FdcanSource) ? FdcanSource : FdcanClockSource.None;
+        RngClockSource rngSrc = Enum.IsDefined(rngSource) ? rngSource : RngClockSource.None;
         bool usbCrsSync = UsbCrsSync;
         CIdent pllSrcIdent = new("RCC_PLLSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
         CIdent sysSrcIdent = new("RCC_SYSCLKSOURCE_HSI", HalRccHeader, 0UL, CIntKind.U32);
@@ -472,6 +508,13 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
             _ => new CIdent("STM32H7_FDCAN_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
         };
 
+        CIdent rngSrcVal = rngSrc switch
+        {
+            RngClockSource.Hsi48 => new CIdent("STM32H7_RNG_CLK_HSI48", VariantHeader, 1UL, CIntKind.U32),
+            RngClockSource.Pll1Q => new CIdent("STM32H7_RNG_CLK_PLL1Q", VariantHeader, 2UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_RNG_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
+        };
+
         CValue muxVal = muxFlags switch
         {
             0u => new CIdent("STM32H7_CLOCK_MUX_NONE", VariantHeader, 0UL, CIntKind.U32),
@@ -523,6 +566,7 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
                 new CField("i2c4_source", i2c4SrcVal),
                 new CField("adc_source", adcSrcVal),
                 new CField("fdcan_source", fdcanSrcVal),
+                new CField("rng_source", rngSrcVal),
                 new CField("vos_scale", vosIdent),
                 new CField("mux_flags", muxVal),
                 new CField("usb_crs_sync", new CBool(usbCrsSync)),

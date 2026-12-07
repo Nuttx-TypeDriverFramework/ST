@@ -1,5 +1,7 @@
 namespace ST.STM32.STM32H7;
 
+public enum RngClockSource { None = 0, Hsi48 = 1, Pll1Q = 2 }
+
 public abstract partial class Stm32H7ClockPlan
 {
     protected string CallerFile { get; }
@@ -19,6 +21,7 @@ public abstract partial class Stm32H7ClockPlan
     public const uint UsbDeviceMaxHz = 48_120_000;  // 48 MHz + 0.25%
     public const uint UsbHostMinHz = 47_976_000;    // 48 MHz - 500 ppm
     public const uint UsbHostMaxHz = 48_024_000;    // 48 MHz + 500 ppm
+    public const uint MaxRngKernelHz = 48_000_000;  // RM0433 §34.3.2 & RM0468 §35.3.2 (CLKDIV=/1)
 
     public virtual Stm32H7LineProfile? LineProfile => null;
     public virtual uint MaxAdcKernelHz => LineProfile?.MaxAdcKernelHz ?? 100_000_000u;
@@ -61,6 +64,7 @@ public abstract partial class Stm32H7ClockPlan
     public I2c4ClockSource I2c4Source { get; init; } = I2c4ClockSource.D3Pclk1;
     public AdcClockSource AdcSource { get; init; } = AdcClockSource.None;
     public FdcanClockSource FdcanSource { get; init; } = FdcanClockSource.None;
+    public RngClockSource? RngSource { get; init; }
     public bool HasLseCrystal { get; init; }
     public bool UsbHostClockRequired { get; init; }
 
@@ -200,6 +204,16 @@ public abstract partial class Stm32H7ClockPlan
         _ => 0u
     };
 
+    public RngClockSource EffectiveRngSource(bool rngEnabled) =>
+        RngSource ?? (rngEnabled ? RngClockSource.Hsi48 : RngClockSource.None);
+
+    public uint RngKernelHz(RngClockSource source) => source switch
+    {
+        RngClockSource.Hsi48 => Hsi48Hz,
+        RngClockSource.Pll1Q => Pll1QHz,
+        _ => 0u
+    };
+
     // Sub-series silicon limits & HAL descriptors overridden by H723ClockPlan / H743ClockPlan
     protected virtual string ChipFamilyTag => "STM32H7";
     protected virtual uint MaxCpuHz => 550_000_000u;
@@ -229,7 +243,8 @@ public abstract partial class Stm32H7ClockPlan
             !Enum.IsDefined(SdmmcSource) || !Enum.IsDefined(UsbSource) ||
             !Enum.IsDefined(FmcSource) || !Enum.IsDefined(I2c1235Source) ||
             !Enum.IsDefined(I2c4Source) || !Enum.IsDefined(AdcSource) ||
-            !Enum.IsDefined(FdcanSource))
+            !Enum.IsDefined(FdcanSource) ||
+            (RngSource is { } rawRng && !Enum.IsDefined(rawRng)))
             throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: invalid {ChipFamilyTag} clock source enum");
 
         ValidateVariantSources();
@@ -381,6 +396,8 @@ public abstract partial class Stm32H7ClockPlan
         if (!CoreDivider(CpuDivider) || !CoreDivider(AhbDivider) || SystemHz % CpuDivider != 0 ||
             CpuHz % AhbDivider != 0 || CpuHz > MaxCpuHz || HclkHz > MaxHclkHz)
             throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: invalid {ChipFamilyTag} CPU or AHB frequency/divider");
+        if (RngSource is { } explicitRng && explicitRng != RngClockSource.None)
+            ValidateRngClockConstraints(explicitRng);
         foreach (var divider in new[] { Apb1Divider, Apb2Divider, Apb3Divider, Apb4Divider })
             if (divider is not (1 or 2 or 4 or 8 or 16) || HclkHz % divider != 0 ||
                 HclkHz / divider > MaxApbHz)
@@ -485,6 +502,53 @@ public abstract partial class Stm32H7ClockPlan
 
     public virtual uint FdcanKernelHz(FDCANPeripheral instance) =>
         throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} FDCAN kernel clock for {instance.Name}");
+
+    public virtual uint RngKernelHz(RNGPeripheral instance)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        return instance.Name switch
+        {
+            "RNG" => RngKernelHz(EffectiveRngSource(rngEnabled: true)),
+            _ => throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: unsupported {ChipFamilyTag} RNG kernel clock for {instance.Name}")
+        };
+    }
+
+    public void ValidateRngClockConstraints(RngClockSource source)
+    {
+        if (!Enum.IsDefined(source))
+            throw new InvalidDataException($"OSCFG_CLOCK_CONFLICT: invalid {ChipFamilyTag} RNG clock source enum");
+
+        switch (source)
+        {
+            case RngClockSource.None:
+                return;
+
+            case RngClockSource.Hsi48:
+                if (16UL * HclkHz < Hsi48Hz)
+                    throw new InvalidDataException(
+                        $"OSCFG_CLOCK_CONFLICT: RngSource=Hsi48 ({Hsi48Hz} Hz) requires 16 * HclkHz >= 48 MHz (HclkHz={HclkHz} Hz)");
+                if (32UL * Hsi48Hz <= HclkHz)
+                    throw new InvalidDataException(
+                        $"OSCFG_CLOCK_CONFLICT: RngSource=Hsi48 ({Hsi48Hz} Hz) violates CED ratio 32 * f_RNG > HclkHz ({HclkHz} Hz)");
+                return;
+
+            case RngClockSource.Pll1Q:
+                if (SystemSource != SystemClockSource.Pll1P || EffectivePll1Q == 0u || Pll1QHz == 0u)
+                    throw new InvalidDataException(
+                        "OSCFG_CLOCK_CONFLICT: RngSource=Pll1Q requires SystemSource=Pll1P and active PLL1Q");
+                ulong ceilPll1QHz = (VcoHz + EffectivePll1Q - 1UL) / EffectivePll1Q;
+                if (ceilPll1QHz > MaxRngKernelHz)
+                    throw new InvalidDataException(
+                        $"OSCFG_CLOCK_CONFLICT: RngSource=Pll1Q ({Pll1QHz} Hz, ceil {ceilPll1QHz} Hz) exceeds {MaxRngKernelHz / 1_000_000u} MHz RNG kernel clock ceiling");
+                if (16UL * HclkHz < ceilPll1QHz)
+                    throw new InvalidDataException(
+                        $"OSCFG_CLOCK_CONFLICT: RngSource=Pll1Q ({Pll1QHz} Hz) requires 16 * HclkHz >= f_RNG (HclkHz={HclkHz} Hz)");
+                if (32UL * Pll1QHz <= HclkHz)
+                    throw new InvalidDataException(
+                        $"OSCFG_CLOCK_CONFLICT: RngSource=Pll1Q ({Pll1QHz} Hz) violates CED ratio 32 * f_RNG > HclkHz ({HclkHz} Hz)");
+                return;
+        }
+    }
 
     public static bool IsUsbClockInRange(ulong vcoHz, uint divider, bool hostMode)
     {

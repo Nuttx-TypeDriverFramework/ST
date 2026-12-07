@@ -128,6 +128,13 @@ typedef enum stm32h7_fdcan_clock_source
   STM32H7_FDCAN_CLK_PLL2Q = 3u
 } stm32h7_fdcan_clock_source;
 
+typedef enum stm32h7_rng_clock_source
+{
+  STM32H7_RNG_CLK_NONE  = 0u,
+  STM32H7_RNG_CLK_HSI48 = 1u,
+  STM32H7_RNG_CLK_PLL1Q = 2u
+} stm32h7_rng_clock_source;
+
 typedef enum stm32h7_supply_mode
 {
   STM32H7_SUPPLY_LDO             = 0u,
@@ -185,6 +192,7 @@ typedef struct stm32h7_clock_config_t
   uint32_t i2c4_source;
   uint32_t adc_source;
   uint32_t fdcan_source;
+  uint32_t rng_source;
   uint32_t vos_scale;
   uint32_t mux_flags;
   bool     usb_crs_sync;

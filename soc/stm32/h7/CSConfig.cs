@@ -27,6 +27,10 @@ internal sealed class Stm32H7DriversMenu : Menu
     public Config<bool> Stm32h7Iwdg { get; private set; } = null!;
     public Config<bool> Stm32h7Wwdg { get; private set; } = null!;
     public Config<bool> Stm32h7Crc { get; private set; } = null!;
+    public Config<bool> Stm32h7Rng { get; private set; } = null!;
+    public Config<bool> Stm32h7Dac { get; private set; } = null!;
+    public Config<bool> Stm32h7Timer { get; private set; } = null!;
+    public Config<bool> Stm32h7InternalFlash { get; private set; } = null!;
     public Config<bool> Stm32h7UartDebug { get; private set; } = null!;
     public Config<bool> Stm32h7SpiDebug { get; private set; } = null!;
     public Config<bool> Stm32h7SdmmcDebug { get; private set; } = null!;
@@ -103,6 +107,18 @@ internal sealed class Stm32H7DriversMenu : Menu
                 .Default(false);
 
             Stm32h7Crc = this.Config<bool>("STM32H7_CRC")
+                .Default(false);
+
+            Stm32h7Rng = this.Config<bool>("STM32H7_RNG")
+                .Default(false);
+
+            Stm32h7Dac = this.Config<bool>("STM32H7_DAC")
+                .Default(false);
+
+            Stm32h7Timer = this.Config<bool>("STM32H7_TIMER")
+                .Default(false);
+
+            Stm32h7InternalFlash = this.Config<bool>("STM32H7_INTERNAL_FLASH")
                 .Default(false);
 
             if (Stm32h7Uart.Value)

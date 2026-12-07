@@ -622,5 +622,5 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        MtdFamily.Support(DriverRef, maxDevices, file, member);
+        MtdFamily.Support(DriverRef, maxDevices, file: file, member: member);
 }

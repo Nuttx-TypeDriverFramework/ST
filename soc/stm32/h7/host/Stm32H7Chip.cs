@@ -95,6 +95,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
     public void CompileBoardDevices(IPlatform platform, ValidationContext ctx)
     {
         Fdcan.CompileSharedMessageRam(platform, ctx);
+        InternalFlash.CompilePartitions(platform, ctx);
     }
 
     public void ValidateDerivedDevices(
@@ -108,7 +109,11 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
 
         if (mainPlatform.Clock is Stm32H7ClockPlan clkPlan)
         {
-            clkPlan.ValidateDerivedDevices(mainPlatform.Devices, derivedDevices, ctx);
+            clkPlan.ValidateDerivedDevices(
+                mainPlatform.Devices,
+                derivedDevices,
+                ctx,
+                mainPlatform.Firmware.AlsoSupport);
         }
     }
 
@@ -126,12 +131,16 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
                 mainPlatform.Devices,
                 firmwareDevices,
                 mainPlatform.Firmware.AlsoSupport);
-            if (clkPlan.BuildFirmwareObjectAndApply(firmwareDevices) is { } clkObj)
+            if (clkPlan.BuildFirmwareObjectAndApply(
+                    firmwareDevices,
+                    mainPlatform.Firmware.AlsoSupport) is { } clkObj)
             {
                 objects.Add(clkObj);
             }
         }
-        else if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)
+        else if (mainPlatform.Clock.BuildFirmwareObject(
+                     firmwareDevices,
+                     mainPlatform.Firmware.AlsoSupport) is { } clkObj)
         {
             objects.Add(clkObj);
         }

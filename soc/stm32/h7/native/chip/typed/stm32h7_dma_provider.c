@@ -508,20 +508,81 @@ static os_result dma_release(const os_dma_token *token)
 OS_DMA_PROVIDER(stm32h7_dma, struct stm32h7_dma_route_hw_config,
                 dma_reserve, dma_release);
 
-static os_result dma_start_circular_rx_width(const os_dma_token *token,
-                                             uintptr_t periph_addr,
-                                             uintptr_t mem_bus_addr,
-                                             uint32_t length,
-                                             bool is_u16,
-                                             stm32h7_dma_listener *listener)
+static inline uint32_t dma_ll_periph_size(uint8_t width_bytes)
+{
+  if (width_bytes == 4u)
+    {
+      return LL_DMA_PDATAALIGN_WORD;
+    }
+
+  return (width_bytes == 2u) ? LL_DMA_PDATAALIGN_HALFWORD :
+                               LL_DMA_PDATAALIGN_BYTE;
+}
+
+static inline uint32_t dma_ll_mem_size(uint8_t width_bytes)
+{
+  if (width_bytes == 4u)
+    {
+      return LL_DMA_MDATAALIGN_WORD;
+    }
+
+  return (width_bytes == 2u) ? LL_DMA_MDATAALIGN_HALFWORD :
+                               LL_DMA_MDATAALIGN_BYTE;
+}
+
+static inline uint32_t bdma_ll_periph_size(uint8_t width_bytes)
+{
+  if (width_bytes == 4u)
+    {
+      return LL_BDMA_PDATAALIGN_WORD;
+    }
+
+  return (width_bytes == 2u) ? LL_BDMA_PDATAALIGN_HALFWORD :
+                               LL_BDMA_PDATAALIGN_BYTE;
+}
+
+static inline uint32_t bdma_ll_mem_size(uint8_t width_bytes)
+{
+  if (width_bytes == 4u)
+    {
+      return LL_BDMA_MDATAALIGN_WORD;
+    }
+
+  return (width_bytes == 2u) ? LL_BDMA_MDATAALIGN_HALFWORD :
+                               LL_BDMA_MDATAALIGN_BYTE;
+}
+
+static inline bool dma_addrs_aligned(uintptr_t periph_addr,
+                                     uintptr_t mem_bus_addr,
+                                     uint8_t width_bytes)
+{
+  uintptr_t mask = (uintptr_t)(width_bytes - 1u);
+  return ((periph_addr & mask) == 0u) && ((mem_bus_addr & mask) == 0u);
+}
+
+static os_result dma_start_circular_width(const os_dma_token *token,
+                                          bool mem_to_periph,
+                                          uintptr_t periph_addr,
+                                          uintptr_t mem_bus_addr,
+                                          uint32_t length,
+                                          uint8_t width_bytes,
+                                          stm32h7_dma_listener *listener)
 {
   stm32h7_dma_channel *ch = resolve_token_channel(token);
   const stm32h7_dma_route_hw_config *hw;
+  uint32_t src_addr;
+  uint32_t dst_addr;
   irqstate_t flags;
 
-  if (ch == NULL || length == 0u || length > UINT16_MAX)
+  if (ch == NULL || length == 0u || length > UINT16_MAX ||
+      (width_bytes != 1u && width_bytes != 2u && width_bytes != 4u))
     {
       return DMA_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  if (!dma_addrs_aligned(periph_addr, mem_bus_addr, width_bytes))
+    {
+      return DMA_RESULT(OS_ALIGNMENT_ERROR);
     }
 
   flags = spin_lock_irqsave(&g_dma_state.lock);
@@ -535,45 +596,42 @@ static os_result dma_start_circular_rx_width(const os_dma_token *token,
       return DMA_RESULT(OS_BUSY);
     }
 
+  src_addr = mem_to_periph ? (uint32_t)mem_bus_addr : (uint32_t)periph_addr;
+  dst_addr = mem_to_periph ? (uint32_t)periph_addr : (uint32_t)mem_bus_addr;
+
   disable_all_stream_irqs(&ch->hal, hw->is_bdma);
   clear_all_stream_flags(&ch->hal, hw->is_bdma);
 
   if (hw->is_bdma)
     {
       BDMA_TypeDef *bdma = (BDMA_TypeDef *)hw->controller_base;
-      LL_BDMA_SetDataTransferDirection(bdma, hw->stream_number,
-                                       LL_BDMA_DIRECTION_PERIPH_TO_MEMORY);
+      uint32_t dir = mem_to_periph ? LL_BDMA_DIRECTION_MEMORY_TO_PERIPH :
+                                     LL_BDMA_DIRECTION_PERIPH_TO_MEMORY;
+      LL_BDMA_SetDataTransferDirection(bdma, hw->stream_number, dir);
       LL_BDMA_SetMode(bdma, hw->stream_number, LL_BDMA_MODE_CIRCULAR);
       LL_BDMA_SetPeriphSize(bdma, hw->stream_number,
-                            is_u16 ? LL_BDMA_PDATAALIGN_HALFWORD :
-                                     LL_BDMA_PDATAALIGN_BYTE);
+                            bdma_ll_periph_size(width_bytes));
       LL_BDMA_SetMemorySize(bdma, hw->stream_number,
-                            is_u16 ? LL_BDMA_MDATAALIGN_HALFWORD :
-                                     LL_BDMA_MDATAALIGN_BYTE);
+                            bdma_ll_mem_size(width_bytes));
       LL_BDMA_SetMemoryIncMode(bdma, hw->stream_number,
                                LL_BDMA_MEMORY_INCREMENT);
-      LL_BDMA_ConfigAddresses(bdma, hw->stream_number,
-                              (uint32_t)periph_addr, (uint32_t)mem_bus_addr,
-                              LL_BDMA_DIRECTION_PERIPH_TO_MEMORY);
+      LL_BDMA_ConfigAddresses(bdma, hw->stream_number, src_addr, dst_addr, dir);
       LL_BDMA_SetDataLength(bdma, hw->stream_number, length);
     }
   else
     {
       DMA_TypeDef *dma = (DMA_TypeDef *)hw->controller_base;
-      LL_DMA_SetDataTransferDirection(dma, hw->stream_number,
-                                      LL_DMA_DIRECTION_PERIPH_TO_MEMORY);
+      uint32_t dir = mem_to_periph ? LL_DMA_DIRECTION_MEMORY_TO_PERIPH :
+                                     LL_DMA_DIRECTION_PERIPH_TO_MEMORY;
+      LL_DMA_SetDataTransferDirection(dma, hw->stream_number, dir);
       LL_DMA_SetMode(dma, hw->stream_number, LL_DMA_MODE_CIRCULAR);
       LL_DMA_SetPeriphSize(dma, hw->stream_number,
-                           is_u16 ? LL_DMA_PDATAALIGN_HALFWORD :
-                                    LL_DMA_PDATAALIGN_BYTE);
+                           dma_ll_periph_size(width_bytes));
       LL_DMA_SetMemorySize(dma, hw->stream_number,
-                           is_u16 ? LL_DMA_MDATAALIGN_HALFWORD :
-                                    LL_DMA_MDATAALIGN_BYTE);
+                           dma_ll_mem_size(width_bytes));
       LL_DMA_SetMemoryIncMode(dma, hw->stream_number,
                               LL_DMA_MEMORY_INCREMENT);
-      LL_DMA_ConfigAddresses(dma, hw->stream_number,
-                             (uint32_t)periph_addr, (uint32_t)mem_bus_addr,
-                             LL_DMA_DIRECTION_PERIPH_TO_MEMORY);
+      LL_DMA_ConfigAddresses(dma, hw->stream_number, src_addr, dst_addr, dir);
       LL_DMA_SetDataLength(dma, hw->stream_number, length);
     }
 
@@ -604,8 +662,8 @@ os_result stm32h7_dma_start_circular_rx(const os_dma_token *token,
                                         uint32_t length,
                                         stm32h7_dma_listener *listener)
 {
-  return dma_start_circular_rx_width(token, periph_addr, mem_bus_addr, length,
-                                     false, listener);
+  return dma_start_circular_width(token, false, periph_addr, mem_bus_addr,
+                                  length, 1u, listener);
 }
 
 os_result stm32h7_dma_start_circular_rx_u16(const os_dma_token *token,
@@ -614,13 +672,28 @@ os_result stm32h7_dma_start_circular_rx_u16(const os_dma_token *token,
                                             uint32_t count_u16,
                                             stm32h7_dma_listener *listener)
 {
-  if ((periph_addr & 1u) != 0u || (mem_bus_addr & 1u) != 0u)
-    {
-      return DMA_RESULT(OS_ALIGNMENT_ERROR);
-    }
+  return dma_start_circular_width(token, false, periph_addr, mem_bus_addr,
+                                  count_u16, 2u, listener);
+}
 
-  return dma_start_circular_rx_width(token, periph_addr, mem_bus_addr,
-                                     count_u16, true, listener);
+os_result stm32h7_dma_start_circular_tx_u16(const os_dma_token *token,
+                                            uintptr_t periph_addr,
+                                            uintptr_t mem_bus_addr,
+                                            uint32_t count_u16,
+                                            stm32h7_dma_listener *listener)
+{
+  return dma_start_circular_width(token, true, periph_addr, mem_bus_addr,
+                                  count_u16, 2u, listener);
+}
+
+os_result stm32h7_dma_start_circular_tx_u32(const os_dma_token *token,
+                                            uintptr_t periph_addr,
+                                            uintptr_t mem_bus_addr,
+                                            uint32_t count_u32,
+                                            stm32h7_dma_listener *listener)
+{
+  return dma_start_circular_width(token, true, periph_addr, mem_bus_addr,
+                                  count_u32, 4u, listener);
 }
 
 static os_result dma_start_oneshot_width(const os_dma_token *token,
@@ -629,7 +702,7 @@ static os_result dma_start_oneshot_width(const os_dma_token *token,
                                          uintptr_t periph_addr,
                                          uintptr_t mem_bus_addr,
                                          uint32_t length,
-                                         bool is_u16,
+                                         uint8_t width_bytes,
                                          stm32h7_dma_listener *listener)
 {
   stm32h7_dma_channel *ch = resolve_token_channel(token);
@@ -638,9 +711,15 @@ static os_result dma_start_oneshot_width(const os_dma_token *token,
   uint32_t dst_addr;
   irqstate_t flags;
 
-  if (ch == NULL || length == 0u || length > UINT16_MAX)
+  if (ch == NULL || length == 0u || length > UINT16_MAX ||
+      (width_bytes != 1u && width_bytes != 2u && width_bytes != 4u))
     {
       return DMA_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  if (!dma_addrs_aligned(periph_addr, mem_bus_addr, width_bytes))
+    {
+      return DMA_RESULT(OS_ALIGNMENT_ERROR);
     }
 
   flags = spin_lock_irqsave(&g_dma_state.lock);
@@ -668,11 +747,9 @@ static os_result dma_start_oneshot_width(const os_dma_token *token,
       LL_BDMA_SetDataTransferDirection(bdma, hw->stream_number, dir);
       LL_BDMA_SetMode(bdma, hw->stream_number, LL_BDMA_MODE_NORMAL);
       LL_BDMA_SetPeriphSize(bdma, hw->stream_number,
-                            is_u16 ? LL_BDMA_PDATAALIGN_HALFWORD :
-                                     LL_BDMA_PDATAALIGN_BYTE);
+                            bdma_ll_periph_size(width_bytes));
       LL_BDMA_SetMemorySize(bdma, hw->stream_number,
-                            is_u16 ? LL_BDMA_MDATAALIGN_HALFWORD :
-                                     LL_BDMA_MDATAALIGN_BYTE);
+                            bdma_ll_mem_size(width_bytes));
       LL_BDMA_SetMemoryIncMode(bdma, hw->stream_number,
                                mem_inc ? LL_BDMA_MEMORY_INCREMENT :
                                          LL_BDMA_MEMORY_NOINCREMENT);
@@ -687,11 +764,9 @@ static os_result dma_start_oneshot_width(const os_dma_token *token,
       LL_DMA_SetDataTransferDirection(dma, hw->stream_number, dir);
       LL_DMA_SetMode(dma, hw->stream_number, LL_DMA_MODE_NORMAL);
       LL_DMA_SetPeriphSize(dma, hw->stream_number,
-                           is_u16 ? LL_DMA_PDATAALIGN_HALFWORD :
-                                    LL_DMA_PDATAALIGN_BYTE);
+                           dma_ll_periph_size(width_bytes));
       LL_DMA_SetMemorySize(dma, hw->stream_number,
-                           is_u16 ? LL_DMA_MDATAALIGN_HALFWORD :
-                                    LL_DMA_MDATAALIGN_BYTE);
+                           dma_ll_mem_size(width_bytes));
       LL_DMA_SetMemoryIncMode(dma, hw->stream_number,
                               mem_inc ? LL_DMA_MEMORY_INCREMENT :
                                         LL_DMA_MEMORY_NOINCREMENT);
@@ -729,7 +804,7 @@ os_result stm32h7_dma_start_oneshot(const os_dma_token *token,
                                     stm32h7_dma_listener *listener)
 {
   return dma_start_oneshot_width(token, mem_to_periph, mem_inc, periph_addr,
-                                 mem_bus_addr, length, false, listener);
+                                 mem_bus_addr, length, 1u, listener);
 }
 
 os_result stm32h7_dma_start_oneshot_u16(const os_dma_token *token,
@@ -740,13 +815,20 @@ os_result stm32h7_dma_start_oneshot_u16(const os_dma_token *token,
                                         uint32_t count_u16,
                                         stm32h7_dma_listener *listener)
 {
-  if ((periph_addr & 1u) != 0u || (mem_bus_addr & 1u) != 0u)
-    {
-      return DMA_RESULT(OS_ALIGNMENT_ERROR);
-    }
-
   return dma_start_oneshot_width(token, mem_to_periph, mem_inc, periph_addr,
-                                 mem_bus_addr, count_u16, true, listener);
+                                 mem_bus_addr, count_u16, 2u, listener);
+}
+
+os_result stm32h7_dma_start_oneshot_u32(const os_dma_token *token,
+                                        bool mem_to_periph,
+                                        bool mem_inc,
+                                        uintptr_t periph_addr,
+                                        uintptr_t mem_bus_addr,
+                                        uint32_t count_u32,
+                                        stm32h7_dma_listener *listener)
+{
+  return dma_start_oneshot_width(token, mem_to_periph, mem_inc, periph_addr,
+                                 mem_bus_addr, count_u32, 4u, listener);
 }
 
 uint32_t stm32h7_dma_stop_sync(const os_dma_token *token, uint32_t total_length)
