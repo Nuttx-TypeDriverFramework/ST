@@ -36,6 +36,7 @@
 #include <arch/chip/stm32h7_irq.h>
 #include <arch/chip/stm32h7_variant.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +51,19 @@
     defined(CONFIG_STM32H7_ADC_STREAM)
 
 #define ADC_RES(c) STM32H7_ADC_RES(c)
+
+static int adc_lock_mutex(mutex_t *mtx)
+{
+  int lret;
+
+  do
+    {
+      lret = nxmutex_lock(mtx);
+    }
+  while (lret == -EINTR);
+
+  return lret;
+}
 
 /* -------------------------------------------------------------------------
  * Shared STM32H7 ADC register & lookup helpers
@@ -353,6 +367,9 @@ static void dispatch_irq_bus(stm32h7_adc_irq_bus *bus)
     {
       t1->on_adc_irq(t1);
     }
+
+  /* ARM AN321 §4.2: drain posted ADC ISR flag clears before IRQ exit. */
+  __DSB();
 }
 
 static void on_adc12_shared_irq(os_irq_listener *listener)
@@ -378,6 +395,11 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
   irqstate_t flags;
   os_result rc;
 
+  if (target == NULL)
+    {
+      return ADC_RES(OS_INVALID_ARGUMENT);
+    }
+
   if (instance_number == 1u)
     {
       bus = &g_adc12_irq_bus;
@@ -398,7 +420,10 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
 
-  nxmutex_lock(&bus->reg_lock);
+  if (adc_lock_mutex(&bus->reg_lock) < 0)
+    {
+      return ADC_RES(OS_CANCELLED);
+    }
 
   flags = spin_lock_irqsave(&bus->lock);
   if (bus->targets[slot_idx] == target)
@@ -406,6 +431,12 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
       spin_unlock_irqrestore(&bus->lock, flags);
       nxmutex_unlock(&bus->reg_lock);
       return OS_RESULT_OK;
+    }
+  if (bus->targets[slot_idx] != NULL)
+    {
+      spin_unlock_irqrestore(&bus->lock, flags);
+      nxmutex_unlock(&bus->reg_lock);
+      return ADC_RES(OS_BUSY);
     }
   bus->targets[slot_idx] = target;
   spin_unlock_irqrestore(&bus->lock, flags);
@@ -454,6 +485,12 @@ void stm32h7_adc_irq_unregister(uint32_t instance_number,
   uint32_t slot_idx;
   irqstate_t flags;
   bool removed = false;
+  int lret;
+
+  if (target == NULL)
+    {
+      return;
+    }
 
   if (instance_number == 1u)
     {
@@ -475,7 +512,7 @@ void stm32h7_adc_irq_unregister(uint32_t instance_number,
       return;
     }
 
-  nxmutex_lock(&bus->reg_lock);
+  lret = adc_lock_mutex(&bus->reg_lock);
 
   flags = spin_lock_irqsave(&bus->lock);
   if (bus->targets[slot_idx] == target)
@@ -495,7 +532,10 @@ void stm32h7_adc_irq_unregister(uint32_t instance_number,
         }
     }
 
-  nxmutex_unlock(&bus->reg_lock);
+  if (lret >= 0)
+    {
+      nxmutex_unlock(&bus->reg_lock);
+    }
 }
 
 #endif /* CONFIG_STM32H7_ADC_CH || (CONFIG_STM32H7_ADC_STREAM && CONFIG_OS_DMA) */
@@ -983,7 +1023,10 @@ static os_result adc_ch_open(os_adc_backend *hw)
       return ADC_RES(OS_INVALID_CONTEXT);
     }
 
-  nxmutex_lock(&ctrl->bus_lock);
+  if (adc_lock_mutex(&ctrl->bus_lock) < 0)
+    {
+      return ADC_RES(OS_CANCELLED);
+    }
   if (ch->is_open)
     {
       nxmutex_unlock(&ctrl->bus_lock);
@@ -1010,7 +1053,10 @@ static os_result adc_ch_close(os_adc_backend *hw, os_deadline deadline)
       return OS_RESULT_OK;
     }
 
-  nxmutex_lock(&ctrl->bus_lock);
+  if (adc_lock_mutex(&ctrl->bus_lock) < 0)
+    {
+      return ADC_RES(OS_CANCELLED);
+    }
   if (ch->is_open)
     {
       ch->is_open = false;
@@ -1049,7 +1095,10 @@ static os_result adc_ch_sample(os_adc_backend *hw,
   is_diff = ch_cfg->channels[0].differential;
   res_bits = ctrl->cfg->resolution_bits;
 
-  nxmutex_lock(&ctrl->bus_lock);
+  if (adc_lock_mutex(&ctrl->bus_lock) < 0)
+    {
+      return ADC_RES(OS_CANCELLED);
+    }
   if (!ch->is_open)
     {
       nxmutex_unlock(&ctrl->bus_lock);
@@ -1533,7 +1582,10 @@ static os_result adc_ch_calibrate(os_adc_backend *hw, os_deadline deadline)
       return ADC_RES(OS_INVALID_CONTEXT);
     }
 
-  nxmutex_lock(&ctrl->bus_lock);
+  if (adc_lock_mutex(&ctrl->bus_lock) < 0)
+    {
+      return ADC_RES(OS_CANCELLED);
+    }
   if (!ch->is_open)
     {
       nxmutex_unlock(&ctrl->bus_lock);

@@ -621,15 +621,26 @@ static void stm32h7_ltdc_isr(os_irq_listener *listener)
   if (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_LI) != 0u &&
       __HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_LI) != 0u)
     {
+      irqstate_t flags;
+      bool is_stopping;
+
       __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_LI);
       handled = true;
+
+      flags = spin_lock_irqsave(&st->lock);
+      is_stopping = st->stopping;
       if (st->fu_throttled)
         {
           st->fu_throttled = false;
-          __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_FU);
-          __HAL_LTDC_ENABLE_IT(&st->hltdc, LTDC_IT_FU);
+          if (!st->stopping && st->scanning)
+            {
+              __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_FU);
+              __HAL_LTDC_ENABLE_IT(&st->hltdc, LTDC_IT_FU);
+            }
         }
-      if (!st->stopping)
+      spin_unlock_irqrestore(&st->lock, flags);
+
+      if (!is_stopping)
         {
           os_display_backend_on_vsync(&st->backend);
         }
@@ -646,10 +657,16 @@ static void stm32h7_ltdc_er_isr(os_irq_listener *listener)
 {
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(listener, stm32h7_ltdc_state, er_irq_listener);
-  bool underrun =
+  irqstate_t flags;
+  bool underrun;
+  bool tx_err;
+  bool is_stopping;
+
+  flags = spin_lock_irqsave(&st->lock);
+  underrun =
       (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_FU) != 0u) &&
       (__HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_FU) != 0u);
-  bool tx_err =
+  tx_err =
       (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_TE) != 0u) &&
       (__HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_TE) != 0u);
 
@@ -663,30 +680,30 @@ static void stm32h7_ltdc_er_isr(os_irq_listener *listener)
 
   if (tx_err)
     {
-      irqstate_t flags;
-
-      flags = spin_lock_irqsave(&st->lock);
       __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_TE);
       __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
       WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_1)->CR, 0u);
       WRITE_REG(LTDC_LAYER(&st->hltdc, LTDC_LAYER_2)->CR, 0u);
       __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc);
       __HAL_LTDC_DISABLE(&st->hltdc);
-      __DSB();
 
       st->layer_enabled_mask = 0u;
       st->pending_layer_mask = 0u;
+      st->fu_throttled = false;
       st->scanning = false;
-      spin_unlock_irqrestore(&st->lock, flags);
     }
 
   if (underrun || tx_err)
     {
       __DSB();
-      if (!st->stopping)
-        {
-          os_display_backend_on_error(&st->backend, underrun, tx_err);
-        }
+    }
+
+  is_stopping = st->stopping;
+  spin_unlock_irqrestore(&st->lock, flags);
+
+  if ((underrun || tx_err) && !is_stopping)
+    {
+      os_display_backend_on_error(&st->backend, underrun, tx_err);
     }
 }
 

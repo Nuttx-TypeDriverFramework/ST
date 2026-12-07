@@ -5,6 +5,7 @@
 #include <nuttx/typed/provider.h>
 #include <arch/chip/stm32h7_rcc.h>
 #ifdef CONFIG_OS_UART
+#  include <arch/chip/stm32h7_gpio.h>
 #  include <arch/chip/stm32h7_uart_early.h>
 #endif
 #include <arch/chip/stm32h7_variant.h>
@@ -85,7 +86,14 @@ static os_result rcc_enable(const struct stm32h7_rcc_config *hw)
 
 static os_result rcc_disable(const struct stm32h7_rcc_config *hw)
 {
+  uint32_t pending_zero_mask = 0u;
   uint32_t disable_mask = 0u;
+#ifdef CONFIG_OS_UART
+  uint32_t held_mask = 0u;
+  uint32_t early_tx_port = 0u;
+  uint32_t early_tx_pin_mask = 0u;
+  bool release_early_pin = false;
+#endif
   irqstate_t flags;
   uint32_t bit;
 
@@ -98,6 +106,60 @@ static os_result rcc_disable(const struct stm32h7_rcc_config *hw)
     }
 
   flags = spin_lock_irqsave(&g_rcc_lock);
+
+#ifdef CONFIG_OS_UART
+  for (bit = 0u; bit < 32u; bit++)
+    {
+      uint32_t mask = UINT32_C(1) << bit;
+      if ((hw->ll_bus_periph & mask) != 0u &&
+          g_rcc_refcount[hw->bus_group][bit] == 1u)
+        {
+          pending_zero_mask |= mask;
+        }
+    }
+
+  if (pending_zero_mask != 0u &&
+      stm32h7_early_uart_uses_bus_clock((uint8_t)hw->bus_group,
+                                        pending_zero_mask))
+    {
+      /* Pin pending_zero_mask with a temporary +1 refcount across the
+       * unlocked Stage-0 TC drain so no concurrent thread can gate off
+       * the APB clock while LL_USART_IsActiveFlag_TC() polls.
+       */
+      for (bit = 0u; bit < 32u; bit++)
+        {
+          uint32_t mask = UINT32_C(1) << bit;
+          if ((pending_zero_mask & mask) != 0u)
+            {
+              g_rcc_refcount[hw->bus_group][bit]++;
+              held_mask |= mask;
+            }
+        }
+
+      spin_unlock_irqrestore(&g_rcc_lock, flags);
+      stm32h7_early_uart_release_bus_clock((uint8_t)hw->bus_group,
+                                           pending_zero_mask);
+      flags = spin_lock_irqsave(&g_rcc_lock);
+
+      for (bit = 0u; bit < 32u; bit++)
+        {
+          uint32_t mask = UINT32_C(1) << bit;
+          if ((held_mask & mask) != 0u &&
+              g_rcc_refcount[hw->bus_group][bit] > 0u)
+            {
+              g_rcc_refcount[hw->bus_group][bit]--;
+              if (g_rcc_refcount[hw->bus_group][bit] == 0u)
+                {
+                  g_rcc_early_mask[hw->bus_group] &= ~mask;
+                  disable_mask |= mask;
+                }
+            }
+        }
+    }
+#else
+  (void)pending_zero_mask;
+#endif
+
   for (bit = 0u; bit < 32u; bit++)
     {
       uint32_t mask = UINT32_C(1) << bit;
@@ -111,6 +173,7 @@ static os_result rcc_disable(const struct stm32h7_rcc_config *hw)
           g_rcc_refcount[hw->bus_group][bit]--;
           if (g_rcc_refcount[hw->bus_group][bit] == 0u)
             {
+              g_rcc_early_mask[hw->bus_group] &= ~mask;
               disable_mask |= mask;
             }
         }
@@ -123,18 +186,37 @@ static os_result rcc_disable(const struct stm32h7_rcc_config *hw)
     }
 
 #ifdef CONFIG_OS_UART
-  /* Retire early polling console cleanly BEFORE gating off its APB bus clock */
-  stm32h7_early_uart_release_bus_clock((uint8_t)hw->bus_group, disable_mask);
+  /* Fast non-blocking detach guard strictly inside g_rcc_lock before gating
+   * off the APB bus clock (covers both EARLY_UART_HANDED_OFF and any late
+   * Stage-0 hold).
+   */
+  release_early_pin = stm32h7_early_uart_detach_bus_clock_locked(
+      (uint8_t)hw->bus_group,
+      disable_mask,
+      &early_tx_port,
+      &early_tx_pin_mask);
 #endif
 
   if (!stm32h7_ll_bus_clock_control((uint8_t)hw->bus_group, disable_mask,
                                     false, false))
     {
       spin_unlock_irqrestore(&g_rcc_lock, flags);
+#ifdef CONFIG_OS_UART
+      if (release_early_pin)
+        {
+          stm32h7_gpio_release_early_pin(early_tx_port, early_tx_pin_mask);
+        }
+#endif
       return RCC_RESULT(OS_INVALID_ARGUMENT);
     }
 
   spin_unlock_irqrestore(&g_rcc_lock, flags);
+#ifdef CONFIG_OS_UART
+  if (release_early_pin)
+    {
+      stm32h7_gpio_release_early_pin(early_tx_port, early_tx_pin_mask);
+    }
+#endif
   return OS_RESULT_OK;
 }
 

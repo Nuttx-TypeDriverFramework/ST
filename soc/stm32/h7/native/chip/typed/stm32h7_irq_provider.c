@@ -31,6 +31,8 @@ static int stm32h7_irq_trampoline(int nuttx_irq, void *context, void *arg)
   if (listener != NULL && listener->on_irq != NULL)
     {
       listener->on_irq(listener);
+      /* ARM AN321 §4.2: drain posted peripheral IRQ clears before exception return. */
+      __DSB();
     }
 
   return 0;
@@ -45,6 +47,7 @@ void stm32h7_irq_detach(IRQn_Type irqn)
     }
 
   HAL_NVIC_DisableIRQ(irqn);
+  HAL_NVIC_ClearPendingIRQ(irqn);
   (void)irq_detach(ARMV7M_IRQ_NUMBER((uint32_t)irqn));
 }
 

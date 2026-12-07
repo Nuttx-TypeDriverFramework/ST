@@ -282,6 +282,8 @@ static void stm32h7_qspi_isr(os_irq_listener *self)
   if (st->probed && st->hqspi.Instance != NULL)
     {
       HAL_QSPI_IRQHandler(&st->hqspi);
+      /* ARM AN321 §4.2: drain posted QUADSPI FCR clears before IRQ exit. */
+      __DSB();
     }
 }
 
@@ -354,6 +356,7 @@ static __attribute__((noinline)) os_result qspi_recover_abort(
   __DSB();
   spin_unlock_irqrestore(&st->lock, flags);
 
+  HAL_QSPI_SetTimeout(&st->hqspi, HAL_QSPI_TIMEOUT_DEFAULT_VALUE);
   if (((uint32_t)HAL_QSPI_GetState(&st->hqspi) & 0x2u) != 0u)
     {
       abort_rc = HAL_QSPI_Abort(&st->hqspi);
@@ -577,10 +580,15 @@ static __attribute__((noinline)) os_result qspi_wait_wip_clear_irq(
   if (HAL_QSPI_AutoPolling_IT(&st->hqspi, &cmd, &ap) != HAL_OK)
     {
       (void)qspi_recover_abort(st);
+      HAL_QSPI_SetTimeout(&st->hqspi, HAL_QSPI_TIMEOUT_DEFAULT_VALUE);
       return QSPI_ERR(OS_IO_ERROR, 35u);
     }
 
-  return qspi_wait_irq_xfer(st, deadline);
+  {
+    os_result res = qspi_wait_irq_xfer(st, deadline);
+    HAL_QSPI_SetTimeout(&st->hqspi, HAL_QSPI_TIMEOUT_DEFAULT_VALUE);
+    return res;
+  }
 }
 
 static __attribute__((noinline)) os_result qspi_wait_wip_clear(
@@ -1169,9 +1177,11 @@ static __attribute__((noinline)) os_result qspi_enter_hw_mem_mapped(
   if (HAL_QSPI_MemoryMapped(&st->hqspi, &cmd, &mm_cfg) != HAL_OK)
     {
       (void)qspi_recover_abort(st);
+      HAL_QSPI_SetTimeout(&st->hqspi, HAL_QSPI_TIMEOUT_DEFAULT_VALUE);
       return QSPI_ERR(OS_IO_ERROR, 42u);
     }
 
+  HAL_QSPI_SetTimeout(&st->hqspi, HAL_QSPI_TIMEOUT_DEFAULT_VALUE);
   return OS_RESULT_OK;
 }
 

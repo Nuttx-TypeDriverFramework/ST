@@ -209,19 +209,16 @@ static void apply_hal_pin(stm32h7_pin_spec spec)
    */
   if (port_index == 0u && (line == 0u || line == 1u))
     {
-      (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_APB4_GRP1,
-                                         LL_APB4_GRP1_PERIPH_SYSCFG,
-                                         true, false);
       if (line == 0u)
         {
-          HAL_SYSCFG_AnalogSwitchConfig(
+          stm32h7_syscfg_config_analog_switch(
               SYSCFG_SWITCH_PA0,
               analog_switch ? SYSCFG_SWITCH_PA0_CLOSE :
                               SYSCFG_SWITCH_PA0_OPEN);
         }
       else
         {
-          HAL_SYSCFG_AnalogSwitchConfig(
+          stm32h7_syscfg_config_analog_switch(
               SYSCFG_SWITCH_PA1,
               analog_switch ? SYSCFG_SWITCH_PA1_CLOSE :
                               SYSCFG_SWITCH_PA1_OPEN);
@@ -229,19 +226,16 @@ static void apply_hal_pin(stm32h7_pin_spec spec)
     }
   else if (port_index == 2u && (line == 2u || line == 3u))
     {
-      (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_APB4_GRP1,
-                                         LL_APB4_GRP1_PERIPH_SYSCFG,
-                                         true, false);
       if (line == 2u)
         {
-          HAL_SYSCFG_AnalogSwitchConfig(
+          stm32h7_syscfg_config_analog_switch(
               SYSCFG_SWITCH_PC2,
               analog_switch ? SYSCFG_SWITCH_PC2_CLOSE :
                               SYSCFG_SWITCH_PC2_OPEN);
         }
       else
         {
-          HAL_SYSCFG_AnalogSwitchConfig(
+          stm32h7_syscfg_config_analog_switch(
               SYSCFG_SWITCH_PC3,
               analog_switch ? SYSCFG_SWITCH_PC3_CLOSE :
                               SYSCFG_SWITCH_PC3_OPEN);
@@ -548,6 +542,8 @@ static int stm32h7_exti_isr(int nuttx_irq, void *context, void *arg)
         }
     }
 
+  /* ARM AN321 §4.2: ensure posted EXTI->PR1 clear completes before IRQ exit. */
+  __DSB();
   return 0;
 }
 

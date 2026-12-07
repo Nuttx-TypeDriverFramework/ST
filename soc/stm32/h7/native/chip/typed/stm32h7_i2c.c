@@ -251,14 +251,7 @@ static os_result init_i2c_controller(stm32h7_i2c_port *port, bool acquire_dma)
   fmp_mask = compute_fmp_mask(port);
   if (fmp_mask != 0u)
     {
-      if (cfg->fm_plus)
-        {
-          HAL_I2CEx_EnableFastModePlus(fmp_mask);
-        }
-      else
-        {
-          HAL_I2CEx_DisableFastModePlus(fmp_mask);
-        }
+      stm32h7_syscfg_i2c_fast_mode_plus(fmp_mask, cfg->fm_plus);
     }
 
   disable_all_i2c_irqs(cfg->instance);
@@ -1521,9 +1514,26 @@ static os_result stm32h7_i2c_probe(
   port->er_irq_listener.on_irq = stm32h7_i2c_er_isr;
   spin_lock_init(&port->lock);
 
+  if (fam_cfg->dma.tx_mode > OS_TRANSPORT_DMA ||
+      fam_cfg->dma.rx_mode > OS_TRANSPORT_DMA ||
+      fam_cfg->dma.tx_mode != fam_cfg->dma.rx_mode)
+    {
+      memset(port, 0, sizeof(*port));
+      return I2C_HW_RES(OS_CONFIG_CONFLICT);
+    }
+
 #ifdef CONFIG_OS_DMA
   port->rx_dma_listener.on_dma_event = on_i2c_rx_dma_event;
   port->tx_dma_listener.on_dma_event = on_i2c_tx_dma_event;
+  if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA ||
+      fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
+    {
+      if (stm32h7_count_resources(dev, OS_RESOURCE_DMA) < 2u)
+        {
+          memset(port, 0, sizeof(*port));
+          return I2C_HW_RES(OS_CONFIG_CONFLICT);
+        }
+    }
 #else
   if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA ||
       fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
@@ -1544,7 +1554,8 @@ static os_result stm32h7_i2c_probe(
   LL_I2C_Disable(cfg->instance);
   port->hw_initialized = false;
 
-  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
+  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL ||
+      fam_cfg->dma.rx_mode != OS_TRANSPORT_POLL)
     {
       res = os_device_irq_attach(dev, 0u, &port->ev_irq_listener);
       if (res.code != OS_OK)

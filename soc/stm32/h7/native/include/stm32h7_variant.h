@@ -244,6 +244,9 @@ os_result stm32h7_memory_refresh_window(uintptr_t cpu_base,
                                         size_t size,
                                         uint8_t desired_access);
 void stm32h7_enable_io_compensation(void);
+void stm32h7_syscfg_config_analog_switch(uint32_t switch_id, uint32_t state);
+void stm32h7_syscfg_eth_interface_select(uint32_t eth_interface);
+void stm32h7_syscfg_i2c_fast_mode_plus(uint32_t fmp_mask, bool enable);
 
 void stm32h7_mpu_apply_regions(const stm32h7_mpu_region_desc *regions,
                                size_t count);

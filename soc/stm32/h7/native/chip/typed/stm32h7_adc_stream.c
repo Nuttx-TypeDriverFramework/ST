@@ -161,8 +161,20 @@ static os_result adc_stream_open(os_adc_stream_backend *hw,
 
   if (cfg->ring_buf != NULL)
     {
+      uintptr_t bus_addr = 0u;
+
+      rc = os_dma_resolve_range(stream->dma_master_id,
+                                (uintptr_t)cfg->ring_buf,
+                                (size_t)cfg->ring_bytes,
+                                OS_MEMORY_ACCESS_WRITE,
+                                &bus_addr);
+      if (rc.code != OS_OK)
+        {
+          return rc;
+        }
+
       stream->active_ring_buf = cfg->ring_buf;
-      stream->active_ring_dma_addr = (uintptr_t)cfg->ring_buf;
+      stream->active_ring_dma_addr = bus_addr;
       stream->ring_heap_owned = false;
     }
   else
@@ -524,6 +536,21 @@ static os_result stm32h7_adc_stream_driver_probe(
       return STM32H7_ADC_RES(OS_CONFIG_CONFLICT);
     }
   dma_master_id = (uint8_t)dma_cfg->master_id;
+
+  if (cfg->ring_buf != NULL)
+    {
+      uintptr_t bus_addr = 0u;
+
+      rc = os_dma_resolve_range(dma_master_id,
+                                (uintptr_t)cfg->ring_buf,
+                                (size_t)cfg->ring_bytes,
+                                OS_MEMORY_ACCESS_WRITE,
+                                &bus_addr);
+      if (rc.code != OS_OK)
+        {
+          return rc;
+        }
+    }
 
   ker_hz = stm32h7_adc_clock_hz();
   if (ker_hz == 0u || ker_hz > STM32H7_ADC_MAX_KER_HZ)

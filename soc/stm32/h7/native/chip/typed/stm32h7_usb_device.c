@@ -599,6 +599,10 @@ static os_result stm32h7_usb_ep_tx_irq(os_usb_udc_backend *hw,
   ep->xfer_count = 0u;
   ep->dma_addr = 0u;
   st = USB_EPStartXfer(priv->usb, ep, 0u);
+  if (!priv->hw_cfg->dma_enable && ep->type == EP_TYPE_ISOC && st == HAL_OK)
+    {
+      ep->xfer_count = len;
+    }
   spin_unlock_irqrestore(&priv->lock, flags);
 
   return st == HAL_OK ? OS_RESULT_OK : USB_HW_RES(OS_IO_ERROR);
@@ -765,6 +769,8 @@ static os_result stm32h7_usb_ep_rx_dma(os_usb_udc_backend *hw,
   return st == HAL_OK ? OS_RESULT_OK : USB_HW_RES(OS_IO_ERROR);
 }
 
+static void pop_one_rxflvl_locked(stm32h7_usb_device_port *priv);
+
 static void stm32h7_usb_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
@@ -845,28 +851,54 @@ static void stm32h7_usb_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
         {
           /* RM0468 non-EP0 OUT disable sequence: SGONAK -> wait BOUTNAKEFF ->
            * EPDIS|SNAK -> wait !EPENA/EPDISD -> clear EPDISD -> CGONAK.
+           * In Slave (FIFO) mode, pending RxFIFO packets block BOUTNAKEFF
+           * from asserting while IRQs are masked; clear this EP's buffer and
+           * drain GINTSTS.RXFLVL entries inside the poll loop.
            */
           uint32_t poll = 0u;
+
+          ep->xfer_buff = NULL;
+          ep->xfer_len = 0u;
+          ep->xfer_count = 0u;
+          ep->dma_addr = 0u;
 
           SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_SGONAK);
           while (READ_BIT(usb->GINTSTS, USB_OTG_GINTSTS_BOUTNAKEFF) == 0u &&
                  poll < STM32H7_USB_ABORT_POLL_MAX)
             {
+              if (!priv->hw_cfg->dma_enable &&
+                  READ_BIT(usb->GINTSTS, USB_OTG_GINTSTS_RXFLVL) != 0u)
+                {
+                  pop_one_rxflvl_locked(priv);
+                }
               poll++;
             }
 
-          SET_BIT(USBx_OUTEP(epnum)->DOEPCTL,
-                  USB_OTG_DOEPCTL_EPDIS | USB_OTG_DOEPCTL_SNAK);
-
-          poll = 0u;
-          while (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u &&
-                 READ_BIT(USBx_OUTEP(epnum)->DOEPINT, USB_OTG_DOEPINT_EPDISD) == 0u &&
-                 poll < STM32H7_USB_ABORT_POLL_MAX)
+          if (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u)
             {
-              poll++;
+              SET_BIT(USBx_OUTEP(epnum)->DOEPCTL,
+                      USB_OTG_DOEPCTL_EPDIS | USB_OTG_DOEPCTL_SNAK);
+
+              poll = 0u;
+              while (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u &&
+                     READ_BIT(USBx_OUTEP(epnum)->DOEPINT, USB_OTG_DOEPINT_EPDISD) == 0u &&
+                     poll < STM32H7_USB_ABORT_POLL_MAX)
+                {
+                  if (!priv->hw_cfg->dma_enable &&
+                      READ_BIT(usb->GINTSTS, USB_OTG_GINTSTS_RXFLVL) != 0u)
+                    {
+                      pop_one_rxflvl_locked(priv);
+                    }
+                  poll++;
+                }
+
+              CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_EPDISD);
+            }
+          else
+            {
+              SET_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
             }
 
-          CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_EPDISD);
           SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_CGONAK);
         }
       CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_XFRC);
@@ -913,15 +945,13 @@ static void drain_rxfifo_bytes(const USB_OTG_GlobalTypeDef *usb, uint32_t bcnt)
     }
 }
 
-static void handle_rxflvl_irq(stm32h7_usb_device_port *priv)
+static void pop_one_rxflvl_locked(stm32h7_usb_device_port *priv)
 {
   USB_OTG_GlobalTypeDef *usb = priv->usb;
   uint32_t grxstsp;
   uint32_t epnum;
   uint32_t bcnt;
   uint32_t pktsts;
-
-  USB_MASK_INTERRUPT(usb, USB_OTG_GINTSTS_RXFLVL);
 
   grxstsp = READ_REG(usb->GRXSTSP);
   epnum   = grxstsp & USB_OTG_GRXSTSP_EPNUM;
@@ -970,7 +1000,14 @@ static void handle_rxflvl_irq(stm32h7_usb_device_port *priv)
     {
       drain_rxfifo_bytes(usb, bcnt);
     }
+}
 
+static void handle_rxflvl_irq(stm32h7_usb_device_port *priv)
+{
+  USB_OTG_GlobalTypeDef *usb = priv->usb;
+
+  USB_MASK_INTERRUPT(usb, USB_OTG_GINTSTS_RXFLVL);
+  pop_one_rxflvl_locked(priv);
   USB_UNMASK_INTERRUPT(usb, USB_OTG_GINTSTS_RXFLVL);
 }
 
@@ -1380,6 +1417,9 @@ static void on_usb_irq(os_irq_listener *listener)
           os_usb_udc_on_disconnect(priv->port);
         }
     }
+
+  /* ARM AN321 §4.2: drain posted DWC2 interrupt clears before IRQ exit. */
+  __DSB();
 }
 
 /* =========================================================================

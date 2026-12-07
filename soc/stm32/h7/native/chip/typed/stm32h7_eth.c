@@ -523,6 +523,13 @@ static os_result stm32h7_eth_set_link(os_eth_backend *hw,
         }
 
       SET_BIT(eth->MTLTQOMR, ETH_MTLTQOMR_FTQ);
+      {
+        uint32_t ftq_start = HAL_GetTick();
+        while ((READ_BIT(eth->MTLTQOMR, ETH_MTLTQOMR_FTQ) != 0u) &&
+               ((HAL_GetTick() - ftq_start) < 2u))
+          {
+          }
+      }
       SET_BIT(eth->MACCR, ETH_MACCR_TE | ETH_MACCR_RE);
       st->link_up = true;
     }
@@ -772,7 +779,8 @@ static void stm32h7_eth_rx_consume(os_eth_backend *hw,
 
   (void)delivered;
 
-  if (!st->running || st->rx_descs == NULL || token >= st->rx_desc_count)
+  if (!st->running || st->rx_descs == NULL || token >= st->rx_desc_count ||
+      !st->rx_peeked || token != (uint32_t)st->rx_peeked_idx)
     {
       return;
     }
@@ -1026,9 +1034,8 @@ static os_result stm32h7_eth_probe(
    *    RCC AHB1ENR (ETH1MAC|ETH1TX|ETH1RX = 0x00038000) is already enabled by
    *    boot.c RCC resources and kept alive (OS_FAMILY_ETH is resident).
    */
-  __HAL_RCC_SYSCFG_CLK_ENABLE();
-  HAL_SYSCFG_ETHInterfaceSelect(st->rmii ? SYSCFG_ETH_RMII : SYSCFG_ETH_MII);
-  (void)SYSCFG->PMCR;
+  stm32h7_syscfg_eth_interface_select(
+      st->rmii ? SYSCFG_ETH_RMII : SYSCFG_ETH_MII);
   stm32h7_enable_io_compensation();
 
   /* 2. Prepare MDIO CSR clock range for Stage 40 PHY probe WITHOUT running

@@ -41,54 +41,115 @@ void stm32h7_variant_supply_init(void)
     }
 }
 
-/* RM0468 Table 17: STM32H723 Flash wait states & WRHIGHFREQ vs AXI HCLK & VOS */
+/* RM0468 Table 17 / stm32h7xx_ll_utils.c (DEV_ID 0x483):
+ * STM32H723 Flash wait states (LATENCY) & WRHIGHFREQ vs AXI HCLK & VOS
+ */
 static void h723_compute_flash_timing(uint32_t vos_scale,
                                       uint32_t hclk_hz,
                                       uint32_t *out_latency,
                                       uint32_t *out_delay)
 {
-  uint32_t step_hz;
-  uint32_t ws;
-
-  if (vos_scale == PWR_REGULATOR_VOLTAGE_SCALE0 ||
-      vos_scale == PWR_REGULATOR_VOLTAGE_SCALE1)
+  if (vos_scale == PWR_REGULATOR_VOLTAGE_SCALE0)
     {
-      step_hz = 70000000u;
+      if (hclk_hz <= 70000000u)
+        {
+          *out_latency = FLASH_LATENCY_0;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_0;
+        }
+      else if (hclk_hz <= 140000000u)
+        {
+          *out_latency = FLASH_LATENCY_1;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else if (hclk_hz <= 185000000u)
+        {
+          *out_latency = FLASH_LATENCY_2;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else if (hclk_hz <= 210000000u)
+        {
+          *out_latency = FLASH_LATENCY_2;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
+      else if (hclk_hz <= 275000000u)
+        {
+          *out_latency = FLASH_LATENCY_3;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
+      else
+        {
+          *out_latency = FLASH_LATENCY_4;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_3;
+        }
+    }
+  else if (vos_scale == PWR_REGULATOR_VOLTAGE_SCALE1)
+    {
+      if (hclk_hz <= 67000000u)
+        {
+          *out_latency = FLASH_LATENCY_0;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_0;
+        }
+      else if (hclk_hz <= 133000000u)
+        {
+          *out_latency = FLASH_LATENCY_1;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else if (hclk_hz <= 200000000u)
+        {
+          *out_latency = FLASH_LATENCY_2;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
+      else
+        {
+          *out_latency = FLASH_LATENCY_3;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
     }
   else if (vos_scale == PWR_REGULATOR_VOLTAGE_SCALE2)
     {
-      step_hz = 55000000u;
+      if (hclk_hz <= 50000000u)
+        {
+          *out_latency = FLASH_LATENCY_0;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_0;
+        }
+      else if (hclk_hz <= 100000000u)
+        {
+          *out_latency = FLASH_LATENCY_1;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else if (hclk_hz <= 150000000u)
+        {
+          *out_latency = FLASH_LATENCY_2;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
+      else
+        {
+          *out_latency = FLASH_LATENCY_3;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
     }
   else
     {
-      step_hz = 45000000u;
-    }
-
-  ws = hclk_hz > 0u ? ((hclk_hz - 1u) / step_hz) : 0u;
-  switch (ws)
-    {
-      case 0u: *out_latency = FLASH_LATENCY_0; break;
-      case 1u: *out_latency = FLASH_LATENCY_1; break;
-      case 2u: *out_latency = FLASH_LATENCY_2; break;
-      case 3u: *out_latency = FLASH_LATENCY_3; break;
-      default: *out_latency = FLASH_LATENCY_4; break;
-    }
-
-  if (hclk_hz <= 70000000u)
-    {
-      *out_delay = FLASH_PROGRAMMING_DELAY_0;
-    }
-  else if (hclk_hz <= 185000000u)
-    {
-      *out_delay = FLASH_PROGRAMMING_DELAY_1;
-    }
-  else if (hclk_hz <= 225000000u)
-    {
-      *out_delay = FLASH_PROGRAMMING_DELAY_2;
-    }
-  else
-    {
-      *out_delay = FLASH_PROGRAMMING_DELAY_3;
+      if (hclk_hz <= 35000000u)
+        {
+          *out_latency = FLASH_LATENCY_0;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_0;
+        }
+      else if (hclk_hz <= 70000000u)
+        {
+          *out_latency = FLASH_LATENCY_1;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else if (hclk_hz <= 85000000u)
+        {
+          *out_latency = FLASH_LATENCY_2;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
+      else
+        {
+          *out_latency = FLASH_LATENCY_3;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
     }
 }
 

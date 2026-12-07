@@ -202,7 +202,8 @@ static void on_dma_stream_irq(os_irq_listener *irq_self)
   uint32_t events = 0u;
   uint32_t ht_flag;
   uint32_t tc_flag;
-  uint32_t err_flags;
+  uint32_t te_flag;
+  bool err_event = false;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&g_dma_state.lock);
@@ -215,15 +216,13 @@ static void on_dma_stream_irq(os_irq_listener *irq_self)
 
   ht_flag = __HAL_DMA_GET_HT_FLAG_INDEX(hdma);
   tc_flag = __HAL_DMA_GET_TC_FLAG_INDEX(hdma);
-  err_flags = hw->is_bdma
-                ? __HAL_DMA_GET_TE_FLAG_INDEX(hdma)
-                : (__HAL_DMA_GET_TE_FLAG_INDEX(hdma) |
-                   __HAL_DMA_GET_DME_FLAG_INDEX(hdma));
+  te_flag = __HAL_DMA_GET_TE_FLAG_INDEX(hdma);
 
   if (__HAL_DMA_GET_FLAG(hdma, ht_flag) != 0u)
     {
+      bool ht_it = (__HAL_DMA_GET_IT_SOURCE(hdma, DMA_IT_HT) != 0u);
       __HAL_DMA_CLEAR_FLAG(hdma, ht_flag);
-      if (ch->circular)
+      if (ht_it && ch->circular)
         {
           events |= STM32H7_DMA_EV_HT;
         }
@@ -231,27 +230,54 @@ static void on_dma_stream_irq(os_irq_listener *irq_self)
 
   if (__HAL_DMA_GET_FLAG(hdma, tc_flag) != 0u)
     {
+      bool tc_it = (__HAL_DMA_GET_IT_SOURCE(hdma, DMA_IT_TC) != 0u);
       __HAL_DMA_CLEAR_FLAG(hdma, tc_flag);
-      events |= STM32H7_DMA_EV_TC;
-      if (!ch->circular)
+      if (tc_it)
         {
-          disable_all_stream_irqs(hdma, hw->is_bdma);
-          if (hw->is_bdma)
+          events |= STM32H7_DMA_EV_TC;
+          if (!ch->circular)
             {
-              /* RM0468 §16.4.3: Unlike DMA1/2 streams, BDMA Normal mode does
-               * NOT auto-clear BDMA_CCRx.EN when CNDTR reaches 0 on TC.
-               * Explicitly disable the channel here so CNDTR/CPAR/CM0AR can
-               * be reprogrammed cleanly on the next oneshot transfer.
-               */
-              dma_hw_disable(hw);
+              disable_all_stream_irqs(hdma, hw->is_bdma);
+              if (hw->is_bdma)
+                {
+                  /* RM0468 §16.4.3: Unlike DMA1/2 streams, BDMA Normal mode does
+                   * NOT auto-clear BDMA_CCRx.EN when CNDTR reaches 0 on TC.
+                   * Explicitly disable the channel here so CNDTR/CPAR/CM0AR can
+                   * be reprogrammed cleanly on the next oneshot transfer.
+                   */
+                  dma_hw_disable(hw);
+                }
+              ch->active = false;
             }
-          ch->active = false;
         }
     }
 
-  if (__HAL_DMA_GET_FLAG(hdma, err_flags) != 0u)
+  if (__HAL_DMA_GET_FLAG(hdma, te_flag) != 0u)
     {
-      __HAL_DMA_CLEAR_FLAG(hdma, err_flags);
+      bool te_it = (__HAL_DMA_GET_IT_SOURCE(hdma, DMA_IT_TE) != 0u);
+      __HAL_DMA_CLEAR_FLAG(hdma, te_flag);
+      if (te_it)
+        {
+          err_event = true;
+        }
+    }
+
+  if (!hw->is_bdma)
+    {
+      uint32_t dme_flag = __HAL_DMA_GET_DME_FLAG_INDEX(hdma);
+      if (__HAL_DMA_GET_FLAG(hdma, dme_flag) != 0u)
+        {
+          bool dme_it = (__HAL_DMA_GET_IT_SOURCE(hdma, DMA_IT_DME) != 0u);
+          __HAL_DMA_CLEAR_FLAG(hdma, dme_flag);
+          if (dme_it)
+            {
+              err_event = true;
+            }
+        }
+    }
+
+  if (err_event)
+    {
       events |= STM32H7_DMA_EV_ERROR;
       if (!ch->circular)
         {
@@ -267,7 +293,7 @@ static void on_dma_stream_irq(os_irq_listener *irq_self)
       __HAL_DMA_CLEAR_FLAG(hdma, __HAL_DMA_GET_FE_FLAG_INDEX(hdma));
     }
 
-  if (events != 0u)
+  if (events != 0u && ch->listener != NULL)
     {
       listener = ch->listener;
     }
@@ -327,9 +353,8 @@ static os_result dma_reserve(const stm32h7_dma_route_hw_config *hw,
       return DMA_RESULT(OS_INVALID_ARGUMENT);
     }
 
-  (void)stm32h7_ll_bus_clock_control(bus_group, bus_periph, true, false);
-
   flags = spin_lock_irqsave(&g_dma_state.lock);
+  (void)stm32h7_ll_bus_clock_control(bus_group, bus_periph, true, false);
   for (i = 0u; i < STM32H7_DMA_STREAMS; i++)
     {
       stm32h7_dma_channel *ch = &g_dma_state.channels[i];
@@ -461,7 +486,6 @@ static os_result dma_release(const os_dma_token *token)
   uint8_t bus_group = 0u;
   uint32_t bus_periph = 0u;
   bool has_bus;
-  bool gate_off = false;
   irqstate_t flags;
 
   if (ch == NULL)
@@ -490,17 +514,14 @@ static os_result dma_release(const os_dma_token *token)
   has_bus = controller_bus_info(hw, &bus_group, &bus_periph);
   flags = spin_lock_irqsave(&g_dma_state.lock);
   memset(ch, 0, sizeof(*ch));
-  /* H8: Gate off DMA/BDMA controller clock when last channel on it is released */
+  /* H8: Gate off DMA/BDMA controller clock atomically under g_dma_state.lock
+   * when last channel on it is released, serializing with dma_reserve().
+   */
   if (has_bus && !controller_has_reserved_locked(hw->controller_base))
-    {
-      gate_off = true;
-    }
-  spin_unlock_irqrestore(&g_dma_state.lock, flags);
-
-  if (gate_off)
     {
       (void)stm32h7_ll_bus_clock_control(bus_group, bus_periph, false, false);
     }
+  spin_unlock_irqrestore(&g_dma_state.lock, flags);
 
   return OS_RESULT_OK;
 }
@@ -852,6 +873,7 @@ uint32_t stm32h7_dma_stop_sync(const os_dma_token *token, uint32_t total_length)
       return 0u;
     }
 
+  ch->listener = NULL;
   disable_all_stream_irqs(&ch->hal, hw->is_bdma);
   dma_hw_disable(hw);
   spin_unlock_irqrestore(&g_dma_state.lock, flags);
@@ -862,10 +884,17 @@ uint32_t stm32h7_dma_stop_sync(const os_dma_token *token, uint32_t total_length)
     }
 
   flags = spin_lock_irqsave(&g_dma_state.lock);
-  rem = dma_hw_get_ndtr(hw);
-  clear_all_stream_flags(&ch->hal, hw->is_bdma);
-  ch->active = false;
-  ch->listener = NULL;
+  if (ch->reserved && ch->hw == hw && ch->hal.Instance != NULL)
+    {
+      rem = dma_hw_get_ndtr(hw);
+      clear_all_stream_flags(&ch->hal, hw->is_bdma);
+      ch->active = false;
+      ch->listener = NULL;
+    }
+  else
+    {
+      rem = total_length;
+    }
   spin_unlock_irqrestore(&g_dma_state.lock, flags);
 
   if (total_length == 0u || rem > total_length)

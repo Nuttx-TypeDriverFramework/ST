@@ -946,6 +946,14 @@ static os_result stm32h7_spi_probe(
   port->irq_listener.on_irq = stm32h7_spi_irq_handler;
   spin_lock_init(&port->lock);
 
+  if (fam_cfg->dma.tx_mode > OS_TRANSPORT_DMA ||
+      fam_cfg->dma.rx_mode > OS_TRANSPORT_DMA ||
+      fam_cfg->dma.tx_mode != fam_cfg->dma.rx_mode)
+    {
+      memset(port, 0, sizeof(*port));
+      return SPI_HW_RES(OS_CONFIG_CONFLICT);
+    }
+
 #ifdef CONFIG_OS_DMA
   port->rx_dma_listener.on_dma_event = on_spi_rx_dma_event;
   port->tx_dma_listener.on_dma_event = on_spi_tx_dma_event;
@@ -967,7 +975,8 @@ static os_result stm32h7_spi_probe(
     }
 #endif
 
-  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
+  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL ||
+      fam_cfg->dma.rx_mode != OS_TRANSPORT_POLL)
     {
       res = os_device_irq_attach(dev, 0u, &port->irq_listener);
       if (res.code != OS_OK)

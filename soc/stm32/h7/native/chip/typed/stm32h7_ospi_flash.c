@@ -229,6 +229,8 @@ static void stm32h7_ospi_isr(os_irq_listener *self)
   if (st->probed && st->hospi.Instance != NULL)
     {
       HAL_OSPI_IRQHandler(&st->hospi);
+      /* ARM AN321 §4.2: drain posted OCTOSPI FCR clears before IRQ exit. */
+      __DSB();
     }
 }
 
@@ -267,6 +269,63 @@ void HAL_OSPI_AbortCpltCallback(OSPI_HandleTypeDef *hospi)
   ospi_signal_complete(st, true);
 }
 
+/* Unified 100% HAL/LL recovery helper matching qspi_recover_abort() rigor:
+ *   1. Mask all OCTOSPI interrupts + __DSB() before HAL_OSPI_Abort().
+ *   2. Run HAL_OSPI_Abort() whenever State != READY or SR.BUSY != 0.
+ *   3. Fall back to HAL_OSPI_DeInit() -> AHB3 RCC pulse-reset -> HAL_OSPI_Init()
+ *      if HAL_OSPI_Abort() fails or State/BUSY fails to clear.
+ */
+static __attribute__((noinline)) bool ospi_abort_irq_xfer(
+    stm32h7_ospi_flash_state *st)
+{
+  irqstate_t flags;
+  HAL_StatusTypeDef abort_rc = HAL_OK;
+  bool need_abort;
+  bool need_reset;
+
+  flags = spin_lock_irqsave(&st->lock);
+  __HAL_OSPI_DISABLE_IT(&st->hospi,
+                        HAL_OSPI_IT_TO | HAL_OSPI_IT_SM |
+                        HAL_OSPI_IT_FT | HAL_OSPI_IT_TC | HAL_OSPI_IT_TE);
+  __DSB();
+  need_abort = (HAL_OSPI_GetState(&st->hospi) != HAL_OSPI_STATE_READY) ||
+               (__HAL_OSPI_GET_FLAG(&st->hospi, HAL_OSPI_FLAG_BUSY) != RESET);
+  spin_unlock_irqrestore(&st->lock, flags);
+
+  if (need_abort)
+    {
+      abort_rc = HAL_OSPI_Abort(&st->hospi);
+    }
+
+  need_reset = (abort_rc != HAL_OK) ||
+               (HAL_OSPI_GetState(&st->hospi) != HAL_OSPI_STATE_READY) ||
+               (__HAL_OSPI_GET_FLAG(&st->hospi, HAL_OSPI_FLAG_BUSY) != RESET);
+  if (need_reset)
+    {
+      uint32_t periph_mask = (st->cfg != NULL &&
+                              st->cfg->reg_base == (uintptr_t)OCTOSPI2_R_BASE) ?
+                             LL_AHB3_GRP1_PERIPH_OSPI2 :
+                             LL_AHB3_GRP1_PERIPH_OSPI1;
+      (void)HAL_OSPI_DeInit(&st->hospi);
+      (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
+                                         periph_mask,
+                                         true,
+                                         true);
+      __DSB();
+      if (HAL_OSPI_Init(&st->hospi) != HAL_OK)
+        {
+          return false;
+        }
+    }
+
+  __HAL_OSPI_CLEAR_FLAG(&st->hospi,
+                        HAL_OSPI_FLAG_TC | HAL_OSPI_FLAG_TE |
+                        HAL_OSPI_FLAG_SM | HAL_OSPI_FLAG_TO);
+
+  return (HAL_OSPI_GetState(&st->hospi) == HAL_OSPI_STATE_READY) &&
+         (__HAL_OSPI_GET_FLAG(&st->hospi, HAL_OSPI_FLAG_BUSY) == RESET);
+}
+
 static os_result ospi_send_simple_cmd(stm32h7_ospi_flash_state *st,
                                       uint8_t opcode,
                                       uint32_t timeout_ms)
@@ -276,6 +335,7 @@ static os_result ospi_send_simple_cmd(stm32h7_ospi_flash_state *st,
   ospi_init_base_cmd(&cmd, opcode);
   if (HAL_OSPI_Command(&st->hospi, &cmd, timeout_ms) != HAL_OK)
     {
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, opcode);
     }
 
@@ -296,12 +356,13 @@ static os_result ospi_read_reg(stm32h7_ospi_flash_state *st,
 
   if (HAL_OSPI_Command(&st->hospi, &cmd, timeout_ms) != HAL_OK)
     {
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, opcode);
     }
 
   if (HAL_OSPI_Receive(&st->hospi, buf, timeout_ms) != HAL_OK)
     {
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, opcode);
     }
 
@@ -322,12 +383,13 @@ static os_result ospi_write_reg1(stm32h7_ospi_flash_state *st,
 
   if (HAL_OSPI_Command(&st->hospi, &cmd, timeout_ms) != HAL_OK)
     {
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, opcode);
     }
 
   if (HAL_OSPI_Transmit(&st->hospi, &data, timeout_ms) != HAL_OK)
     {
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, opcode);
     }
 
@@ -419,32 +481,6 @@ static os_result ospi_wait_wip_clear(stm32h7_ospi_flash_state *st,
     }
 }
 
-static void ospi_abort_irq_xfer(stm32h7_ospi_flash_state *st)
-{
-  irqstate_t flags;
-  bool need_abort;
-
-  /* Mask all OCTOSPI interrupts BEFORE HAL_OSPI_Abort() so an in-flight
-   * RX/TX completion cannot leave SR.TCF latched with IT_TC still armed
-   * (ST HAL HAL_OSPI_Abort does not disable IT_TC/IT_FT/IT_TE, which would
-   * otherwise trigger an infinite IRQ storm in HAL_OSPI_IRQHandler).
-   */
-  flags = spin_lock_irqsave(&st->lock);
-  __HAL_OSPI_DISABLE_IT(&st->hospi,
-                        HAL_OSPI_IT_TO | HAL_OSPI_IT_SM |
-                        HAL_OSPI_IT_FT | HAL_OSPI_IT_TC | HAL_OSPI_IT_TE);
-  __DSB();
-  need_abort = (st->hospi.State != HAL_OSPI_STATE_READY);
-  spin_unlock_irqrestore(&st->lock, flags);
-
-  if (need_abort)
-    {
-      (void)HAL_OSPI_Abort(&st->hospi);
-    }
-
-  __HAL_OSPI_CLEAR_FLAG(&st->hospi, HAL_OSPI_FLAG_TC | HAL_OSPI_FLAG_TE);
-}
-
 static os_result ospi_wait_irq_xfer(stm32h7_ospi_flash_state *st,
                                     os_deadline deadline)
 {
@@ -464,24 +500,31 @@ static os_result ospi_wait_irq_xfer(stm32h7_ospi_flash_state *st,
 
       if (done)
         {
+          uint32_t err_code = st->hospi.ErrorCode;
+
+          if (err || aborted)
+            {
+              (void)ospi_abort_irq_xfer(st);
+            }
+
           if (aborted)
             {
               return OSPI_RES(OS_CANCELLED);
             }
 
-          return err ? OSPI_ERR(OS_IO_ERROR, st->hospi.ErrorCode) : OS_RESULT_OK;
+          return err ? OSPI_ERR(OS_IO_ERROR, err_code) : OS_RESULT_OK;
         }
 
       if (aborted)
         {
-          ospi_abort_irq_xfer(st);
+          (void)ospi_abort_irq_xfer(st);
           return OSPI_RES(OS_CANCELLED);
         }
 
       wres = os_typed_sem_wait_deadline(&st->xfer_sem, deadline, OS_DOMAIN_STORAGE);
       if (wres.code != OS_OK)
         {
-          ospi_abort_irq_xfer(st);
+          (void)ospi_abort_irq_xfer(st);
           return st->abort_requested ? OSPI_RES(OS_CANCELLED) : wres;
         }
     }
@@ -630,7 +673,7 @@ static os_result stm32h7_ospi_read(os_mtd_backend *hw,
 
       if (HAL_OSPI_Command(&st->hospi, &cmd, hal_ms) != HAL_OK)
         {
-          (void)HAL_OSPI_Abort(&st->hospi);
+          (void)ospi_abort_irq_xfer(st);
           return OSPI_ERR(OS_IO_ERROR, 10u);
         }
 
@@ -641,7 +684,7 @@ static os_result stm32h7_ospi_read(os_mtd_backend *hw,
           (void)ospi_prepare_irq_xfer(st);
           if (HAL_OSPI_Receive_IT(&st->hospi, buf + done) != HAL_OK)
             {
-              ospi_abort_irq_xfer(st);
+              (void)ospi_abort_irq_xfer(st);
               return OSPI_ERR(OS_IO_ERROR, 11u);
             }
 
@@ -656,7 +699,7 @@ static os_result stm32h7_ospi_read(os_mtd_backend *hw,
           if (HAL_OSPI_Receive(&st->hospi, buf + done, hal_ms) != HAL_OK)
             {
               uint32_t err = st->hospi.ErrorCode;
-              (void)HAL_OSPI_Abort(&st->hospi);
+              (void)ospi_abort_irq_xfer(st);
               return (err & HAL_OSPI_ERROR_TIMEOUT) != 0u ?
                      OSPI_RES(OS_TIMEOUT) : OSPI_ERR(OS_IO_ERROR, 12u);
             }
@@ -748,7 +791,7 @@ static os_result stm32h7_ospi_write(os_mtd_backend *hw,
 
       if (HAL_OSPI_Command(&st->hospi, &cmd, hal_ms) != HAL_OK)
         {
-          (void)HAL_OSPI_Abort(&st->hospi);
+          (void)ospi_abort_irq_xfer(st);
           return OSPI_ERR(OS_IO_ERROR, 20u);
         }
 
@@ -757,7 +800,7 @@ static os_result stm32h7_ospi_write(os_mtd_backend *hw,
           (void)ospi_prepare_irq_xfer(st);
           if (HAL_OSPI_Transmit_IT(&st->hospi, st->tx_page_buf) != HAL_OK)
             {
-              ospi_abort_irq_xfer(st);
+              (void)ospi_abort_irq_xfer(st);
               return OSPI_ERR(OS_IO_ERROR, 21u);
             }
 
@@ -772,7 +815,7 @@ static os_result stm32h7_ospi_write(os_mtd_backend *hw,
           if (HAL_OSPI_Transmit(&st->hospi, st->tx_page_buf, hal_ms) != HAL_OK)
             {
               uint32_t err = st->hospi.ErrorCode;
-              (void)HAL_OSPI_Abort(&st->hospi);
+              (void)ospi_abort_irq_xfer(st);
               return (err & HAL_OSPI_ERROR_TIMEOUT) != 0u ?
                      OSPI_RES(OS_TIMEOUT) : OSPI_ERR(OS_IO_ERROR, 22u);
             }
@@ -869,7 +912,7 @@ static os_result stm32h7_ospi_erase(os_mtd_backend *hw,
 
       if (HAL_OSPI_Command(&st->hospi, &cmd, hal_ms) != HAL_OK)
         {
-          (void)HAL_OSPI_Abort(&st->hospi);
+          (void)ospi_abort_irq_xfer(st);
           return OSPI_ERR(OS_IO_ERROR, 30u);
         }
 
@@ -939,7 +982,7 @@ static os_result stm32h7_ospi_xip_enter(os_mtd_backend *hw,
                            1u);
   if (HAL_OSPI_Command(&st->hospi, &cmd, hal_ms) != HAL_OK)
     {
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, 40u);
     }
 
@@ -951,7 +994,7 @@ static os_result stm32h7_ospi_xip_enter(os_mtd_backend *hw,
   cmd.NbData        = 1u;
   if (HAL_OSPI_Command(&st->hospi, &cmd, hal_ms) != HAL_OK)
     {
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, 41u);
     }
 
@@ -960,7 +1003,7 @@ static os_result stm32h7_ospi_xip_enter(os_mtd_backend *hw,
   mm_cfg.TimeOutPeriod     = 0u;
   if (HAL_OSPI_MemoryMapped(&st->hospi, &mm_cfg) != HAL_OK)
     {
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return OSPI_ERR(OS_IO_ERROR, 42u);
     }
 
@@ -983,7 +1026,7 @@ static os_result stm32h7_ospi_xip_enter(os_mtd_backend *hw,
                                           st->cfg->allow_xip_execute);
   if (res.code != OS_OK)
     {
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return res;
     }
 
@@ -1010,7 +1053,7 @@ static os_result stm32h7_ospi_xip_enter(os_mtd_backend *hw,
       up_invalidate_icache_all();
       __DSB();
       __ISB();
-      (void)HAL_OSPI_Abort(&st->hospi);
+      (void)ospi_abort_irq_xfer(st);
       return res;
     }
 
@@ -1029,7 +1072,6 @@ static os_result stm32h7_ospi_xip_exit(os_mtd_backend *hw)
 {
   stm32h7_ospi_flash_state *st =
       OS_CONTAINER_OF(hw, stm32h7_ospi_flash_state, backend);
-  HAL_StatusTypeDef hal_rc;
   irqstate_t flags;
 
   if (!st->probed || st->cfg == NULL)
@@ -1064,13 +1106,11 @@ static os_result stm32h7_ospi_xip_exit(os_mtd_backend *hw)
   __DSB();
   __ISB();
 
-  /* 4. Abort memory-mapped mode and return OCTOSPI to Indirect mode */
-  hal_rc = HAL_OSPI_Abort(&st->hospi);
-
-  /* 5. Clear active flag ONLY on HAL_OK so a retry of os_mtd_xip_exit()
-   *    will not short-circuit past HAL_OSPI_Abort() after a transient failure.
+  /* 4. Abort/recover memory-mapped mode back to Indirect READY && !BUSY.
+   * 5. Clear active flag ONLY on full recovery so a retry of os_mtd_xip_exit()
+   *    will not short-circuit after a transient failure.
    */
-  if (hal_rc == HAL_OK)
+  if (ospi_abort_irq_xfer(st))
     {
       flags = spin_lock_irqsave(&st->lock);
       st->xip_active = false;
@@ -1189,7 +1229,7 @@ static os_result validate_hw_config(
       return OSPI_ERR(OS_INVALID_ARGUMENT, 9u);
     }
 
-  if (cfg->quad_read_dummy > 31u ||
+  if (cfg->quad_read_dummy < 2u || cfg->quad_read_dummy > 31u ||
       cfg->quad_prog_cmd == 0u ||
       cfg->sector_erase_cmd == 0u)
     {

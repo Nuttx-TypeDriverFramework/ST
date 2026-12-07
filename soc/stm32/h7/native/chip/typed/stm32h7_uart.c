@@ -112,16 +112,28 @@ static void on_rx_dma_event(stm32h7_dma_listener *dma_self, uint32_t events)
 {
   stm32h7_uart_port *port =
       OS_CONTAINER_OF(dma_self, stm32h7_uart_port, rx_dma_listener);
+  os_uart_port *family_port;
   uint32_t rx_flags = 0u;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&port->lock);
+  if (!port->rx_running || !port->active_rx_dma)
+    {
+      spin_unlock_irqrestore(&port->lock, flags);
+      return;
+    }
+
+  family_port = port->family_port;
+  spin_unlock_irqrestore(&port->lock, flags);
 
   if ((events & STM32H7_DMA_EV_ERROR) != 0u)
     {
       rx_flags |= OS_UART_RX_ERROR;
     }
 
-  if (port->family_port != NULL)
+  if (family_port != NULL)
     {
-      os_uart_backend_rx_event(port->family_port, rx_flags);
+      os_uart_backend_rx_event(family_port, rx_flags);
     }
 }
 
@@ -375,7 +387,7 @@ static os_result uart_configure(os_uart_backend *hw,
   uint64_t ker_hz64 = 0u;
   uint32_t ker_hz;
   uint32_t div;
-  uint32_t real_baud;
+  uint32_t real_baud = 0u;
   uint32_t err_baud;
   uint32_t word_len;
   HAL_StatusTypeDef hal_rc;
@@ -386,11 +398,19 @@ static os_result uart_configure(os_uart_backend *hw,
       return UART_RES(OS_INVALID_ARGUMENT);
     }
 
+  const bool is_lpuart = IS_LPUART_INSTANCE(port->hw_cfg->instance);
+  uint32_t clock_prescaler = UART_PRESCALER_DIV1;
+
   if ((line->data_bits != 7u && line->data_bits != 8u) ||
       line->parity > OS_UART_PARITY_ODD ||
       (line->stop_half_bits != 2u &&
        line->stop_half_bits != 3u &&
        line->stop_half_bits != 4u))
+    {
+      return UART_RES(OS_UNSUPPORTED);
+    }
+
+  if (is_lpuart && line->stop_half_bits == 3u)
     {
       return UART_RES(OS_UNSUPPORTED);
     }
@@ -401,21 +421,92 @@ static os_result uart_configure(os_uart_backend *hw,
       return UART_RES(OS_UNSUPPORTED);
     }
   ker_hz = (uint32_t)ker_hz64;
-  if (line->baudrate == 0u ||
-      UINT64_C(16) * line->baudrate > ker_hz ||
-      UINT64_C(65535) * line->baudrate < ker_hz)
+  if (line->baudrate == 0u)
     {
       return UART_RES(OS_UNSUPPORTED);
     }
 
-  div = (ker_hz + line->baudrate / 2u) / line->baudrate;
-  real_baud = (ker_hz + div / 2u) / div;
-  err_baud = real_baud > line->baudrate ?
-             (real_baud - line->baudrate) :
-             (line->baudrate - real_baud);
-  if ((uint64_t)err_baud * 50u > line->baudrate)
+  if (is_lpuart)
     {
-      return UART_RES(OS_UNSUPPORTED);
+      static const struct
+      {
+        uint32_t hal_presc;
+        uint16_t div_factor;
+      } k_lpuart_presc[] =
+      {
+        { UART_PRESCALER_DIV1,   1u   },
+        { UART_PRESCALER_DIV2,   2u   },
+        { UART_PRESCALER_DIV4,   4u   },
+        { UART_PRESCALER_DIV6,   6u   },
+        { UART_PRESCALER_DIV8,   8u   },
+        { UART_PRESCALER_DIV10,  10u  },
+        { UART_PRESCALER_DIV12,  12u  },
+        { UART_PRESCALER_DIV16,  16u  },
+        { UART_PRESCALER_DIV32,  32u  },
+        { UART_PRESCALER_DIV64,  64u  },
+        { UART_PRESCALER_DIV128, 128u },
+        { UART_PRESCALER_DIV256, 256u }
+      };
+      bool found = false;
+      uint32_t idx;
+
+      for (idx = 0u;
+           idx < (uint32_t)(sizeof(k_lpuart_presc) / sizeof(k_lpuart_presc[0]));
+           idx++)
+        {
+          uint32_t ker_pres = ker_hz / k_lpuart_presc[idx].div_factor;
+          uint64_t brr;
+          uint64_t real_b;
+          uint64_t err_b;
+
+          if ((uint64_t)ker_pres < UINT64_C(3) * line->baudrate ||
+              (uint64_t)ker_pres > UINT64_C(4096) * line->baudrate)
+            {
+              continue;
+            }
+
+          brr = (UINT64_C(256) * ker_pres + (uint64_t)(line->baudrate / 2u)) /
+                line->baudrate;
+          if (brr < UINT64_C(0x300) || brr > UINT64_C(0xFFFFF))
+            {
+              continue;
+            }
+
+          real_b = (UINT64_C(256) * ker_pres + brr / 2u) / brr;
+          err_b = real_b > line->baudrate ?
+                  (real_b - line->baudrate) :
+                  (line->baudrate - real_b);
+          if (err_b * 50u <= line->baudrate)
+            {
+              clock_prescaler = k_lpuart_presc[idx].hal_presc;
+              real_baud = (uint32_t)real_b;
+              found = true;
+              break;
+            }
+        }
+
+      if (!found)
+        {
+          return UART_RES(OS_UNSUPPORTED);
+        }
+    }
+  else
+    {
+      if (UINT64_C(16) * line->baudrate > ker_hz ||
+          UINT64_C(65535) * line->baudrate < ker_hz)
+        {
+          return UART_RES(OS_UNSUPPORTED);
+        }
+
+      div = (ker_hz + line->baudrate / 2u) / line->baudrate;
+      real_baud = (ker_hz + div / 2u) / div;
+      err_baud = real_baud > line->baudrate ?
+                 (real_baud - line->baudrate) :
+                 (line->baudrate - real_baud);
+      if ((uint64_t)err_baud * 50u > line->baudrate)
+        {
+          return UART_RES(OS_UNSUPPORTED);
+        }
     }
 
   if (line->parity == OS_UART_PARITY_NONE)
@@ -455,7 +546,7 @@ static os_result uart_configure(os_uart_backend *hw,
   port->hal.Init.HwFlowCtl      = UART_HWCONTROL_NONE;
   port->hal.Init.OverSampling   = UART_OVERSAMPLING_16;
   port->hal.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
-  port->hal.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  port->hal.Init.ClockPrescaler = clock_prescaler;
   spin_unlock_irqrestore(&port->lock, flags);
 
   stm32h7_early_uart_release((uintptr_t)port->hw_cfg->instance);

@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stm32h7_cmsis.h>
+#include <stm32h7xx_ll_lpuart.h>
 #include <stm32h7xx_ll_usart.h>
 
 enum early_uart_state
@@ -102,6 +103,9 @@ static void retire_stage0_resources(bool gate_unclaimed_clock)
 void stm32h7_early_uart_init(const stm32h7_early_uart_config_t *cfg)
 {
   stm32h7_pin_spec tx_spec;
+  USART_TypeDef *regs;
+  bool is_lpuart;
+  uint32_t lpuart_prescaler = LL_LPUART_PRESCALER_DIV1;
   uint32_t ker_hz;
   uint32_t div;
 
@@ -126,13 +130,72 @@ void stm32h7_early_uart_init(const stm32h7_early_uart_config_t *cfg)
       return;
     }
 
-  div = __LL_USART_DIV_SAMPLING16(ker_hz, LL_USART_PRESCALER_DIV1,
-                                  cfg->baudrate);
-  if (div < 16u || div > 65535u)
+  regs = (USART_TypeDef *)cfg->register_base;
+  is_lpuart = IS_LPUART_INSTANCE(regs);
+  if (is_lpuart)
     {
-      stm32h7_rcc_release_early_clock((uint8_t)cfg->bus_group,
-                                      cfg->ll_bus_periph);
-      return;
+      static const struct
+      {
+        uint32_t ll_presc;
+        uint16_t div_factor;
+      } k_lp_presc[] =
+      {
+        { LL_LPUART_PRESCALER_DIV1,   1u   },
+        { LL_LPUART_PRESCALER_DIV2,   2u   },
+        { LL_LPUART_PRESCALER_DIV4,   4u   },
+        { LL_LPUART_PRESCALER_DIV6,   6u   },
+        { LL_LPUART_PRESCALER_DIV8,   8u   },
+        { LL_LPUART_PRESCALER_DIV10,  10u  },
+        { LL_LPUART_PRESCALER_DIV12,  12u  },
+        { LL_LPUART_PRESCALER_DIV16,  16u  },
+        { LL_LPUART_PRESCALER_DIV32,  32u  },
+        { LL_LPUART_PRESCALER_DIV64,  64u  },
+        { LL_LPUART_PRESCALER_DIV128, 128u },
+        { LL_LPUART_PRESCALER_DIV256, 256u }
+      };
+      bool found = false;
+      uint32_t idx;
+
+      for (idx = 0u;
+           idx < (uint32_t)(sizeof(k_lp_presc) / sizeof(k_lp_presc[0]));
+           idx++)
+        {
+          uint32_t ker_pres = ker_hz / k_lp_presc[idx].div_factor;
+          uint64_t brr;
+
+          if ((uint64_t)ker_pres < UINT64_C(3) * cfg->baudrate ||
+              (uint64_t)ker_pres > UINT64_C(4096) * cfg->baudrate)
+            {
+              continue;
+            }
+
+          brr = (UINT64_C(256) * ker_pres + (uint64_t)(cfg->baudrate / 2u)) /
+                cfg->baudrate;
+          if (brr >= UINT64_C(0x300) && brr <= UINT64_C(0xFFFFF))
+            {
+              lpuart_prescaler = k_lp_presc[idx].ll_presc;
+              found = true;
+              break;
+            }
+        }
+
+      if (!found)
+        {
+          stm32h7_rcc_release_early_clock((uint8_t)cfg->bus_group,
+                                          cfg->ll_bus_periph);
+          return;
+        }
+    }
+  else
+    {
+      div = __LL_USART_DIV_SAMPLING16(ker_hz, LL_USART_PRESCALER_DIV1,
+                                      cfg->baudrate);
+      if (div < 16u || div > 65535u)
+        {
+          stm32h7_rcc_release_early_clock((uint8_t)cfg->bus_group,
+                                          cfg->ll_bus_periph);
+          return;
+        }
     }
 
   /* H6: Register early console TX pin through GPIO Provider */
@@ -199,12 +262,25 @@ void stm32h7_early_uart_init(const stm32h7_early_uart_config_t *cfg)
   g_stage0_tx_alternate  = cfg->tx_alternate;
   g_stage0_held          = true;
 
-  LL_USART_ConfigCharacter(g_console_regs, LL_USART_DATAWIDTH_8B,
-                           LL_USART_PARITY_NONE, LL_USART_STOPBITS_1);
-  LL_USART_SetBaudRate(g_console_regs, ker_hz, LL_USART_PRESCALER_DIV1,
-                       LL_USART_OVERSAMPLING_16, cfg->baudrate);
-  LL_USART_SetTransferDirection(g_console_regs, LL_USART_DIRECTION_TX);
-  LL_USART_Enable(g_console_regs);
+  if (is_lpuart)
+    {
+      LL_LPUART_ConfigCharacter(g_console_regs, LL_LPUART_DATAWIDTH_8B,
+                                LL_LPUART_PARITY_NONE, LL_LPUART_STOPBITS_1);
+      LL_LPUART_SetPrescaler(g_console_regs, lpuart_prescaler);
+      LL_LPUART_SetBaudRate(g_console_regs, ker_hz, lpuart_prescaler,
+                            cfg->baudrate);
+      LL_LPUART_SetTransferDirection(g_console_regs, LL_LPUART_DIRECTION_TX);
+      LL_LPUART_Enable(g_console_regs);
+    }
+  else
+    {
+      LL_USART_ConfigCharacter(g_console_regs, LL_USART_DATAWIDTH_8B,
+                               LL_USART_PARITY_NONE, LL_USART_STOPBITS_1);
+      LL_USART_SetBaudRate(g_console_regs, ker_hz, LL_USART_PRESCALER_DIV1,
+                           LL_USART_OVERSAMPLING_16, cfg->baudrate);
+      LL_USART_SetTransferDirection(g_console_regs, LL_USART_DIRECTION_TX);
+      LL_USART_Enable(g_console_regs);
+    }
   g_early_state = EARLY_UART_ACTIVE;
 }
 
@@ -384,9 +460,22 @@ void stm32h7_early_uart_notify_driver_active(uintptr_t reg_base,
   __set_PRIMASK(primask);
 }
 
+bool stm32h7_early_uart_uses_bus_clock(uint8_t bus_group,
+                                       uint32_t ll_bus_periph)
+{
+  return g_stage0_held &&
+         g_stage0_regs != NULL &&
+         bus_group == g_stage0_bus_group &&
+         (ll_bus_periph & g_stage0_bus_periph) != 0u;
+}
+
 void stm32h7_early_uart_release_bus_clock(uint8_t bus_group,
                                           uint32_t ll_bus_periph)
 {
+  /* Retire ONLY Stage-0 early console outside g_rcc_lock; never clobber an
+   * active EARLY_UART_HANDED_OFF driver whose detach is guarded strictly
+   * inside g_rcc_lock right before gating off disable_mask.
+   */
   if (g_stage0_held &&
       g_stage0_regs != NULL &&
       bus_group == g_stage0_bus_group &&
@@ -394,11 +483,58 @@ void stm32h7_early_uart_release_bus_clock(uint8_t bus_group,
     {
       retire_stage0_resources(false);
     }
+}
+
+bool stm32h7_early_uart_detach_bus_clock_locked(uint8_t bus_group,
+                                                uint32_t ll_bus_periph,
+                                                uint32_t *out_tx_port_index,
+                                                uint32_t *out_tx_pin_mask)
+{
+  bool release_pin = false;
+
+  if (out_tx_port_index != NULL)
+    {
+      *out_tx_port_index = 0u;
+    }
+
+  if (out_tx_pin_mask != NULL)
+    {
+      *out_tx_pin_mask = 0u;
+    }
+
+  if (g_stage0_held &&
+      g_stage0_regs != NULL &&
+      bus_group == g_stage0_bus_group &&
+      (ll_bus_periph & g_stage0_bus_periph) != 0u)
+    {
+      g_stage0_held = false;
+      if (g_early_state == EARLY_UART_ACTIVE &&
+          g_console_regs == g_stage0_regs)
+        {
+          g_early_state       = EARLY_UART_OFF;
+          g_active_bus_group  = 0u;
+          g_active_bus_periph = 0u;
+        }
+      LL_USART_Disable(g_stage0_regs);
+      if (out_tx_port_index != NULL)
+        {
+          *out_tx_port_index = g_stage0_tx_port_index;
+        }
+      if (out_tx_pin_mask != NULL)
+        {
+          *out_tx_pin_mask = g_stage0_tx_pin_mask;
+        }
+      release_pin = true;
+    }
 
   if (g_console_regs != NULL &&
       bus_group == g_active_bus_group &&
       (ll_bus_periph & g_active_bus_periph) != 0u)
     {
-      release_internal((uintptr_t)g_console_regs, false);
+      g_early_state       = EARLY_UART_OFF;
+      g_active_bus_group  = 0u;
+      g_active_bus_periph = 0u;
     }
+
+  return release_pin;
 }

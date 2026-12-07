@@ -20,6 +20,7 @@
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_bus.h>
 #include <stm32h7xx_ll_rcc.h>
+#include <stm32h7xx_ll_system.h>
 
 extern uint8_t _sbss[];
 extern uint8_t _ebss[];
@@ -69,6 +70,7 @@ extern void irq_initialize(void);
 #endif
 
 static spinlock_t g_bus_clk_lock = SP_UNLOCKED;
+static spinlock_t g_syscfg_lock = SP_UNLOCKED;
 
 const uintptr_t g_idle_topstack =
     (uintptr_t)_ebss + CONFIG_IDLETHREAD_STACKSIZE;
@@ -451,12 +453,70 @@ void stm32h7_mpu_reset_external_ram_regions(void)
   stm32h7_mpu_disable_region(MPU_REGION_NUMBER11);
 }
 
+void stm32h7_syscfg_config_analog_switch(uint32_t switch_id, uint32_t state)
+{
+  irqstate_t flags;
+
+  (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_APB4_GRP1,
+                                     LL_APB4_GRP1_PERIPH_SYSCFG,
+                                     true, false);
+  flags = spin_lock_irqsave(&g_syscfg_lock);
+  HAL_SYSCFG_AnalogSwitchConfig(switch_id, state);
+  (void)SYSCFG->PMCR;
+  spin_unlock_irqrestore(&g_syscfg_lock, flags);
+}
+
+void stm32h7_syscfg_eth_interface_select(uint32_t eth_interface)
+{
+#if defined(SYSCFG_PMCR_EPIS_SEL)
+  irqstate_t flags;
+
+  (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_APB4_GRP1,
+                                     LL_APB4_GRP1_PERIPH_SYSCFG,
+                                     true, false);
+  flags = spin_lock_irqsave(&g_syscfg_lock);
+  HAL_SYSCFG_ETHInterfaceSelect(eth_interface);
+  (void)SYSCFG->PMCR;
+  spin_unlock_irqrestore(&g_syscfg_lock, flags);
+#else
+  (void)eth_interface;
+#endif
+}
+
+void stm32h7_syscfg_i2c_fast_mode_plus(uint32_t fmp_mask, bool enable)
+{
+  irqstate_t flags;
+
+  if (fmp_mask == 0u)
+    {
+      return;
+    }
+
+  (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_APB4_GRP1,
+                                     LL_APB4_GRP1_PERIPH_SYSCFG,
+                                     true, false);
+  flags = spin_lock_irqsave(&g_syscfg_lock);
+  if (enable)
+    {
+      LL_SYSCFG_EnableFastModePlus(fmp_mask);
+    }
+  else
+    {
+      LL_SYSCFG_DisableFastModePlus(fmp_mask);
+    }
+  (void)SYSCFG->PMCR;
+  spin_unlock_irqrestore(&g_syscfg_lock, flags);
+}
+
 void stm32h7_enable_io_compensation(void)
 {
   uint32_t tries;
+  irqstate_t flags;
 
-  /* RM0468 §12.3.7: Enable SYSCFG clock first so CCCSR read is valid */
-  __HAL_RCC_SYSCFG_CLK_ENABLE();
+  /* RM0468 §12.3.7: Enable SYSCFG clock first via synchronized APB4 helper */
+  (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_APB4_GRP1,
+                                     LL_APB4_GRP1_PERIPH_SYSCFG,
+                                     true, false);
   __DSB();
 
   if ((SYSCFG->CCCSR & SYSCFG_CCCSR_READY) != 0u)
@@ -465,7 +525,10 @@ void stm32h7_enable_io_compensation(void)
     }
 
   /* CSI clock is required by the STM32H7 I/O compensation cell */
+  flags = spin_lock_irqsave(&g_bus_clk_lock);
   __HAL_RCC_CSI_ENABLE();
+  spin_unlock_irqrestore(&g_bus_clk_lock, flags);
+
   for (tries = 0u; tries < 2000u; tries++)
     {
       if (__HAL_RCC_GET_FLAG(RCC_FLAG_CSIRDY) != 0u)
@@ -482,7 +545,10 @@ void stm32h7_enable_io_compensation(void)
     }
 
   /* Enable standard I/O compensation cell only (NEVER set HSLV at 3.3V) */
+  flags = spin_lock_irqsave(&g_syscfg_lock);
   HAL_EnableCompensationCell();
+  spin_unlock_irqrestore(&g_syscfg_lock, flags);
+
   for (tries = 0u; tries < 2000u; tries++)
     {
       if ((SYSCFG->CCCSR & SYSCFG_CCCSR_READY) != 0u)
@@ -1446,7 +1512,7 @@ HAL_StatusTypeDef HAL_InitTick(uint32_t TickPriority)
 {
   irqstate_t flags = up_irq_save();
 
-  (void)hal_advance_dwt();
+  hal_reanchor_clock_hz(SystemCoreClock);
   if (TickPriority < (1UL << __NVIC_PRIO_BITS))
     {
       uwTickPrio = TickPriority;

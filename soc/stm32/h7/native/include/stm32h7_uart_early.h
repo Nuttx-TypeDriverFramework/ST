@@ -42,8 +42,14 @@ void stm32h7_early_uart_notify_driver_active(uintptr_t reg_base,
                                              uint32_t ll_bus_periph,
                                              bool is_chosen_console,
                                              bool active);
+bool stm32h7_early_uart_uses_bus_clock(uint8_t bus_group,
+                                       uint32_t ll_bus_periph);
 void stm32h7_early_uart_release_bus_clock(uint8_t bus_group,
                                           uint32_t ll_bus_periph);
+bool stm32h7_early_uart_detach_bus_clock_locked(uint8_t bus_group,
+                                                uint32_t ll_bus_periph,
+                                                uint32_t *out_tx_port_index,
+                                                uint32_t *out_tx_pin_mask);
 
 #ifdef __cplusplus
 }

@@ -11,6 +11,7 @@
  */
 #include <nuttx/config.h>
 #include <nuttx/irq.h>
+#include <nuttx/mutex.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
@@ -18,6 +19,7 @@
 #include <arch/chip/stm32h7_mdma.h>
 #include <arch/chip/stm32h7_variant.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -33,6 +35,7 @@ typedef struct stm32h7_mdma_slot
 
 typedef struct stm32h7_mdma_state
 {
+  mutex_t           ctrl_lock;
   spinlock_t        lock;
   os_irq_listener   irq_listener;
   stm32h7_mdma_slot slots[STM32H7_MDMA_CHANNELS];
@@ -42,7 +45,8 @@ typedef struct stm32h7_mdma_state
 
 static stm32h7_mdma_state g_mdma =
 {
-  .lock = SP_UNLOCKED
+  .ctrl_lock = NXMUTEX_INITIALIZER,
+  .lock      = SP_UNLOCKED
 };
 
 static MDMA_Channel_TypeDef *const k_mdma_channels[STM32H7_MDMA_CHANNELS] =
@@ -107,6 +111,7 @@ os_result stm32h7_mdma_claim(uint8_t ch,
   os_result rc;
   irqstate_t flags;
   bool first;
+  int lret;
 
   if (ch >= STM32H7_MDMA_CHANNELS || hmdma == NULL ||
       irq_prio < 8u || irq_prio >= (1u << __NVIC_PRIO_BITS))
@@ -114,35 +119,44 @@ os_result stm32h7_mdma_claim(uint8_t ch,
       return MDMA_RES(OS_INVALID_ARGUMENT);
     }
 
-  /* Ensure MDMA AHB3 clock is enabled before any channel slot is visible. */
-  if (!stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
-                                    LL_AHB3_GRP1_PERIPH_MDMA,
-                                    true, false))
+  do
     {
-      return MDMA_RES(OS_IO_ERROR);
+      lret = nxmutex_lock(&g_mdma.ctrl_lock);
+    }
+  while (lret == -EINTR);
+  if (lret < 0)
+    {
+      return MDMA_RES(OS_CANCELLED);
     }
 
   flags = spin_lock_irqsave(&g_mdma.lock);
   if (g_mdma.slots[ch].hmdma != NULL)
     {
-      bool gate_off = (g_mdma.active_count == 0u);
       spin_unlock_irqrestore(&g_mdma.lock, flags);
-      if (gate_off)
-        {
-          (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
-                                             LL_AHB3_GRP1_PERIPH_MDMA,
-                                             false, false);
-        }
+      nxmutex_unlock(&g_mdma.ctrl_lock);
       return MDMA_RES(OS_BUSY);
     }
 
   if (g_mdma.active_count > 0u && g_mdma.irq_prio != irq_prio)
     {
       spin_unlock_irqrestore(&g_mdma.lock, flags);
+      nxmutex_unlock(&g_mdma.ctrl_lock);
       return MDMA_RES(OS_CONFIG_CONFLICT);
     }
 
   first = (g_mdma.active_count == 0u);
+  spin_unlock_irqrestore(&g_mdma.lock, flags);
+
+  /* Ensure MDMA AHB3 clock is enabled before any channel slot is visible. */
+  if (first && !stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
+                                             LL_AHB3_GRP1_PERIPH_MDMA,
+                                             true, false))
+    {
+      nxmutex_unlock(&g_mdma.ctrl_lock);
+      return MDMA_RES(OS_IO_ERROR);
+    }
+
+  flags = spin_lock_irqsave(&g_mdma.lock);
   g_mdma.slots[ch].hmdma   = hmdma;
   g_mdma.slots[ch].pre_irq = pre_irq;
   if (first)
@@ -155,6 +169,7 @@ os_result stm32h7_mdma_claim(uint8_t ch,
 
   if (!first)
     {
+      nxmutex_unlock(&g_mdma.ctrl_lock);
       return OS_RESULT_OK;
     }
 
@@ -174,8 +189,6 @@ os_result stm32h7_mdma_claim(uint8_t ch,
 
   if (rc.code != OS_OK)
     {
-      bool gate_off = false;
-
       flags = spin_lock_irqsave(&g_mdma.lock);
       g_mdma.slots[ch].hmdma   = NULL;
       g_mdma.slots[ch].pre_irq = NULL;
@@ -186,19 +199,17 @@ os_result stm32h7_mdma_claim(uint8_t ch,
       if (g_mdma.active_count == 0u)
         {
           g_mdma.irq_prio = 0u;
-          gate_off        = true;
         }
       spin_unlock_irqrestore(&g_mdma.lock, flags);
 
-      if (gate_off)
-        {
-          (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
-                                             LL_AHB3_GRP1_PERIPH_MDMA,
-                                             false, false);
-        }
+      (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
+                                         LL_AHB3_GRP1_PERIPH_MDMA,
+                                         false, false);
+      nxmutex_unlock(&g_mdma.ctrl_lock);
       return rc;
     }
 
+  nxmutex_unlock(&g_mdma.ctrl_lock);
   return OS_RESULT_OK;
 }
 
@@ -206,16 +217,27 @@ void stm32h7_mdma_release(uint8_t ch, bool pulse_reset_if_last)
 {
   irqstate_t flags;
   bool is_last = false;
+  int lret;
 
   if (ch >= STM32H7_MDMA_CHANNELS)
     {
       return;
     }
 
+  do
+    {
+      lret = nxmutex_lock(&g_mdma.ctrl_lock);
+    }
+  while (lret == -EINTR);
+
   flags = spin_lock_irqsave(&g_mdma.lock);
   if (g_mdma.slots[ch].hmdma == NULL)
     {
       spin_unlock_irqrestore(&g_mdma.lock, flags);
+      if (lret >= 0)
+        {
+          nxmutex_unlock(&g_mdma.ctrl_lock);
+        }
       return;
     }
 
@@ -245,5 +267,10 @@ void stm32h7_mdma_release(uint8_t ch, bool pulse_reset_if_last)
       (void)stm32h7_ll_bus_clock_control(STM32H7_LL_BUS_AHB3_GRP1,
                                          LL_AHB3_GRP1_PERIPH_MDMA,
                                          false, false);
+    }
+
+  if (lret >= 0)
+    {
+      nxmutex_unlock(&g_mdma.ctrl_lock);
     }
 }

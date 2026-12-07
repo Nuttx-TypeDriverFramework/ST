@@ -83,20 +83,16 @@ static uint8_t decode_mpu_rasr_access(uint32_t rasr)
 }
 
 /* Decode ARMv7-M MPU RASR TEX/C/B per ARMv7-M ARM Table B3-13 */
-static uint8_t decode_mpu_rasr_policy(uint32_t rasr, bool force_wt)
+static uint8_t decode_mpu_rasr_policy(uint32_t rasr, bool force_wt, bool siwt)
 {
   uint32_t tex = (rasr & MPU_RASR_TEX_Msk) >> MPU_RASR_TEX_Pos;
   bool c = (rasr & MPU_RASR_C_Msk) != 0u;
   bool b = (rasr & MPU_RASR_B_Msk) != 0u;
+  bool shareable = (rasr & MPU_RASR_S_Msk) != 0u;
+  uint8_t base_policy;
 
   /* AP == 0 (NO_ACCESS, e.g. Region 0 guard) is never cacheable */
   if ((rasr & MPU_RASR_AP_Msk) == 0u)
-    {
-      return OS_CACHE_POLICY_NONE;
-    }
-
-  /* On Cortex-M7, Shareable Normal regions are forced Non-Cacheable in L1 */
-  if ((rasr & MPU_RASR_S_Msk) != 0u)
     {
       return OS_CACHE_POLICY_NONE;
     }
@@ -108,27 +104,19 @@ static uint8_t decode_mpu_rasr_policy(uint32_t rasr, bool force_wt)
           return OS_CACHE_POLICY_NONE;
         }
 
-      if (!b)
-        {
-          return OS_CACHE_POLICY_WRITE_THROUGH;
-        }
-
-      return force_wt ? OS_CACHE_POLICY_WRITE_THROUGH :
-                        OS_CACHE_POLICY_WRITE_BACK;
+      base_policy = b ? OS_CACHE_POLICY_WRITE_BACK :
+                        OS_CACHE_POLICY_WRITE_THROUGH;
     }
-
-  if (tex == 1u)
+  else if (tex == 1u)
     {
-      if (c && b)
+      if (!c || !b)
         {
-          return force_wt ? OS_CACHE_POLICY_WRITE_THROUGH :
-                            OS_CACHE_POLICY_WRITE_BACK;
+          return OS_CACHE_POLICY_NONE;
         }
 
-      return OS_CACHE_POLICY_NONE;
+      base_policy = OS_CACHE_POLICY_WRITE_BACK;
     }
-
-  if ((tex & 4u) != 0u)
+  else if ((tex & 4u) != 0u)
     {
       /* TEX = 0b1BB: Cortex-M7 L1 D-Cache policy is governed by Inner C,B */
       if (!c && !b)
@@ -136,17 +124,29 @@ static uint8_t decode_mpu_rasr_policy(uint32_t rasr, bool force_wt)
           return OS_CACHE_POLICY_NONE;
         }
 
-      if (c && !b)
-        {
-          return OS_CACHE_POLICY_WRITE_THROUGH;
-        }
-
-      return force_wt ? OS_CACHE_POLICY_WRITE_THROUGH :
-                        OS_CACHE_POLICY_WRITE_BACK;
+      base_policy = (c && !b) ? OS_CACHE_POLICY_WRITE_THROUGH :
+                                OS_CACHE_POLICY_WRITE_BACK;
+    }
+  else
+    {
+      /* tex == 2 (Non-shared Device) or tex == 3 (Reserved) */
+      return OS_CACHE_POLICY_NONE;
     }
 
-  /* tex == 2 (Non-shared Device) or tex == 3 (Reserved) */
-  return OS_CACHE_POLICY_NONE;
+  /* On Cortex-M7, Shareable (S=1) cacheable Normal regions are Non-Cacheable
+   * when CACR.SIWT == 0, or forced Write-Through when CACR.SIWT == 1.
+   */
+  if (shareable)
+    {
+      return siwt ? OS_CACHE_POLICY_WRITE_THROUGH : OS_CACHE_POLICY_NONE;
+    }
+
+  if (force_wt && base_policy == OS_CACHE_POLICY_WRITE_BACK)
+    {
+      return OS_CACHE_POLICY_WRITE_THROUGH;
+    }
+
+  return base_policy;
 }
 
 /* Decode ARMv7-M default system address map (Table B3-1) under PRIVDEFENA */
@@ -193,6 +193,7 @@ os_result stm32h7_query_mpu_window_policy(uintptr_t base, size_t length,
   bool partial_overlap = false;
   bool dcache_on;
   bool force_wt;
+  bool siwt;
   uint8_t access;
   uint8_t policy;
 
@@ -296,7 +297,8 @@ os_result stm32h7_query_mpu_window_policy(uintptr_t base, size_t length,
     }
 
   dcache_on = (SCB->CCR & SCB_CCR_DC_Msk) != 0u;
-  force_wt = (SCB->CACR & (SCB_CACR_FORCEWT_Msk | SCB_CACR_SIWT_Msk)) != 0u;
+  force_wt = (SCB->CACR & SCB_CACR_FORCEWT_Msk) != 0u;
+  siwt = (SCB->CACR & SCB_CACR_SIWT_Msk) != 0u;
   leave_critical_section(flags);
 
   access = has_mpu_match ?
@@ -315,7 +317,7 @@ os_result stm32h7_query_mpu_window_policy(uintptr_t base, size_t length,
     }
 
   policy = has_mpu_match ?
-           decode_mpu_rasr_policy(matched_rasr, force_wt) :
+           decode_mpu_rasr_policy(matched_rasr, force_wt, siwt) :
            decode_default_map_policy(base, force_wt);
 
   *out_policy = policy;

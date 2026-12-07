@@ -1358,6 +1358,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
   uint32_t mask;
   bool wake_busy = false;
   bool notify_xfer = false;
+  bool hw_cleared = false;
   os_result xfer_res = OS_RESULT_OK;
 
   flags = spin_lock_irqsave(&port->lock);
@@ -1370,6 +1371,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
     {
       __SDMMC_DISABLE_IT(sdmmcx, SDMMC_IT_BUSYD0END);
       __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_FLAG_BUSYD0END);
+      hw_cleared = true;
       if (port->waiting_busy)
         {
           port->busy_done = true;
@@ -1399,6 +1401,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
               if (port->xfer_offset >= port->xfer_len)
                 {
                   __SDMMC_DISABLE_IT(sdmmcx, SDMMC_IT_RXFIFOHF);
+                  hw_cleared = true;
                 }
             }
           else if (port->tx_buf != NULL)
@@ -1431,6 +1434,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
               if (port->xfer_offset >= port->xfer_len)
                 {
                   __SDMMC_DISABLE_IT(sdmmcx, SDMMC_IT_TXFIFOHE);
+                  hw_cleared = true;
                 }
             }
         }
@@ -1442,6 +1446,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
                        ? SDMMC_HW_RES_DET(OS_TIMEOUT, sta)
                        : SDMMC_HW_RES_DET(OS_IO_ERROR, sta);
           abort_halt_hw_locked(sdmmcx);
+          hw_cleared = true;
           port->xfer_active = false;
           port->active_is_dma = false;
           port->active_is_rx = false;
@@ -1482,6 +1487,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
                            ? SDMMC_HW_RES_DET(OS_TIMEOUT, sta)
                            : SDMMC_HW_RES_DET(OS_IO_ERROR, sta);
               abort_halt_hw_locked(sdmmcx);
+              hw_cleared = true;
             }
           else
             {
@@ -1495,7 +1501,7 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
               quiesce_dpsm_idma_locked(sdmmcx);
               __SDMMC_CLEAR_FLAG(sdmmcx, SDMMC_STATIC_DATA_FLAGS);
               (void)READ_REG(sdmmcx->IDMACTRL);
-              __DSB();
+              hw_cleared = true;
 
               if (!port->active_is_dma && port->xfer_offset != port->xfer_len)
                 {
@@ -1516,6 +1522,11 @@ static void stm32h7_sdmmc_irq_handler(os_irq_listener *self)
         }
     }
 
+  if (hw_cleared)
+    {
+      /* ARM AN321 §4.2: drain posted ICR/MASK writes before IRQ exit. */
+      __DSB();
+    }
   spin_unlock_irqrestore(&port->lock, flags);
 
   if (wake_busy)
