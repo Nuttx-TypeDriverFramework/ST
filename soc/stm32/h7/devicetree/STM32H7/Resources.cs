@@ -409,8 +409,42 @@ public sealed class IWDGPeripheral : Peripheral
 }
 public sealed class JPEGPeripheral : Peripheral
 {
-    internal JPEGPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
+    internal JPEGPeripheral(
+        PartSelection part,
+        string name,
+        string instanceMacro,
+        string source,
+        uint registerBase = 0,
+        string registerBaseMacro = "",
+        int irq = 0,
+        string irqMacro = "",
+        uint dmaMasterId = 0,
+        string busGroupMacro = "",
+        ulong busGroupVal = 0,
+        string busPeriphMacro = "",
+        ulong busPeriphVal = 0)
+        : base(part, name, instanceMacro, source)
+    {
+        RegisterBase = registerBase;
+        RegisterBaseMacro = registerBaseMacro;
+        InterruptNumber = irq;
+        IrqMacro = irqMacro;
+        DmaMasterId = dmaMasterId;
+        BusGroupMacro = busGroupMacro;
+        BusGroupVal = busGroupVal;
+        BusPeriphMacro = busPeriphMacro;
+        BusPeriphVal = busPeriphVal;
+    }
+
+    public uint RegisterBase { get; }
+    public string RegisterBaseMacro { get; }
+    public int InterruptNumber { get; }
+    public string IrqMacro { get; }
+    public uint DmaMasterId { get; }
+    public string BusGroupMacro { get; }
+    public ulong BusGroupVal { get; }
+    public string BusPeriphMacro { get; }
+    public ulong BusPeriphVal { get; }
 }
 public sealed class LPTIMPeripheral : Peripheral
 {
@@ -468,11 +502,6 @@ public sealed class LTDCPeripheral : Peripheral
 public sealed class MDIOSPeripheral : Peripheral
 {
     internal MDIOSPeripheral(PartSelection part, string name, string instanceMacro, string source)
-        : base(part, name, instanceMacro, source) { }
-}
-public sealed class MDMAPeripheral : Peripheral
-{
-    internal MDMAPeripheral(PartSelection part, string name, string instanceMacro, string source)
         : base(part, name, instanceMacro, source) { }
 }
 public sealed class OCTOSPIPeripheral : Peripheral

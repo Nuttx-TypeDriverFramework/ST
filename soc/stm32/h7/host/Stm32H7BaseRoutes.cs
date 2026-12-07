@@ -51,6 +51,16 @@ internal readonly record struct Dma2dRoute(
     string BusGroupMacro, ulong BusGroupVal,
     string BusPeriphMacro, ulong BusPeriphVal);
 
+internal readonly record struct JpegRoute(
+    uint RegisterBase, string RegisterBaseMacro, int Irq, string IrqMacro, uint DmaMasterId,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
+internal readonly record struct MdmaRoute(
+    uint RegisterBase, uint MasterId, int Irq, string IrqMacro,
+    string BusGroupMacro, ulong BusGroupVal,
+    string BusPeriphMacro, ulong BusPeriphVal);
+
 internal readonly record struct OctospiRoute(
     uint Id, uint RegisterBase, string RegisterBaseMacro, uint XipBase, string XipBaseMacro,
     int Irq, string IrqMacro,
@@ -105,6 +115,8 @@ internal sealed class Stm32H7RouteTable
     public FmcRoute Fmc { get; init; } = Stm32H7BaseRoutes.CommonFmc;
     public LtdcRoute Ltdc { get; init; } = Stm32H7BaseRoutes.CommonLtdc;
     public Dma2dRoute Dma2d { get; init; } = Stm32H7BaseRoutes.CommonDma2d;
+    public JpegRoute Jpeg { get; init; } = Stm32H7BaseRoutes.CommonJpeg;
+    public MdmaRoute Mdma { get; init; } = Stm32H7BaseRoutes.CommonMdma;
     public EthRoute Eth { get; init; } = Stm32H7BaseRoutes.CommonEth;
     public int[][] DmaStreamIrqs { get; init; } = Stm32H7BaseRoutes.DmaStreamIrqs;
     public int[] BdmaChannelIrqs { get; init; } = Stm32H7BaseRoutes.BdmaChannelIrqs;
@@ -179,6 +191,18 @@ internal static class Stm32H7BaseRoutes
         0x52001000u, 90, "DMA2D_IRQn", PartSelection.Dma2dMasterId,
         "STM32H7_LL_BUS_AHB3_GRP1", 3UL,
         "LL_AHB3_GRP1_PERIPH_DMA2D", 0x00000010UL);
+
+    // JPEG (D1 AHB3 @ 0x52003000 JPGDEC_BASE, JPEG_IRQn = 121, RCC_AHB3ENR_JPGDECEN = 0x20, MasterId = 5 MDMA, kernel clk = HCLK3)
+    internal static readonly JpegRoute CommonJpeg = new(
+        0x52003000u, "JPGDEC_BASE", 121, "JPEG_IRQn", PartSelection.MdmaMasterId,
+        "STM32H7_LL_BUS_AHB3_GRP1", 3UL,
+        "LL_AHB3_GRP1_PERIPH_JPGDEC", 0x00000020UL);
+
+    // MDMA (D1 AHB3 @ 0x52000000 MDMA_BASE, MDMA_IRQn = 122, RCC_AHB3ENR_MDMAEN = 0x01, MasterId = 5)
+    internal static readonly MdmaRoute CommonMdma = new(
+        0x52000000u, PartSelection.MdmaMasterId, 122, "MDMA_IRQn",
+        "STM32H7_LL_BUS_AHB3_GRP1", 3UL,
+        "LL_AHB3_GRP1_PERIPH_MDMA", 0x00000001UL);
 
     // ETH (D2 AHB1 @ 0x40028000, ETH_IRQn = 61, RCC_AHB1ENR = ETH1MAC|ETH1TX|ETH1RX, MasterId = 8)
     internal static readonly EthRoute CommonEth = new(

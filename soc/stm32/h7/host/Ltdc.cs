@@ -88,6 +88,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
     public const uint MaxCfbLineLenBytes = 8191u;
     public const uint MaxCfbLines = 2047u;
     public const uint FbBurstAlignBytes = 64u;
+    public const byte HardwareMaxLayers = 2;
     public const byte MinNvicPriority = 8;
     public const byte MaxNvicPriority = 15;
 
@@ -115,7 +116,8 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
             new CField("hsync_polarity", new CInt(0UL, CIntKind.U8)),
             new CField("vsync_polarity", new CInt(0UL, CIntKind.U8)),
             new CField("de_polarity", new CInt(0UL, CIntKind.U8)),
-            new CField("pclk_edge", new CInt(1UL, CIntKind.U8))
+            new CField("pclk_edge", new CInt(1UL, CIntKind.U8)),
+            new CField("max_layers", new CInt(HardwareMaxLayers, CIntKind.U8))
         ]);
 
     public static DriverRef DriverRef { get; } = new(
@@ -165,6 +167,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
     public override ushort ResetPulseMs => Panel?.ResetPulseMs ?? 10;
     public override ushort ResetSettleMs => Panel?.ResetSettleMs ?? 120;
     public override byte PowerOnBlankFrames => Panel?.PowerOnBlankFrames ?? 2;
+    public override byte MaxLayers { get; init; } = HardwareMaxLayers;
 
     public uint EffectivePll3R => ResolveEffectivePll3().Pll3R;
 
@@ -316,7 +319,8 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
             new CField("hsync_polarity", new CInt((uint)(Panel?.HsyncPolarity ?? 0), CIntKind.U8)),
             new CField("vsync_polarity", new CInt((uint)(Panel?.VsyncPolarity ?? 0), CIntKind.U8)),
             new CField("de_polarity", new CInt((uint)(Panel?.DePolarity ?? 0), CIntKind.U8)),
-            new CField("pclk_edge", new CInt((uint)(Panel?.PixelClockEdge ?? 0), CIntKind.U8))
+            new CField("pclk_edge", new CInt((uint)(Panel?.PixelClockEdge ?? 0), CIntKind.U8)),
+            new CField("max_layers", new CInt(MaxLayers, CIntKind.U8))
         ]);
 
     public void ValidateAgainstClockPlan(Stm32H7ClockPlan plan, ValidationContext ctx)
@@ -338,6 +342,12 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
         var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
 
         base.Validate(ctx);
+
+        if (MaxLayers > HardwareMaxLayers && MaxLayers <= DisplayFamily.MaxLayersAbi)
+        {
+            ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                $"LTDC '{Name}' MaxLayers ({MaxLayers}) exceeds STM32H7 hardware limit ({HardwareMaxLayers}).");
+        }
 
         if (Panel is null)
         {

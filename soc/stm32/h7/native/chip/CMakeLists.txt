@@ -142,12 +142,17 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_ETH)
     "${_stm32h7_hal}/Src/stm32h7xx_hal_eth.c")
 endif()
 
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND
+   (CONFIG_STM32H7_OSPI_FLASH OR CONFIG_STM32H7_JPEG))
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_mdma.c")
+endif()
+
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_OSPI_FLASH)
   list(APPEND _stm32h7_own_sources
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_ospi_flash.c")
   list(APPEND _stm32h7_vendor_sources
-    "${_stm32h7_hal}/Src/stm32h7xx_hal_ospi.c"
-    "${_stm32h7_hal}/Src/stm32h7xx_hal_mdma.c")
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_ospi.c")
 endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_LTDC)
@@ -162,6 +167,14 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_DMA2D)
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_dma2d.c")
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_hal_dma2d.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_JPEG)
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_mdma.c"
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_jpeg.c")
+  list(APPEND _stm32h7_vendor_sources
+    "${_stm32h7_hal}/Src/stm32h7xx_hal_jpeg.c")
 endif()
 
 set(_stm32h7_sources ${_stm32h7_own_sources} ${_stm32h7_vendor_sources})

@@ -1,20 +1,24 @@
 /* STM32H7 Typed LTDC Display Controller Driver (OS_FAMILY_DISPLAY = 17u)
  *
- * Silicon & Architecture Contract (designs/display-ltdc.md):
- *  - Control plane uses HAL_LTDC_Init() for timing/polarity/BCCR, followed by
- *    direct 10-register Layer 1 CMSIS-LL setup (WHPCR, WVPCR, PFCR, CACR=0xFF,
- *    DCCR=0, BFCR=CA, CFBAR, CFBLR=(stride<<16)|(active_bytes+7), CFBLNR, CR).
- *    Avoids HAL_LTDC_ConfigLayer* stride/IMR mismatches and eliminates any
- *    LTDC_LayerCfgTypeDef shadow copy.
- *  - XRGB8888 (and all Phase 1 opaque single-layer formats) force BF1 = CA and
- *    CACR = 0xFF so undefined alpha bytes never blend transparent.
- *  - Data plane submit_scanout() writes LxCFBAR + LTDC->SRCR = LTDC_SRCR_VBR
- *    ONLY (NEVER IMR during active scanout, NEVER HAL_LTDC_SetAddress/IRQ).
- *  - Elevates GPV->AXI_INI6_READ_QOS = 0x0Fu (LTDC AXI initiator #6 on RM0433 /
- *    RM0468) and enables SYSCFG I/O compensation for 28-pin VeryHigh RGB lines.
- *  - Supports Gate 1 single-firmware multi-panel derived boards via safe runtime
- *    PLL3R divider reprogramming when DTB pll3r_div differs from boot default.
- *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); zero large stack temps.
+ * Silicon & Architecture Contract (designs/display-ltdc.md,
+ * designs/display-overlay.md):
+ *  - HAL-first dual-layer hardware overlay backend using official ST
+ *    HAL_LTDC_Init(), HAL_LTDC_ConfigLayer_NoReload(),
+ *    HAL_LTDC_SetPitch_NoReload(), HAL_LTDC_*ColorKeying_NoReload(),
+ *    HAL_LTDC_DisableCLUT_NoReload(), HAL_LTDC_ProgramLineEvent(),
+ *    HAL_LTDC_Reload(), and __HAL_LTDC_* / LL_RCC_PLL3* APIs.
+ *  - Only two unavoidable silicon-level supplements remain:
+ *    1. Masked CFBP byte-stride restore when stride_bytes % bpp != 0
+ *       (ST HAL LTDC_SetConfig / SetPitch only express integer pixel pitch).
+ *    2. GPV->AXI_INI6_READ_QOS = 0x0Fu (no ST HAL/LL GPV wrapper; prevents
+ *       dual-layer SDRAM FIFO underrun).
+ *  - Two-phase all-or-nothing submit_layers(): validates every layer in the
+ *    batch before mutating any hardware shadow register, commits once via
+ *    HAL_LTDC_Reload(LTDC_RELOAD_VERTICAL_BLANKING), and never invokes
+ *    os_display_backend_on_error() re-entrantly under display session.lock.
+ *  - Tracks pending_layer_mask -> layer_enabled_mask on RRIF so stop_scanout()
+ *    never misses an in-flight VBR reload (including async L1 disable).
+ *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); small stack frames.
  */
 #include <nuttx/config.h>
 #include <nuttx/arch.h>
@@ -51,8 +55,10 @@
 #define STM32H7_LTDC_PLL3_SPIN_LIMIT  UINT32_C(1000000)
 #define STM32H7_LTDC_AXI_DRAIN_US     UINT32_C(100)
 
-#define LTDC_ICR_ALL \
-  (LTDC_ICR_CLIF | LTDC_ICR_CFUIF | LTDC_ICR_CTERRIF | LTDC_ICR_CRRIF)
+#define LTDC_IT_ALL \
+  (LTDC_IT_LI | LTDC_IT_FU | LTDC_IT_TE | LTDC_IT_RR)
+#define LTDC_FLAG_ALL \
+  (LTDC_FLAG_LI | LTDC_FLAG_FU | LTDC_FLAG_TE | LTDC_FLAG_RR)
 #define LTDC_RES(c) ((os_result){ (c), OS_DOMAIN_DISPLAY, 0u, 0u })
 
 typedef struct stm32h7_ltdc_state
@@ -65,19 +71,32 @@ typedef struct stm32h7_ltdc_state
   LTDC_HandleTypeDef                       hltdc;
   sem_t                                    stop_reload_sem;
   spinlock_t                               lock;
+  uint32_t                                 default_bg_rgb888;
   volatile bool                            stopping;
   volatile bool                            stop_reload_done;
   volatile bool                            fu_throttled;
   bool                                     probed;
   bool                                     clock_enabled;
   bool                                     scanning;
-  bool                                     layer_enabled;
+  uint8_t                                  layer_enabled_mask;
+  uint8_t                                  pending_layer_mask;
 } stm32h7_ltdc_state;
 
 _Static_assert(sizeof(stm32h7_ltdc_state) <= sizeof(stm32h7_ltdc_priv_storage),
                "stm32h7_ltdc_priv_storage too small for stm32h7_ltdc_state");
 _Static_assert(_Alignof(stm32h7_ltdc_state) <= _Alignof(stm32h7_ltdc_priv_storage),
                "stm32h7_ltdc_priv_storage alignment insufficient");
+
+typedef struct ltdc_layer_resolved
+{
+  uint32_t bpp;
+  uint32_t hal_fmt;
+  uint32_t bf1;
+  uint32_t bf2;
+  uint32_t dccr_rgb888;
+  uint8_t  alpha;
+  uint8_t  alpha0;
+} ltdc_layer_resolved;
 
 static bool ltdc_map_pixel_format(os_pixel_format fmt,
                                   uint32_t *out_hal_fmt)
@@ -94,6 +113,12 @@ static bool ltdc_map_pixel_format(os_pixel_format fmt,
       case OS_PIXEL_FMT_ARGB8888:
         *out_hal_fmt = LTDC_PIXEL_FORMAT_ARGB8888;
         return true;
+      case OS_PIXEL_FMT_ARGB1555:
+        *out_hal_fmt = LTDC_PIXEL_FORMAT_ARGB1555;
+        return true;
+      case OS_PIXEL_FMT_ARGB4444:
+        *out_hal_fmt = LTDC_PIXEL_FORMAT_ARGB4444;
+        return true;
       default:
         return false;
     }
@@ -106,7 +131,9 @@ static uint32_t ltdc_supported_formats_for_width(uint16_t width)
     OS_PIXEL_FMT_RGB565,
     OS_PIXEL_FMT_RGB888,
     OS_PIXEL_FMT_XRGB8888,
-    OS_PIXEL_FMT_ARGB8888
+    OS_PIXEL_FMT_ARGB8888,
+    OS_PIXEL_FMT_ARGB1555,
+    OS_PIXEL_FMT_ARGB4444
   };
   uint32_t mask = 0u;
   uint32_t i;
@@ -150,13 +177,11 @@ static void ltdc_compute_timings(const struct stm32h7_ltdc_driver_config *cfg,
 
 static void ltdc_park_regs(stm32h7_ltdc_state *st)
 {
-  LTDC_TypeDef *ltdc = st->cfg->instance;
-
-  ltdc->IER = 0u;
-  ltdc->GCR &= ~(uint32_t)LTDC_GCR_LTDCEN;
-  LTDC_LAYER(&st->hltdc, LTDC_LAYER_1)->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-  LTDC_LAYER(&st->hltdc, LTDC_LAYER_2)->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-  ltdc->ICR = LTDC_ICR_ALL;
+  __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
+  __HAL_LTDC_DISABLE(&st->hltdc);
+  __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
+  __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+  __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_ALL);
 }
 
 static bool ltdc_wait_pll3_ready(bool expect_ready)
@@ -212,7 +237,7 @@ static os_result ensure_pll3r_configured(
    * SPI, SAI, ADC) are currently active, so reprogramming PLL3R never glitches
    * or crashes live peripherals sharing VCO3.
    */
-  if ((RCC->PLLCFGR & (RCC_PLLCFGR_DIVP3EN | RCC_PLLCFGR_DIVQ3EN)) != 0u)
+  if (LL_RCC_PLL3P_IsEnabled() != 0u || LL_RCC_PLL3Q_IsEnabled() != 0u)
     {
       return LTDC_RES(OS_CONFIG_CONFLICT);
     }
@@ -263,20 +288,71 @@ static uint32_t compute_refresh_mhz(
   return (uint32_t)(((uint64_t)pclk_hz * 1000ULL) / frame_px);
 }
 
-static os_result validate_fb_hw_limits(const stm32h7_ltdc_state *st,
-                                       const os_surface *fb,
-                                       uintptr_t dma_addr,
-                                       uint32_t *out_bpp,
-                                       uint32_t *out_hal_fmt)
+/* Single source of truth for STM32H7 LTDC hardware layer constraints and
+ * blend-factor mapping (designs/display-overlay.md §4.3).
+ * Used both by thread-context validate_layer() and Pass-1 pre-validation in
+ * start_scanout() / submit_layers().
+ */
+static os_result ltdc_resolve_layer_hw(const stm32h7_ltdc_state *st,
+                                       const os_display_layer_hw *layer,
+                                       ltdc_layer_resolved *out)
 {
+  const os_surface *fb;
   uint32_t bpp;
   uint32_t hal_fmt = 0u;
   uint32_t active_bytes;
   uint32_t cfbll;
+  bool full_screen;
+  ltdc_layer_resolved res;
 
-  if (fb == NULL || fb->width == 0u || fb->height == 0u ||
-      fb->width > st->cfg->width || fb->height > st->cfg->height ||
-      fb->height > STM32H7_LTDC_MAX_CFBLNR)
+  if (layer == NULL)
+    {
+      return LTDC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (layer->layer_index >= 1u && st->cfg->max_layers <= 1u)
+    {
+      return LTDC_RES(OS_UNSUPPORTED);
+    }
+
+  if (layer->layer_index >= st->cfg->max_layers ||
+      layer->layer_index >= MAX_LAYER)
+    {
+      return LTDC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (layer->surface == NULL)
+    {
+      if (layer->layer_index == 0u)
+        {
+          return LTDC_RES(OS_INVALID_ARGUMENT);
+        }
+
+      if (out != NULL)
+        {
+          memset(out, 0, sizeof(*out));
+        }
+
+      return OS_RESULT_OK;
+    }
+
+  fb = layer->surface;
+  if (fb->width == 0u || fb->height == 0u ||
+      fb->height > STM32H7_LTDC_MAX_CFBLNR ||
+      layer->dst.width == 0u || layer->dst.height == 0u)
+    {
+      return LTDC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (layer->dst.width != fb->width || layer->dst.height != fb->height)
+    {
+      return LTDC_RES(OS_UNSUPPORTED);
+    }
+
+  if ((uint32_t)layer->dst.x + (uint32_t)layer->dst.width >
+        (uint32_t)st->cfg->width ||
+      (uint32_t)layer->dst.y + (uint32_t)layer->dst.height >
+        (uint32_t)st->cfg->height)
     {
       return LTDC_RES(OS_INVALID_ARGUMENT);
     }
@@ -287,12 +363,12 @@ static os_result validate_fb_hw_limits(const stm32h7_ltdc_state *st,
       return LTDC_RES(OS_UNSUPPORTED);
     }
 
-  if (dma_addr == 0u || dma_addr > (uintptr_t)UINT32_MAX)
+  if (layer->dma_addr == 0u || layer->dma_addr > (uintptr_t)UINT32_MAX)
     {
       return LTDC_RES(OS_DMA_UNREACHABLE);
     }
 
-  if ((dma_addr % (uintptr_t)STM32H7_LTDC_FB_ALIGN_BYTES) != 0u ||
+  if ((layer->dma_addr % (uintptr_t)STM32H7_LTDC_FB_ALIGN_BYTES) != 0u ||
       (fb->stride_bytes % (uint32_t)STM32H7_LTDC_FB_ALIGN_BYTES) != 0u)
     {
       return LTDC_RES(OS_ALIGNMENT_ERROR);
@@ -307,67 +383,206 @@ static os_result validate_fb_hw_limits(const stm32h7_ltdc_state *st,
       return LTDC_RES(OS_INVALID_ARGUMENT);
     }
 
-  if (out_bpp != NULL)
+  if (layer->blend > OS_DISPLAY_BLEND_CONST_ALPHA)
     {
-      *out_bpp = bpp;
+      return LTDC_RES(OS_INVALID_ARGUMENT);
     }
 
-  if (out_hal_fmt != NULL)
+  if (layer->color_key_enable)
     {
-      *out_hal_fmt = hal_fmt;
+      if (layer->color_key_rgb888 > 0x00FFFFFFu)
+        {
+          return LTDC_RES(OS_INVALID_ARGUMENT);
+        }
+
+      if (st->cfg->max_layers < 2u)
+        {
+          return LTDC_RES(OS_UNSUPPORTED);
+        }
+    }
+
+  res.bpp         = bpp;
+  res.hal_fmt     = hal_fmt;
+  res.alpha0      = 0u;
+  res.dccr_rgb888 = 0u;
+
+  if (layer->layer_index == 0u)
+    {
+      if (layer->dst.x != 0u || layer->dst.y != 0u ||
+          layer->blend != OS_DISPLAY_BLEND_PIXEL_ALPHA ||
+          layer->color_key_enable)
+        {
+          return LTDC_RES(OS_UNSUPPORTED);
+        }
+
+      res.bf1         = LTDC_BLENDING_FACTOR1_CA;
+      res.bf2         = LTDC_BLENDING_FACTOR2_CA;
+      res.alpha       = 0xFFu;
+      res.dccr_rgb888 = st->default_bg_rgb888;
+    }
+  else
+    {
+      full_screen = (layer->dst.x == 0u && layer->dst.y == 0u &&
+                     layer->dst.width == st->cfg->width &&
+                     layer->dst.height == st->cfg->height);
+
+      if (fb->format == OS_PIXEL_FMT_RGB565 ||
+          fb->format == OS_PIXEL_FMT_RGB888)
+        {
+          res.bf1   = LTDC_BLENDING_FACTOR1_PAxCA;
+          res.bf2   = LTDC_BLENDING_FACTOR2_PAxCA;
+          res.alpha = (layer->blend == OS_DISPLAY_BLEND_PIXEL_ALPHA)
+                        ? 0xFFu
+                        : layer->opacity;
+        }
+      else if (fb->format == OS_PIXEL_FMT_XRGB8888)
+        {
+          /* LTDC lacks native XRGB format: ignoring undefined X requires BF=CA,
+           * which cannot preserve Alpha0=0 outside a sub-window or color key.
+           */
+          if (!full_screen || layer->color_key_enable)
+            {
+              return LTDC_RES(OS_UNSUPPORTED);
+            }
+
+          res.bf1   = LTDC_BLENDING_FACTOR1_CA;
+          res.bf2   = LTDC_BLENDING_FACTOR2_CA;
+          res.alpha = (layer->blend == OS_DISPLAY_BLEND_PIXEL_ALPHA)
+                        ? 0xFFu
+                        : layer->opacity;
+        }
+      else
+        {
+          /* ARGB8888 / ARGB1555 / ARGB4444 */
+          if (layer->blend == OS_DISPLAY_BLEND_CONST_ALPHA)
+            {
+              if (!full_screen || layer->color_key_enable)
+                {
+                  return LTDC_RES(OS_UNSUPPORTED);
+                }
+
+              res.bf1   = LTDC_BLENDING_FACTOR1_CA;
+              res.bf2   = LTDC_BLENDING_FACTOR2_CA;
+              res.alpha = layer->opacity;
+            }
+          else
+            {
+              res.bf1   = LTDC_BLENDING_FACTOR1_PAxCA;
+              res.bf2   = LTDC_BLENDING_FACTOR2_PAxCA;
+              res.alpha = (layer->blend == OS_DISPLAY_BLEND_PIXEL_ALPHA)
+                            ? 0xFFu
+                            : layer->opacity;
+            }
+        }
+    }
+
+  if (out != NULL)
+    {
+      *out = res;
     }
 
   return OS_RESULT_OK;
 }
 
-/* Direct Layer 1 CMSIS-LL register setup without triggering shadow reload:
- *  - Programs WHPCR/WVPCR from BPCR back porch, PFCR, opaque CACR=0xFF /
- *    DCCR=0 / BFCR=CA (so XRGB8888 top byte X never turns transparent),
- *    CFBAR, 64B-aligned CFBLR=(stride<<16)|(active_bytes+7), CFBLNR, and LEN.
- *  - Caller commits via IMR (while LTDCEN == 0) or VBR (during scanout).
+/* Program one LTDC layer's shadow registers without triggering reload.
+ * Uses a 52-byte stack-local LTDC_LayerCfgTypeDef (never aliases
+ * &st->hltdc.LayerCfg[idx]) and official ST HAL_*_NoReload() APIs.
  */
-static os_result ltdc_configure_layer1_noreload(stm32h7_ltdc_state *st,
-                                                const os_surface *fb,
-                                                uintptr_t dma_addr)
+static os_result ltdc_apply_layer_noreload(stm32h7_ltdc_state *st,
+                                           const os_display_layer_hw *layer)
 {
-  uint32_t bpp = 0u;
-  uint32_t hal_fmt = 0u;
-  uint32_t ahbp;
-  uint32_t avbp;
-  uint32_t cfbll;
-  LTDC_TypeDef *ltdc = st->cfg->instance;
-  LTDC_Layer_TypeDef *l1 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_1);
+  uint32_t hal_layer;
+  ltdc_layer_resolved resolved;
+  LTDC_LayerCfgTypeDef cfg;
+  const os_surface *fb;
+  uint32_t active_bytes;
   os_result rc;
 
-  rc = validate_fb_hw_limits(st, fb, dma_addr, &bpp, &hal_fmt);
+  rc = ltdc_resolve_layer_hw(st, layer, &resolved);
   if (rc.code != OS_OK)
     {
       return rc;
     }
 
-  ahbp = (ltdc->BPCR & LTDC_BPCR_AHBP_Msk) >> LTDC_BPCR_AHBP_Pos;
-  avbp = (ltdc->BPCR & LTDC_BPCR_AVBP_Msk) >> LTDC_BPCR_AVBP_Pos;
-  cfbll = ((uint32_t)fb->width * bpp) + 7u;
+  hal_layer = (layer->layer_index == 0u) ? LTDC_LAYER_1 : LTDC_LAYER_2;
 
-  l1->WHPCR  = ((ahbp + 1u) & LTDC_LxWHPCR_WHSTPOS_Msk) |
-               (((ahbp + (uint32_t)fb->width) << LTDC_LxWHPCR_WHSPPOS_Pos) &
-                LTDC_LxWHPCR_WHSPPOS_Msk);
-  l1->WVPCR  = ((avbp + 1u) & LTDC_LxWVPCR_WVSTPOS_Msk) |
-               (((avbp + (uint32_t)fb->height) << LTDC_LxWVPCR_WVSPPOS_Pos) &
-                LTDC_LxWVPCR_WVSPPOS_Msk);
-  l1->PFCR   = hal_fmt;
-  l1->CACR   = 0xFFu;
-  l1->DCCR   = 0u;
-  l1->BFCR   = LTDC_BLENDING_FACTOR1_CA | LTDC_BLENDING_FACTOR2_CA;
-  l1->CFBAR  = (uint32_t)dma_addr;
-  l1->CFBLR  = (((uint32_t)fb->stride_bytes << LTDC_LxCFBLR_CFBP_Pos) &
-                LTDC_LxCFBLR_CFBP_Msk) |
-               ((cfbll << LTDC_LxCFBLR_CFBLL_Pos) & LTDC_LxCFBLR_CFBLL_Msk);
-  l1->CFBLNR = ((uint32_t)fb->height << LTDC_LxCFBLNR_CFBLNBR_Pos) &
-               LTDC_LxCFBLNR_CFBLNBR_Msk;
-  l1->CR     = LTDC_LxCR_LEN;
+  if (layer->surface == NULL)
+    {
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, hal_layer);
+      if (HAL_LTDC_DisableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK)
+        {
+          return LTDC_RES(OS_IO_ERROR);
+        }
 
-  st->layer_enabled = true;
+      return OS_RESULT_OK;
+    }
+
+  fb = layer->surface;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.WindowX0        = (uint32_t)layer->dst.x;
+  cfg.WindowX1        = (uint32_t)layer->dst.x + (uint32_t)layer->dst.width;
+  cfg.WindowY0        = (uint32_t)layer->dst.y;
+  cfg.WindowY1        = (uint32_t)layer->dst.y + (uint32_t)layer->dst.height;
+  cfg.PixelFormat     = resolved.hal_fmt;
+  cfg.Alpha           = (uint32_t)resolved.alpha;
+  cfg.Alpha0          = (uint32_t)resolved.alpha0;
+  cfg.BlendingFactor1 = resolved.bf1;
+  cfg.BlendingFactor2 = resolved.bf2;
+  cfg.FBStartAdress   = (uint32_t)layer->dma_addr;
+  cfg.ImageWidth      = (uint32_t)fb->width;
+  cfg.ImageHeight     = (uint32_t)fb->height;
+  cfg.Backcolor.Red   = (uint8_t)((resolved.dccr_rgb888 >> 16u) & 0xFFu);
+  cfg.Backcolor.Green = (uint8_t)((resolved.dccr_rgb888 >> 8u) & 0xFFu);
+  cfg.Backcolor.Blue  = (uint8_t)(resolved.dccr_rgb888 & 0xFFu);
+
+  if (HAL_LTDC_ConfigLayer_NoReload(&st->hltdc, &cfg, hal_layer) != HAL_OK)
+    {
+      return LTDC_RES(OS_IO_ERROR);
+    }
+
+  active_bytes = (uint32_t)fb->width * resolved.bpp;
+  if (fb->stride_bytes != active_bytes)
+    {
+      if ((fb->stride_bytes % resolved.bpp) == 0u)
+        {
+          if (HAL_LTDC_SetPitch_NoReload(&st->hltdc,
+                                         fb->stride_bytes / resolved.bpp,
+                                         hal_layer) != HAL_OK)
+            {
+              return LTDC_RES(OS_IO_ERROR);
+            }
+        }
+      else
+        {
+          /* Unavoidable supplement #1: HAL_LTDC_SetPitch_NoReload takes pixel
+           * units and cannot express 64B-aligned RGB888 byte strides where
+           * stride_bytes % 3 != 0 (e.g., width=200 -> stride=640 B).
+           */
+          MODIFY_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CFBLR,
+                     LTDC_LxCFBLR_CFBP_Msk,
+                     (((uint32_t)fb->stride_bytes << LTDC_LxCFBLR_CFBP_Pos) &
+                      LTDC_LxCFBLR_CFBP_Msk));
+        }
+    }
+
+  if (layer->color_key_enable)
+    {
+      if (HAL_LTDC_ConfigColorKeying_NoReload(&st->hltdc,
+                                              layer->color_key_rgb888 & 0x00FFFFFFu,
+                                              hal_layer) != HAL_OK ||
+          HAL_LTDC_EnableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK)
+        {
+          return LTDC_RES(OS_IO_ERROR);
+        }
+    }
+  else
+    {
+      if (HAL_LTDC_DisableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK)
+        {
+          return LTDC_RES(OS_IO_ERROR);
+        }
+    }
+
   return OS_RESULT_OK;
 }
 
@@ -380,15 +595,28 @@ static void stm32h7_ltdc_isr(os_irq_listener *listener)
 {
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(listener, stm32h7_ltdc_state, irq_listener);
-  LTDC_TypeDef *ltdc = st->cfg->instance;
-  uint32_t active = ltdc->ISR & ltdc->IER;
+  bool handled = false;
 
-  if ((active & LTDC_ISR_RRIF) != 0u)
+  if (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_RR) != 0u &&
+      __HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_RR) != 0u)
     {
-      ltdc->ICR = LTDC_ICR_CRRIF;
-      if (st->stopping)
+      irqstate_t flags;
+      bool is_stopping;
+
+      __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_RR);
+      handled = true;
+
+      flags = spin_lock_irqsave(&st->lock);
+      st->layer_enabled_mask = st->pending_layer_mask;
+      is_stopping = st->stopping;
+      if (is_stopping)
         {
           st->stop_reload_done = true;
+        }
+      spin_unlock_irqrestore(&st->lock, flags);
+
+      if (is_stopping)
+        {
           nxsem_post(&st->stop_reload_sem);
         }
       else
@@ -397,19 +625,27 @@ static void stm32h7_ltdc_isr(os_irq_listener *listener)
         }
     }
 
-  if ((active & LTDC_ISR_LIF) != 0u)
+  if (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_LI) != 0u &&
+      __HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_LI) != 0u)
     {
-      ltdc->ICR = LTDC_ICR_CLIF;
+      __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_LI);
+      handled = true;
       if (st->fu_throttled)
         {
           st->fu_throttled = false;
-          ltdc->ICR = LTDC_ICR_CFUIF;
-          ltdc->IER |= LTDC_IER_FUIE;
+          __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_FU);
+          __HAL_LTDC_ENABLE_IT(&st->hltdc, LTDC_IT_FU);
         }
       if (!st->stopping)
         {
           os_display_backend_on_vsync(&st->backend);
         }
+    }
+
+  if (handled)
+    {
+      /* Drain APB3 ICR write buffer before ISR exit to prevent spurious re-entry */
+      __DSB();
     }
 }
 
@@ -417,43 +653,47 @@ static void stm32h7_ltdc_er_isr(os_irq_listener *listener)
 {
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(listener, stm32h7_ltdc_state, er_irq_listener);
-  LTDC_TypeDef *ltdc = st->cfg->instance;
-  uint32_t active = ltdc->ISR & ltdc->IER;
-  bool underrun = (active & LTDC_ISR_FUIF) != 0u;
-  bool tx_err = (active & LTDC_ISR_TERRIF) != 0u;
+  bool underrun =
+      (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_FU) != 0u) &&
+      (__HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_FU) != 0u);
+  bool tx_err =
+      (__HAL_LTDC_GET_FLAG(&st->hltdc, LTDC_FLAG_TE) != 0u) &&
+      (__HAL_LTDC_GET_IT_SOURCE(&st->hltdc, LTDC_IT_TE) != 0u);
 
   if (underrun)
     {
-      ltdc->ICR = LTDC_ICR_CFUIF;
+      __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_FU);
       /* Frame-throttle FIFO underrun IRQ until next LIF to avoid IRQ storm */
-      ltdc->IER &= ~LTDC_IER_FUIE;
+      __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_FU);
       st->fu_throttled = true;
     }
 
   if (tx_err)
     {
-      LTDC_Layer_TypeDef *l1 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_1);
-      LTDC_Layer_TypeDef *l2 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_2);
       irqstate_t flags;
 
       flags = spin_lock_irqsave(&st->lock);
-      ltdc->ICR = LTDC_ICR_CTERRIF;
-      ltdc->IER &= ~(LTDC_IER_TERRIE | LTDC_IER_FUIE | LTDC_IER_LIE |
-                     LTDC_IER_RRIE);
-      l1->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-      l2->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-      ltdc->SRCR = LTDC_SRCR_IMR;
-      ltdc->GCR &= ~(uint32_t)LTDC_GCR_LTDCEN;
+      __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_TE);
+      __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+      __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc);
+      __HAL_LTDC_DISABLE(&st->hltdc);
       __DSB();
 
-      st->layer_enabled = false;
+      st->layer_enabled_mask = 0u;
+      st->pending_layer_mask = 0u;
       st->scanning = false;
       spin_unlock_irqrestore(&st->lock, flags);
     }
 
-  if ((underrun || tx_err) && !st->stopping)
+  if (underrun || tx_err)
     {
-      os_display_backend_on_error(&st->backend, underrun, tx_err);
+      __DSB();
+      if (!st->stopping)
+        {
+          os_display_backend_on_error(&st->backend, underrun, tx_err);
+        }
     }
 }
 
@@ -484,8 +724,6 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(backend, stm32h7_ltdc_state, backend);
   LTDC_TypeDef *ltdc = st->cfg->instance;
-  LTDC_Layer_TypeDef *l1 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_1);
-  LTDC_Layer_TypeDef *l2 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_2);
   irqstate_t flags;
   bool should_vbr_stop;
   bool graceful_vbr = false;
@@ -501,27 +739,33 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
   st->scanning = false;
   if (!st->clock_enabled)
     {
-      st->layer_enabled = false;
+      st->layer_enabled_mask = 0u;
+      st->pending_layer_mask = 0u;
       st->fu_throttled = false;
       st->stopping = false;
       spin_unlock_irqrestore(&st->lock, flags);
       return OS_RESULT_OK;
     }
 
-  should_vbr_stop = ((ltdc->GCR & LTDC_GCR_LTDCEN) != 0u) &&
-                    st->layer_enabled &&
+  should_vbr_stop = (READ_BIT(ltdc->GCR, LTDC_GCR_LTDCEN) != 0u) &&
+                    ((st->layer_enabled_mask != 0u) ||
+                     (st->pending_layer_mask != 0u) ||
+                     (READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)) &&
                     !os_typed_deadline_expired(deadline);
   if (should_vbr_stop)
     {
-      ltdc->IER = 0u;
+      __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
       __DSB();
-      ltdc->ICR = LTDC_ICR_ALL;
-      l1->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-      l2->CR &= ~(uint32_t)LTDC_LxCR_LEN;
+      __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_ALL);
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+      st->pending_layer_mask = 0u;
       st->stop_reload_done = false;
-      ltdc->SRCR = LTDC_SRCR_VBR;
+      if (HAL_LTDC_Reload(&st->hltdc, LTDC_RELOAD_VERTICAL_BLANKING) != HAL_OK)
+        {
+          should_vbr_stop = false;
+        }
       __DSB();
-      ltdc->IER = LTDC_IER_RRIE;
     }
   spin_unlock_irqrestore(&st->lock, flags);
 
@@ -530,7 +774,8 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
     {
       if (up_interrupt_context())
         {
-          while (!st->stop_reload_done && (ltdc->SRCR & LTDC_SRCR_VBR) != 0u)
+          while (!st->stop_reload_done &&
+                 READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)
             {
               if (os_typed_deadline_expired(deadline))
                 {
@@ -541,7 +786,8 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
         }
       else
         {
-          while (!st->stop_reload_done && (ltdc->SRCR & LTDC_SRCR_VBR) != 0u)
+          while (!st->stop_reload_done &&
+                 READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)
             {
               os_result wrc = os_typed_sem_wait_deadline(&st->stop_reload_sem,
                                                          deadline,
@@ -558,21 +804,21 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
         }
 
       graceful_vbr = st->stop_reload_done ||
-                     ((ltdc->SRCR & LTDC_SRCR_VBR) == 0u);
+                     (READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) == 0u);
     }
 
   /* Mask NVIC & peripheral interrupts before final stop */
   os_device_irq_disable(st->dev);
 
   flags = spin_lock_irqsave(&st->lock);
-  ltdc->IER = 0u;
+  __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
   if (!graceful_vbr)
     {
-      l1->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-      l2->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-      ltdc->SRCR = LTDC_SRCR_IMR;
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_1);
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, LTDC_LAYER_2);
+      __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc);
     }
-  ltdc->GCR &= ~(uint32_t)LTDC_GCR_LTDCEN;
+  __HAL_LTDC_DISABLE(&st->hltdc);
   __DSB();
   spin_unlock_irqrestore(&st->lock, flags);
 
@@ -580,11 +826,12 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
   up_udelay(STM32H7_LTDC_AXI_DRAIN_US);
 
   flags = spin_lock_irqsave(&st->lock);
-  ltdc->ICR = LTDC_ICR_ALL;
+  __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_ALL);
   /* Clear clock_enabled under st->lock BEFORE disabling APB3 clock */
   st->clock_enabled = false;
   st->scanning = false;
-  st->layer_enabled = false;
+  st->layer_enabled_mask = 0u;
+  st->pending_layer_mask = 0u;
   st->fu_throttled = false;
   st->stopping = false;
   spin_unlock_irqrestore(&st->lock, flags);
@@ -604,19 +851,36 @@ static void stm32h7_ltdc_session_close(os_display_backend *backend)
     }
 }
 
-static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
-                                            const os_surface *initial_fb,
-                                            uintptr_t initial_dma_addr,
-                                            uint32_t default_bg_rgb888)
+static os_result stm32h7_ltdc_validate_layer(os_display_backend *backend,
+                                             const os_display_layer_hw *layer)
+{
+  const stm32h7_ltdc_state *st =
+      OS_CONTAINER_OF(backend, stm32h7_ltdc_state, backend);
+
+  if (!st->probed)
+    {
+      return LTDC_RES(OS_UNAVAILABLE);
+    }
+
+  return ltdc_resolve_layer_hw(st, layer, NULL);
+}
+
+static os_result stm32h7_ltdc_start_scanout(
+    os_display_backend *backend,
+    const os_display_layer_hw *initial_layers,
+    uint32_t layer_count,
+    uint32_t default_bg_rgb888)
 {
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(backend, stm32h7_ltdc_state, backend);
   const struct stm32h7_ltdc_driver_config *cfg = st->cfg;
   LTDC_TypeDef *ltdc = cfg->instance;
-  LTDC_Layer_TypeDef *l1 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_1);
-  LTDC_Layer_TypeDef *l2 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_2);
   ltdc_timings tm;
   irqstate_t flags;
+  uint32_t i;
+  uint32_t hal_layer;
+  uint8_t seen_mask = 0u;
+  uint8_t active_mask = 0u;
   os_result rc;
 
   if (!st->probed)
@@ -624,10 +888,21 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
       return LTDC_RES(OS_UNAVAILABLE);
     }
 
-  if (initial_fb != NULL)
+  if ((layer_count > 0u && initial_layers == NULL) ||
+      layer_count > (uint32_t)cfg->max_layers)
     {
-      OS_TRY(validate_fb_hw_limits(st, initial_fb, initial_dma_addr,
-                                   NULL, NULL));
+      return LTDC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  /* Pass 1: Pre-validate all initial layers before touching hardware */
+  for (i = 0u; i < layer_count; i++)
+    {
+      OS_TRY(ltdc_resolve_layer_hw(st, &initial_layers[i], NULL));
+      if ((seen_mask & (uint8_t)(1u << initial_layers[i].layer_index)) != 0u)
+        {
+          return LTDC_RES(OS_INVALID_ARGUMENT);
+        }
+      seen_mask |= (uint8_t)(1u << initial_layers[i].layer_index);
     }
 
   OS_TRY(ensure_pll3r_configured(cfg));
@@ -640,13 +915,18 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
       spin_unlock_irqrestore(&st->lock, flags);
     }
 
+  /* Unavoidable supplement #2: Max LTDC AXI read QoS (no ST HAL/LL wrapper) */
   GPV->AXI_INI6_READ_QOS = STM32H7_LTDC_AXI_QOS_MAX;
   os_device_irq_disable(st->dev);
   ltdc_park_regs(st);
   ltdc_compute_timings(cfg, &tm);
 
+  st->default_bg_rgb888 = default_bg_rgb888 & 0x00FFFFFFu;
+
   st->hltdc.Instance                = ltdc;
-  st->hltdc.State                   = HAL_LTDC_STATE_RESET;
+  __HAL_LTDC_RESET_HANDLE_STATE(&st->hltdc);
+  st->hltdc.Lock                    = HAL_UNLOCKED;
+  st->hltdc.ErrorCode               = HAL_LTDC_ERROR_NONE;
   st->hltdc.Init.HSPolarity         = cfg->hsync_polarity != 0u ?
                                         LTDC_HSPOLARITY_AH : LTDC_HSPOLARITY_AL;
   st->hltdc.Init.VSPolarity         = cfg->vsync_polarity != 0u ?
@@ -663,9 +943,9 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
   st->hltdc.Init.AccumulatedActiveH = tm.aah;
   st->hltdc.Init.TotalWidth         = tm.total_w;
   st->hltdc.Init.TotalHeigh         = tm.total_h;
-  st->hltdc.Init.Backcolor.Red      = (uint8_t)((default_bg_rgb888 >> 16u) & 0xFFu);
-  st->hltdc.Init.Backcolor.Green    = (uint8_t)((default_bg_rgb888 >> 8u) & 0xFFu);
-  st->hltdc.Init.Backcolor.Blue     = (uint8_t)(default_bg_rgb888 & 0xFFu);
+  st->hltdc.Init.Backcolor.Red      = (uint8_t)((st->default_bg_rgb888 >> 16u) & 0xFFu);
+  st->hltdc.Init.Backcolor.Green    = (uint8_t)((st->default_bg_rgb888 >> 8u) & 0xFFu);
+  st->hltdc.Init.Backcolor.Blue     = (uint8_t)(st->default_bg_rgb888 & 0xFFu);
 
   if (HAL_LTDC_Init(&st->hltdc) != HAL_OK)
     {
@@ -673,37 +953,54 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
       goto err_clock_off;
     }
 
-  /* Pause LTDCEN immediately so Layer 1 + LIPCR load cleanly before frame 0 */
+  /* Pause LTDCEN immediately so layers + LIPCR load cleanly before frame 0 */
   __HAL_LTDC_DISABLE(&st->hltdc);
-  ltdc->IER = 0u;
-  l2->CR = 0u;
+  __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
 
-  if (initial_fb != NULL)
+  /* Clear cold/warm-restart residual state on all hardware layers */
+  for (hal_layer = LTDC_LAYER_1; hal_layer < MAX_LAYER; hal_layer++)
     {
-      rc = ltdc_configure_layer1_noreload(st, initial_fb, initial_dma_addr);
+      __HAL_LTDC_LAYER_DISABLE(&st->hltdc, hal_layer);
+      if (HAL_LTDC_DisableColorKeying_NoReload(&st->hltdc, hal_layer) != HAL_OK ||
+          HAL_LTDC_DisableCLUT_NoReload(&st->hltdc, hal_layer) != HAL_OK)
+        {
+          rc = LTDC_RES(OS_IO_ERROR);
+          goto err_clock_off;
+        }
+    }
+
+  /* Pass 2: Apply preloaded initial layers without reload */
+  for (i = 0u; i < layer_count; i++)
+    {
+      rc = ltdc_apply_layer_noreload(st, &initial_layers[i]);
       if (rc.code != OS_OK)
         {
           goto err_clock_off;
         }
-    }
-  else
-    {
-      l1->CR &= ~(uint32_t)LTDC_LxCR_LEN;
-      st->layer_enabled = false;
+      if (initial_layers[i].surface != NULL)
+        {
+          active_mask |= (uint8_t)(1u << initial_layers[i].layer_index);
+        }
     }
 
-  /* Safe IMR while LTDCEN == 0 to latch initial Layer 1 / blanking state */
-  ltdc->SRCR = LTDC_SRCR_IMR;
+  /* Safe IMR while LTDCEN == 0 to latch initial layer / blanking state */
+  __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc);
 
   /* Line interrupt at active-end + 1 (first VFP line; <= TOTALH since vfp >= 1) */
-  ltdc->LIPCR = (tm.aah + 1u) & LTDC_LIPCR_LIPOS_Msk;
+  if (HAL_LTDC_ProgramLineEvent(&st->hltdc, tm.aah + 1u) != HAL_OK)
+    {
+      rc = LTDC_RES(OS_IO_ERROR);
+      goto err_clock_off;
+    }
 
   st->stopping = false;
   st->stop_reload_done = false;
   st->fu_throttled = false;
+  st->layer_enabled_mask = active_mask;
+  st->pending_layer_mask = active_mask;
 
-  ltdc->ICR = LTDC_ICR_ALL;
-  ltdc->IER = LTDC_IER_LIE | LTDC_IER_RRIE | LTDC_IER_FUIE | LTDC_IER_TERRIE;
+  __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_ALL);
+  __HAL_LTDC_ENABLE_IT(&st->hltdc, LTDC_IT_ALL);
 
   rc = os_device_irq_enable(st->dev);
   if (rc.code != OS_OK)
@@ -720,9 +1017,10 @@ static os_result stm32h7_ltdc_start_scanout(os_display_backend *backend,
 
 err_clock_off:
   flags = spin_lock_irqsave(&st->lock);
-  ltdc->IER = 0u;
-  ltdc->GCR &= ~(uint32_t)LTDC_GCR_LTDCEN;
-  st->layer_enabled = false;
+  __HAL_LTDC_DISABLE_IT(&st->hltdc, LTDC_IT_ALL);
+  __HAL_LTDC_DISABLE(&st->hltdc);
+  st->layer_enabled_mask = 0u;
+  st->pending_layer_mask = 0u;
   st->scanning = false;
   st->clock_enabled = false;
   spin_unlock_irqrestore(&st->lock, flags);
@@ -730,16 +1028,23 @@ err_clock_off:
   return rc;
 }
 
-static os_result stm32h7_ltdc_submit_scanout(os_display_backend *backend,
-                                             const os_surface *fb,
-                                             uintptr_t dma_addr)
+static os_result stm32h7_ltdc_submit_layers(os_display_backend *backend,
+                                            const os_display_layer_hw *layers,
+                                            uint32_t layer_count)
 {
   stm32h7_ltdc_state *st =
       OS_CONTAINER_OF(backend, stm32h7_ltdc_state, backend);
-  LTDC_TypeDef *ltdc = st->cfg->instance;
-  LTDC_Layer_TypeDef *l1 = LTDC_LAYER(&st->hltdc, LTDC_LAYER_1);
   irqstate_t flags;
+  uint32_t i;
+  uint8_t seen_mask = 0u;
+  uint8_t next_mask;
   os_result rc;
+
+  if (layers == NULL || layer_count == 0u ||
+      layer_count > (uint32_t)st->cfg->max_layers)
+    {
+      return LTDC_RES(OS_INVALID_ARGUMENT);
+    }
 
   /* Guard register writes against concurrent stop_scanout / clock gating */
   flags = spin_lock_irqsave(&st->lock);
@@ -749,35 +1054,59 @@ static os_result stm32h7_ltdc_submit_scanout(os_display_backend *backend,
       return LTDC_RES(OS_UNAVAILABLE);
     }
 
-  if (!st->layer_enabled)
+  /* Pass 1: Pre-validate ALL layers BEFORE mutating any shadow register */
+  for (i = 0u; i < layer_count; i++)
     {
-      /* First frame after power-on with initial_fb == NULL: configure Layer 1
-       * directly via CMSIS-LL, then commit via VBR.
-       */
-      rc = ltdc_configure_layer1_noreload(st, fb, dma_addr);
+      rc = ltdc_resolve_layer_hw(st, &layers[i], NULL);
       if (rc.code != OS_OK)
         {
           spin_unlock_irqrestore(&st->lock, flags);
           return rc;
         }
+      if ((seen_mask & (uint8_t)(1u << layers[i].layer_index)) != 0u)
+        {
+          spin_unlock_irqrestore(&st->lock, flags);
+          return LTDC_RES(OS_INVALID_ARGUMENT);
+        }
+      seen_mask |= (uint8_t)(1u << layers[i].layer_index);
     }
-  else
+
+  /* Pass 2: Program all touched layers without immediate reload.
+   * NOTE: NEVER call os_display_backend_on_error() synchronously here because
+   * display.c already holds session.lock; return OS_IO_ERROR directly instead.
+   */
+  next_mask = st->pending_layer_mask;
+  for (i = 0u; i < layer_count; i++)
     {
-      rc = validate_fb_hw_limits(st, fb, dma_addr, NULL, NULL);
+      rc = ltdc_apply_layer_noreload(st, &layers[i]);
       if (rc.code != OS_OK)
         {
           spin_unlock_irqrestore(&st->lock, flags);
           return rc;
         }
-
-      /* Fast-path CMSIS-LL shadow address update (< 500 ns) */
-      l1->CFBAR = (uint32_t)dma_addr;
+      if (layers[i].surface != NULL)
+        {
+          next_mask |= (uint8_t)(1u << layers[i].layer_index);
+        }
+      else
+        {
+          next_mask &= (uint8_t)~(1u << layers[i].layer_index);
+        }
     }
 
   /* Commit exclusively via vertical blanking reload (NEVER IMR during scanout!) */
-  ltdc->ICR = LTDC_ICR_CRRIF;
-  ltdc->IER |= LTDC_IER_RRIE;
-  ltdc->SRCR = LTDC_SRCR_VBR;
+  __HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_RR);
+  if (HAL_LTDC_Reload(&st->hltdc, LTDC_RELOAD_VERTICAL_BLANKING) != HAL_OK)
+    {
+      spin_unlock_irqrestore(&st->lock, flags);
+      return LTDC_RES(OS_IO_ERROR);
+    }
+
+  /* Keep disabled layers marked in layer_enabled_mask until RRIF confirms
+   * hardware reload completion so stop_scanout() always drains in-flight VBR.
+   */
+  st->pending_layer_mask = next_mask;
+  st->layer_enabled_mask |= next_mask;
   __DSB();
   spin_unlock_irqrestore(&st->lock, flags);
   return OS_RESULT_OK;
@@ -789,7 +1118,8 @@ static const os_display_backend_ops g_stm32h7_ltdc_ops =
   .session_close  = stm32h7_ltdc_session_close,
   .start_scanout  = stm32h7_ltdc_start_scanout,
   .stop_scanout   = stm32h7_ltdc_stop_scanout,
-  .submit_scanout = stm32h7_ltdc_submit_scanout
+  .validate_layer = stm32h7_ltdc_validate_layer,
+  .submit_layers  = stm32h7_ltdc_submit_layers
 };
 
 /* =========================================================================
@@ -815,6 +1145,7 @@ static os_result validate_hw_config(
       cfg->pll3r_div > STM32H7_LTDC_MAX_PLL3R ||
       cfg->hsync_polarity > 1u || cfg->vsync_polarity > 1u ||
       cfg->de_polarity > 1u || cfg->pclk_edge > 1u ||
+      cfg->max_layers == 0u || cfg->max_layers > MAX_LAYER ||
       cfg->dma_master_id == 0u || cfg->dma_master_id >= 64u)
     {
       return LTDC_RES(OS_CONFIG_CONFLICT);
@@ -931,8 +1262,13 @@ static os_result stm32h7_ltdc_probe(
   st->backend.info.caps              = OS_DISPLAY_CAP_HW_SCANOUT |
                                        OS_DISPLAY_CAP_VSYNC |
                                        OS_DISPLAY_CAP_DIRTY_RECT;
+  if (cfg->max_layers >= 2u)
+    {
+      st->backend.info.caps |= OS_DISPLAY_CAP_OVERLAY |
+                               OS_DISPLAY_CAP_COLOR_KEY;
+    }
   st->backend.info.fb_align_bytes    = STM32H7_LTDC_FB_ALIGN_BYTES;
-  st->backend.info.max_layers        = 2u;
+  st->backend.info.max_layers        = cfg->max_layers;
 
   rc = os_display_register_device(dev, &st->backend);
   if (rc.code != OS_OK)

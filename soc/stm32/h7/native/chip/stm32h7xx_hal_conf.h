@@ -36,15 +36,20 @@
 #ifdef CONFIG_STM32H7_ETH
 #  define HAL_ETH_MODULE_ENABLED
 #endif
+#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
+#  define HAL_MDMA_MODULE_ENABLED
+#endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
 #  define HAL_OSPI_MODULE_ENABLED
-#  define HAL_MDMA_MODULE_ENABLED
 #endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  define HAL_LTDC_MODULE_ENABLED
 #endif
 #ifdef CONFIG_STM32H7_DMA2D
 #  define HAL_DMA2D_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_JPEG
+#  define HAL_JPEG_MODULE_ENABLED
 #endif
 #define HAL_RCC_MODULE_ENABLED
 #define HAL_GPIO_MODULE_ENABLED
@@ -99,15 +104,20 @@ extern uint32_t g_stm32h7_hse_hz;
 #  define USE_HAL_ETH_REGISTER_CALLBACKS 0U
 #  define ETH_MDIO_BUS_TIMEOUT           5U
 #endif
+#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
+#  define USE_HAL_MDMA_REGISTER_CALLBACKS 0U
+#endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
 #  define USE_HAL_OSPI_REGISTER_CALLBACKS 0U
-#  define USE_HAL_MDMA_REGISTER_CALLBACKS 0U
 #endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
 #  define USE_HAL_LTDC_REGISTER_CALLBACKS 0U
 #endif
 #ifdef CONFIG_STM32H7_DMA2D
 #  define USE_HAL_DMA2D_REGISTER_CALLBACKS 0U
+#endif
+#ifdef CONFIG_STM32H7_JPEG
+#  define USE_HAL_JPEG_REGISTER_CALLBACKS 1U
 #endif
 
 #include <stm32h7xx_hal_flash.h>
@@ -125,8 +135,11 @@ extern uint32_t g_stm32h7_hse_hz;
 #ifdef CONFIG_STM32H7_USB_DEVICE
 #  include <stm32h7xx_hal_pcd.h>
 #endif
-#ifdef CONFIG_STM32H7_FMC_SDRAM
+#if defined(CONFIG_STM32H7_FMC_SDRAM) || defined(CONFIG_STM32H7_OSPI_FLASH) || \
+    defined(CONFIG_STM32H7_JPEG)
 #  include <stm32h7xx_hal_mdma.h>
+#endif
+#ifdef CONFIG_STM32H7_FMC_SDRAM
 #  include <stm32h7xx_hal_sdram.h>
 #endif
 #if defined(CONFIG_STM32H7_ADC) || defined(CONFIG_STM32H7_ADC_CH) || \
@@ -140,7 +153,6 @@ extern uint32_t g_stm32h7_hse_hz;
 #  include <stm32h7xx_hal_eth.h>
 #endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
-#  include <stm32h7xx_hal_mdma.h>
 #  include <stm32h7xx_hal_ospi.h>
 #endif
 #if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
@@ -148,6 +160,9 @@ extern uint32_t g_stm32h7_hse_hz;
 #endif
 #ifdef CONFIG_STM32H7_DMA2D
 #  include <stm32h7xx_hal_dma2d.h>
+#endif
+#ifdef CONFIG_STM32H7_JPEG
+#  include <stm32h7xx_hal_jpeg.h>
 #endif
 
 #define assert_param(expr) ((void)0U)

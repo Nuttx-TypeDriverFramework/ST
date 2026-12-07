@@ -21,6 +21,7 @@ internal sealed class Stm32H7DriversMenu : Menu
     public Config<bool> Stm32h7OspiFlash { get; private set; } = null!;
     public Config<bool> Stm32h7Ltdc { get; private set; } = null!;
     public Config<bool> Stm32h7Dma2d { get; private set; } = null!;
+    public Config<bool> Stm32h7Jpeg { get; private set; } = null!;
     public Config<bool> Stm32h7UartDebug { get; private set; } = null!;
     public Config<bool> Stm32h7SpiDebug { get; private set; } = null!;
     public Config<bool> Stm32h7SdmmcDebug { get; private set; } = null!;
@@ -79,6 +80,9 @@ internal sealed class Stm32H7DriversMenu : Menu
                 .Default(false);
 
             Stm32h7Dma2d = this.Config<bool>("STM32H7_DMA2D")
+                .Default(false);
+
+            Stm32h7Jpeg = this.Config<bool>("STM32H7_JPEG")
                 .Default(false);
 
             if (Stm32h7Uart.Value)

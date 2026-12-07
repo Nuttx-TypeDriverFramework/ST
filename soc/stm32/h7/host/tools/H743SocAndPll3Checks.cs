@@ -267,8 +267,9 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         uint mainMaster = mainHw.GetProperty("dma_master_id").GetProperty("value").GetUInt32();
         uint mainPll3R = mainHw.GetProperty("pll3r_div").GetProperty("value").GetUInt32();
         uint mainPclk = mainHw.GetProperty("pixel_clock_hz").GetProperty("value").GetUInt32();
-        Check(mainWidth == 1024 && mainHeight == 600 && mainMaster == 10u,
-            "Main board LTDC hw-config geometry/master mismatch");
+        uint mainMaxLayers = mainHw.GetProperty("max_layers").GetProperty("value").GetUInt32();
+        Check(mainWidth == 1024 && mainHeight == 600 && mainMaster == 10u && mainMaxLayers == 2u,
+            "Main board LTDC hw-config geometry/master/max_layers mismatch");
         Check(mainPll3R is >= 1 and <= 128 && mainPclk is >= 40_800_000u and <= 67_200_000u,
             $"Main board auto-solved PLL3R={mainPll3R} PCLK={mainPclk} out of WKS70 range");
         Check(mainFam.GetProperty("reset_gpio_dev").GetProperty("type").GetString() == "empty" &&
@@ -854,6 +855,121 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         "H723 AlsoSupport Dma2d.Support() must derive STM32H7_DMA2D, OS_GFX2D, and OS_DMA");
 }
 
+// 17. LTDC MaxLayers hardware overlay schema, default=2, MaxLayers=1 legal, negative range tests, and fingerprint invariance
+{
+    var lcdPins = H743LtdcMainBoard.Lcd1Pins;
+
+    // 17a. HardwareMaxLayers constant & static LtdcDriverConfigSchema max_layers field check
+    Check(Ltdc.HardwareMaxLayers == 2, "Ltdc.HardwareMaxLayers must be 2");
+    var schemaStruct = (CStruct)Ltdc.DriverRef.ConfigSchema!;
+    var schemaMaxLayers = schemaStruct.Fields.SingleOrDefault(f => f.Name == "max_layers");
+    Check(schemaMaxLayers is not null &&
+          schemaMaxLayers.Value is CInt { Value: 2UL, Kind: CIntKind.U8 },
+        "LtdcDriverConfigSchema must declare max_layers as CInt(2, U8)");
+
+    // 17b. Default MaxLayers == 2 validates cleanly and emits max_layers=2 in HwConfig
+    var defaultLtdc = new Ltdc("lcd_def", chip.LTDC)
+    {
+        Panel = H743LtdcMainBoard.TestPanel1024x600,
+        Pins = lcdPins
+    }.Bind(chip, clockPlan);
+    Check(defaultLtdc.MaxLayers == 2, "Ltdc.MaxLayers must default to 2");
+    var defCtx = new ValidationContext();
+    defaultLtdc.Validate(defCtx);
+    Check(!defCtx.HasErrors, "Default Ltdc (MaxLayers=2) must validate cleanly: " + string.Join("; ", defCtx.Diagnostics));
+    var defHw = (CStruct)defaultLtdc.HwConfig;
+    var defMaxLayersField = (CInt)defHw.Fields.Single(f => f.Name == "max_layers").Value;
+    Check(defMaxLayersField.Value == 2UL && defMaxLayersField.Kind == CIntKind.U8,
+        "Default Ltdc HwConfig must encode max_layers=2 (U8)");
+    string? defDesc = DisplayFamily.Package.DescribeDevice(defaultLtdc);
+    Check(defDesc is not null && defDesc.Contains(", 2 layers", StringComparison.Ordinal),
+        $"Default dual-layer Ltdc DescribeDevice must include ', 2 layers' (got: '{defDesc}')");
+
+    // 17c. Explicit MaxLayers == 1 is legal (board-level single-layer cap) and emits max_layers=1
+    var singleLtdc = new Ltdc("lcd_single", chip.LTDC)
+    {
+        Panel = H743LtdcMainBoard.TestPanel1024x600,
+        Pins = lcdPins,
+        MaxLayers = 1
+    }.Bind(chip, clockPlan);
+    Check(singleLtdc.MaxLayers == 1, "Ltdc explicit MaxLayers=1 mismatch");
+    var singleCtx = new ValidationContext();
+    singleLtdc.Validate(singleCtx);
+    Check(!singleCtx.HasErrors, "Ltdc with MaxLayers=1 must validate cleanly: " + string.Join("; ", singleCtx.Diagnostics));
+    var singleHw = (CStruct)singleLtdc.HwConfig;
+    var singleMaxLayersField = (CInt)singleHw.Fields.Single(f => f.Name == "max_layers").Value;
+    Check(singleMaxLayersField.Value == 1UL && singleMaxLayersField.Kind == CIntKind.U8,
+        "Single-layer Ltdc HwConfig must encode max_layers=1 (U8)");
+    string? singleDesc = DisplayFamily.Package.DescribeDevice(singleLtdc);
+    Check(singleDesc is not null && !singleDesc.Contains("layers", StringComparison.Ordinal),
+        $"Single-layer Ltdc DescribeDevice must omit layer suffix (got: '{singleDesc}')");
+
+    // 17d. Negative: MaxLayers == 3 -> single OSCFG_VALUE_RANGE error
+    var overHwLtdc = new Ltdc("lcd_3layers", chip.LTDC)
+    {
+        Panel = H743LtdcMainBoard.TestPanel1024x600,
+        Pins = lcdPins,
+        MaxLayers = 3
+    }.Bind(chip, clockPlan);
+    var overHwCtx = new ValidationContext();
+    overHwLtdc.Validate(overHwCtx);
+    Check(overHwCtx.Errors.Count == 1 &&
+          overHwCtx.Errors[0].Category == "OSCFG_VALUE_RANGE" &&
+          overHwCtx.Errors[0].Description.Contains("hardware limit (2)", StringComparison.Ordinal),
+        "Ltdc MaxLayers=3 must emit exactly one OSCFG_VALUE_RANGE error citing hardware limit (2)");
+
+    // 17e. Negative: MaxLayers == 0 and MaxLayers == 33 -> single OSCFG_VALUE_RANGE error each (no duplicate!)
+    foreach (byte badLayers in new byte[] { 0, 33 })
+    {
+        var badLayerLtdc = new Ltdc($"lcd_bad_{badLayers}", chip.LTDC)
+        {
+            Panel = H743LtdcMainBoard.TestPanel1024x600,
+            Pins = lcdPins,
+            MaxLayers = badLayers
+        }.Bind(chip, clockPlan);
+        var badLayerCtx = new ValidationContext();
+        badLayerLtdc.Validate(badLayerCtx);
+        Check(badLayerCtx.Errors.Count == 1 &&
+              badLayerCtx.Errors[0].Category == "OSCFG_VALUE_RANGE",
+            $"Ltdc MaxLayers={badLayers} must emit exactly one OSCFG_VALUE_RANGE error (got {badLayerCtx.Errors.Count})");
+    }
+
+    // 17f. Gate 1 fingerprint invariance: Mainboard (default MaxLayers=2) vs Derived board (MaxLayers=1)
+    var singleDerivedProfile = HardwareProfile.From(
+        new H743LtdcMainBoard(),
+        [(new H743LtdcDerivedSingleLayerBoard(), "devicetree/derived/single_layer.cs")]);
+    var ovlTemp = Directory.CreateTempSubdirectory("stm32h743-ltdc-ovl-check-");
+    try
+    {
+        PlatformArtifacts.Write(ovlTemp.FullName, singleDerivedProfile);
+        string genDir = Path.Combine(ovlTemp.FullName, "generated", "typed");
+        string fwC = File.ReadAllText(Path.Combine(genDir, "typed_firmware.c"));
+        Check(fwC.Contains("OS_FIELD(stm32h7_ltdc_driver_config_t, max_layers, U8)", StringComparison.Ordinal),
+            "typed_firmware.c must emit OS_FIELD(stm32h7_ltdc_driver_config_t, max_layers, U8)");
+
+        using var mainDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(File.ReadAllBytes(Path.Combine(genDir, "board.dtb"))));
+        using var derivedDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(File.ReadAllBytes(Path.Combine(genDir, "h743ltdcderivedsinglelayerboard.dtb"))));
+        string mainFp = mainDoc.RootElement.GetProperty("root").GetProperty("properties")
+            .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+        string derivedFp = derivedDoc.RootElement.GetProperty("root").GetProperty("properties")
+            .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+        Check(mainFp == derivedFp, "Main (MaxLayers=2) and derived (MaxLayers=1) LTDC DTBs must share exact firmware-fingerprint");
+
+        uint mainLayers = mainDoc.RootElement.GetProperty("root").GetProperty("nodes")
+            .GetProperty("devices").GetProperty("nodes").GetProperty("lcd0").GetProperty("nodes")
+            .GetProperty("hw-config").GetProperty("properties").GetProperty("max_layers").GetProperty("value").GetUInt32();
+        uint derivedLayers = derivedDoc.RootElement.GetProperty("root").GetProperty("nodes")
+            .GetProperty("devices").GetProperty("nodes").GetProperty("lcd0").GetProperty("nodes")
+            .GetProperty("hw-config").GetProperty("properties").GetProperty("max_layers").GetProperty("value").GetUInt32();
+        Check(mainLayers == 2u && derivedLayers == 1u,
+            $"DTB max_layers mismatch: expected main=2, derived=1, got main={mainLayers}, derived={derivedLayers}");
+    }
+    finally
+    {
+        ovlTemp.Delete(recursive: true);
+    }
+}
+
 Console.WriteLine("All H743SocAndPll3Checks passed.");
 return 0;
 
@@ -986,6 +1102,24 @@ sealed class H743LtdcDerived480Board : DerivedBoard<H743LtdcMainBoard>
                 Base.Device("tim3"),
                 lcdRst,
                 Base.Device<Ltdc>("lcd0") with { Panel = H743LtdcMainBoard.TestPanel480x272, ResetPin = lcdRst },
+            ];
+        }
+    }
+}
+
+sealed class H743LtdcDerivedSingleLayerBoard : DerivedBoard<H743LtdcMainBoard>
+{
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var lcdRst = Gpio.Reset("lcd_rst", H743LtdcMainBoard.H743.PH5.ActiveLow(), assertedInitially: true);
+            return
+            [
+                Base.Device("sdram0"),
+                Base.Device("tim3"),
+                lcdRst,
+                Base.Device<Ltdc>("lcd0") with { MaxLayers = 1, ResetPin = lcdRst },
             ];
         }
     }
