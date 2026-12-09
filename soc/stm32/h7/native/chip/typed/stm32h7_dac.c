@@ -246,11 +246,14 @@ static os_result dac_config_channel_hal(stm32h7_dac_hw *st,
 static void dac_disable_all_dma_and_udr_it(stm32h7_dac_hw *st)
 {
   DAC_TypeDef *inst = st->cfg->instance;
+  irqstate_t flags;
 
+  flags = spin_lock_irqsave(&st->lock);
   __HAL_DAC_DISABLE_IT(&st->hdac, DAC_IT_DMAUDR1 | DAC_IT_DMAUDR2);
   LL_DAC_DisableDMAReq(inst, LL_DAC_CHANNEL_1);
   LL_DAC_DisableDMAReq(inst, LL_DAC_CHANNEL_2);
   __HAL_DAC_CLEAR_FLAG(&st->hdac, DAC_FLAG_DMAUDR1 | DAC_FLAG_DMAUDR2);
+  spin_unlock_irqrestore(&st->lock, flags);
 }
 
 static os_result dac_start_configured_channels(stm32h7_dac_hw *st)
@@ -291,8 +294,10 @@ static void on_dac_underrun_irq(os_irq_listener *self)
 {
   stm32h7_dac_hw *st = OS_CONTAINER_OF(self, stm32h7_dac_hw, irq_listener);
   DAC_TypeDef *inst = st->cfg->instance;
+  irqstate_t flags;
   bool hit = false;
 
+  flags = spin_lock_irqsave(&st->lock);
   if (__HAL_DAC_GET_IT_SOURCE(&st->hdac, DAC_IT_DMAUDR1) &&
       __HAL_DAC_GET_FLAG(&st->hdac, DAC_FLAG_DMAUDR1))
     {
@@ -315,11 +320,13 @@ static void on_dac_underrun_irq(os_irq_listener *self)
     {
       /* H5 / ARM AN321: ensure APB1 flag clear reaches peripheral before ISR exit */
       __DSB();
-      if (st->family_dev != NULL)
-        {
-          os_dac_backend_notify_stream_event(st->family_dev,
-                                             OS_DAC_EV_UNDERRUN);
-        }
+    }
+  spin_unlock_irqrestore(&st->lock, flags);
+
+  if (hit && st->family_dev != NULL)
+    {
+      os_dac_backend_notify_stream_event(st->family_dev,
+                                         OS_DAC_EV_UNDERRUN);
     }
 }
 
@@ -327,9 +334,6 @@ static void on_dac_dma_event(stm32h7_dma_listener *self, uint32_t events)
 {
   stm32h7_dac_hw *st = OS_CONTAINER_OF(self, stm32h7_dac_hw, dma_listener);
   DAC_TypeDef *inst = st->cfg->instance;
-  uint32_t active_hal_ch = st->stream_dual
-                             ? DAC_CHANNEL_1
-                             : st->cfg->channels[st->stream_ch_idx].hal_channel;
   uint32_t out_ev = 0u;
 
   if ((events & STM32H7_DMA_EV_HT) != 0u)
@@ -337,37 +341,43 @@ static void on_dac_dma_event(stm32h7_dma_listener *self, uint32_t events)
       out_ev |= OS_DAC_EV_HALF_COMPLETE;
     }
 
-  if ((events & STM32H7_DMA_EV_TC) != 0u)
+  if ((events & (STM32H7_DMA_EV_TC | STM32H7_DMA_EV_ERROR)) != 0u)
     {
-      if (!st->stream_circular)
-        {
-          /* H6: Disarm DMA request + underrun IRQ immediately while keeping TIM
-           * running so the next TRGO latches samples[N-1] from DHR into DOR.
-           */
-          irqstate_t flags;
+      irqstate_t flags = spin_lock_irqsave(&st->lock);
+      uint32_t active_hal_ch = st->stream_dual
+                                 ? DAC_CHANNEL_1
+                                 : st->cfg->channels[st->stream_ch_idx].hal_channel;
 
+      if ((events & STM32H7_DMA_EV_TC) != 0u)
+        {
+          if (!st->stream_circular)
+            {
+              /* H6: Disarm DMA request + underrun IRQ immediately while keeping TIM
+               * running so the next TRGO latches samples[N-1] from DHR into DOR.
+               */
+              LL_DAC_DisableDMAReq(inst, hal_ch_to_ll_ch(active_hal_ch));
+              __HAL_DAC_DISABLE_IT(&st->hdac, hal_ch_to_it_udr(active_hal_ch));
+              __HAL_DAC_CLEAR_FLAG(&st->hdac, hal_ch_to_flag_udr(active_hal_ch));
+              __DSB();
+
+              st->oneshot_tc_ns = os_typed_now_ns();
+              st->oneshot_tc_seen = true;
+            }
+
+          out_ev |= OS_DAC_EV_COMPLETE;
+        }
+
+      if ((events & STM32H7_DMA_EV_ERROR) != 0u)
+        {
+          /* H5: Immediately cut DMAEN/DMAUDRIE to prevent cascading spurious underrun */
           LL_DAC_DisableDMAReq(inst, hal_ch_to_ll_ch(active_hal_ch));
           __HAL_DAC_DISABLE_IT(&st->hdac, hal_ch_to_it_udr(active_hal_ch));
           __HAL_DAC_CLEAR_FLAG(&st->hdac, hal_ch_to_flag_udr(active_hal_ch));
           __DSB();
-
-          flags = spin_lock_irqsave(&st->lock);
-          st->oneshot_tc_ns = os_typed_now_ns();
-          st->oneshot_tc_seen = true;
-          spin_unlock_irqrestore(&st->lock, flags);
+          out_ev |= OS_DAC_EV_DMA_ERROR;
         }
 
-      out_ev |= OS_DAC_EV_COMPLETE;
-    }
-
-  if ((events & STM32H7_DMA_EV_ERROR) != 0u)
-    {
-      /* H5: Immediately cut DMAEN/DMAUDRIE to prevent cascading spurious underrun */
-      LL_DAC_DisableDMAReq(inst, hal_ch_to_ll_ch(active_hal_ch));
-      __HAL_DAC_DISABLE_IT(&st->hdac, hal_ch_to_it_udr(active_hal_ch));
-      __HAL_DAC_CLEAR_FLAG(&st->hdac, hal_ch_to_flag_udr(active_hal_ch));
-      __DSB();
-      out_ev |= OS_DAC_EV_DMA_ERROR;
+      spin_unlock_irqrestore(&st->lock, flags);
     }
 
   if (out_ev != 0u && st->family_dev != NULL)
@@ -706,6 +716,7 @@ static os_result dac_stream_start(os_dac_backend *hw,
   /* Enable ONLY target DMA channel request & underrun IRQ.
    * For dual-channel DHR12RD streaming, DMAEN2 and DMAUDRIE2 MUST remain 0!
    */
+  flags = spin_lock_irqsave(&st->lock);
   if (dual)
     {
       LL_DAC_DisableDMAReq(inst, LL_DAC_CHANNEL_2);
@@ -713,6 +724,7 @@ static os_result dac_stream_start(os_dac_backend *hw,
     }
   __HAL_DAC_ENABLE_IT(&st->hdac, hal_ch_to_it_udr(dma_hal_ch));
   LL_DAC_EnableDMAReq(inst, hal_ch_to_ll_ch(dma_hal_ch));
+  spin_unlock_irqrestore(&st->lock, flags);
 
   /* Start shared stm32h7_dma TX stream (H2: zero HAL_DAC_Start_DMA usage) */
   if (mode == OS_DAC_STREAM_CIRCULAR)
@@ -741,23 +753,24 @@ static os_result dac_stream_start(os_dac_backend *hw,
       goto err_disable_dma_it;
     }
 
-  /* Enable target DAC channel(s) */
-  if (dual)
-    {
-      if (HAL_DACEx_DualStart(&st->hdac) != HAL_OK)
-        {
-          rc = dac_err(OS_IO_ERROR, OS_DAC_ERR_HW_FAULT);
-          goto err_stop_dma;
-        }
-    }
-  else
-    {
-      if (HAL_DAC_Start(&st->hdac, dma_hal_ch) != HAL_OK)
-        {
-          rc = dac_err(OS_IO_ERROR, OS_DAC_ERR_HW_FAULT);
-          goto err_stop_dma;
-        }
-    }
+  /* Enable target DAC channel(s) atomically w.r.t. DAC->CR RMW ISRs */
+  {
+    HAL_StatusTypeDef hal_rc;
+
+    flags = spin_lock_irqsave(&st->lock);
+    hal_rc = dual ? HAL_DACEx_DualStart(&st->hdac)
+                  : HAL_DAC_Start(&st->hdac, dma_hal_ch);
+    spin_unlock_irqrestore(&st->lock, flags);
+
+    if (hal_rc != HAL_OK)
+      {
+        rc = dac_err(OS_IO_ERROR, OS_DAC_ERR_HW_FAULT);
+        goto err_stop_dma;
+      }
+  }
+
+  /* H7: Wait worst-case tWAKEUP after re-enabling DAC channel(s) before TRGO */
+  up_udelay(STM32H7_DAC_TWAKEUP_US);
 
   /* LAST step: start TIMx_TRGO so zero spurious triggers occur */
   rc = stm32h7_tim_trgo_start(st->tim);
@@ -771,6 +784,7 @@ static os_result dac_stream_start(os_dac_backend *hw,
   return OS_RESULT_OK;
 
 err_stop_dac_ch:
+  flags = spin_lock_irqsave(&st->lock);
   if (dual)
     {
       (void)HAL_DACEx_DualStop(&st->hdac);
@@ -779,12 +793,15 @@ err_stop_dac_ch:
     {
       (void)HAL_DAC_Stop(&st->hdac, dma_hal_ch);
     }
+  spin_unlock_irqrestore(&st->lock, flags);
 err_stop_dma:
   (void)stm32h7_dma_stop_sync(&st->dma_tok, count);
 err_disable_dma_it:
+  flags = spin_lock_irqsave(&st->lock);
   LL_DAC_DisableDMAReq(inst, hal_ch_to_ll_ch(dma_hal_ch));
   __HAL_DAC_DISABLE_IT(&st->hdac, hal_ch_to_it_udr(dma_hal_ch));
   __HAL_DAC_CLEAR_FLAG(&st->hdac, DAC_FLAG_DMAUDR1 | DAC_FLAG_DMAUDR2);
+  spin_unlock_irqrestore(&st->lock, flags);
   os_device_irq_disable(st->dev);
   __DSB();
   __ISB();
@@ -913,7 +930,11 @@ static os_result dac_stream_stop(os_dac_backend *hw, os_deadline deadline)
     }
 
   /* 3. Disable/detach DAC underrun IRQ + Cortex-M7 ARM AN321 barrier */
-  __HAL_DAC_DISABLE_IT(&st->hdac, DAC_IT_DMAUDR1 | DAC_IT_DMAUDR2);
+  {
+    irqstate_t flags = spin_lock_irqsave(&st->lock);
+    __HAL_DAC_DISABLE_IT(&st->hdac, DAC_IT_DMAUDR1 | DAC_IT_DMAUDR2);
+    spin_unlock_irqrestore(&st->lock, flags);
+  }
   os_device_irq_disable(st->dev);
   if (st->irq_attached)
     {
@@ -924,8 +945,12 @@ static os_result dac_stream_stop(os_dac_backend *hw, os_deadline deadline)
   __ISB();
 
   /* 4. Disable DAC DMA requests on both channels (covers 1-ch CH2 & 2-ch) */
-  LL_DAC_DisableDMAReq(cfg->instance, LL_DAC_CHANNEL_1);
-  LL_DAC_DisableDMAReq(cfg->instance, LL_DAC_CHANNEL_2);
+  {
+    irqstate_t flags = spin_lock_irqsave(&st->lock);
+    LL_DAC_DisableDMAReq(cfg->instance, LL_DAC_CHANNEL_1);
+    LL_DAC_DisableDMAReq(cfg->instance, LL_DAC_CHANNEL_2);
+    spin_unlock_irqrestore(&st->lock, flags);
+  }
 
   /* 5. Synchronously stop shared DMA stream */
   if (st->dma_reserved)
@@ -934,7 +959,11 @@ static os_result dac_stream_stop(os_dac_backend *hw, os_deadline deadline)
     }
 
   /* 6. Clear any latched underrun flags */
-  __HAL_DAC_CLEAR_FLAG(&st->hdac, DAC_FLAG_DMAUDR1 | DAC_FLAG_DMAUDR2);
+  {
+    irqstate_t flags = spin_lock_irqsave(&st->lock);
+    __HAL_DAC_CLEAR_FLAG(&st->hdac, DAC_FLAG_DMAUDR1 | DAC_FLAG_DMAUDR2);
+    spin_unlock_irqrestore(&st->lock, flags);
+  }
 
   /* 7. Restore target channel(s) to DAC_TRIGGER_NONE without disturbing CH2
    * when stopping a single-channel stream on a dual-channel board.

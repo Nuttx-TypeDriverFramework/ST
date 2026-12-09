@@ -797,12 +797,10 @@ static os_result stm32h7_rtc_probe(
       return stm32h7_rtc_res(OS_CONFIG_CONFLICT, OS_RTC_ERR_NONE);
     }
 
-  /* Enable always-on APB4 RTCAPB interface clock (IsSessionParked = false) */
-  res = os_device_clock_enable(dev);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  /* boot.c Phase A already enabled APB4 RTCAPBEN before probe(); because
+   * RtcFamily.IsSessionParked == false, boot.c keeps it on after probe()
+   * succeeds and disables it automatically on probe failure or reset.
+   */
 
   /* Enable backup domain write access and keep DBP=1 across runtime */
   HAL_PWR_EnableBkUpAccess();
@@ -811,8 +809,7 @@ static os_result stm32h7_rtc_probe(
     {
       if ((HAL_GetTick() - start) >= STM32H7_RTC_DBP_TIMEOUT_MS)
         {
-          res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-          goto err_clk;
+          return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
         }
     }
 
@@ -829,8 +826,7 @@ static os_result stm32h7_rtc_probe(
         {
           if (!cfg->fallback_to_lsi)
             {
-              res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-              goto err_clk;
+              return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
             }
 
           target_hal_src = RCC_RTCCLKSOURCE_LSI;
@@ -846,16 +842,14 @@ static os_result stm32h7_rtc_probe(
     {
       if (!stm32h7_rtc_enable_lsi(STM32H7_RTC_LSI_TIMEOUT_MS))
         {
-          res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-          goto err_clk;
+          return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
         }
     }
   else if (target_kind == (uint8_t)OS_RTC_CLK_HSE_DIV)
     {
       if (__HAL_RCC_GET_FLAG(RCC_FLAG_HSERDY) == 0u)
         {
-          res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-          goto err_clk;
+          return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
         }
     }
 
@@ -907,8 +901,7 @@ static os_result stm32h7_rtc_probe(
       __HAL_RTC_WRITEPROTECTION_ENABLE(&st->hrtc);
       if (hal_st != HAL_OK)
         {
-          res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-          goto err_clk;
+          return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
         }
     }
   else
@@ -929,18 +922,16 @@ static os_result stm32h7_rtc_probe(
                   if (!stm32h7_rtc_enable_lse(cfg->lse_drive,
                                               cfg->lse_startup_timeout_ms))
                     {
-                      res = stm32h7_rtc_res(OS_UNAVAILABLE,
-                                            OS_RTC_ERR_CLOCK_NOT_READY);
-                      goto err_clk;
+                      return stm32h7_rtc_res(OS_UNAVAILABLE,
+                                             OS_RTC_ERR_CLOCK_NOT_READY);
                     }
                 }
               else if (target_kind == (uint8_t)OS_RTC_CLK_LSI)
                 {
                   if (!stm32h7_rtc_enable_lsi(STM32H7_RTC_LSI_TIMEOUT_MS))
                     {
-                      res = stm32h7_rtc_res(OS_UNAVAILABLE,
-                                            OS_RTC_ERR_CLOCK_NOT_READY);
-                      goto err_clk;
+                      return stm32h7_rtc_res(OS_UNAVAILABLE,
+                                             OS_RTC_ERR_CLOCK_NOT_READY);
                     }
                 }
             }
@@ -964,15 +955,13 @@ static os_result stm32h7_rtc_probe(
           st->hrtc.State = HAL_RTC_STATE_READY;
           if (HAL_RTC_DeInit(&st->hrtc) != HAL_OK)
             {
-              res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-              goto err_clk;
+              return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
             }
         }
 
       if (HAL_RTC_Init(&st->hrtc) != HAL_OK)
         {
-          res = stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
-          goto err_clk;
+          return stm32h7_rtc_res(OS_UNAVAILABLE, OS_RTC_ERR_CLOCK_NOT_READY);
         }
     }
 
@@ -989,14 +978,14 @@ static os_result stm32h7_rtc_probe(
   res = os_device_irq_attach(dev, 0u, &st->irq_listener);
   if (res.code != OS_OK)
     {
-      goto err_clk;
+      return res;
     }
 
   res = os_device_irq_enable(dev);
   if (res.code != OS_OK)
     {
       (void)os_device_irq_detach(dev, 0u);
-      goto err_clk;
+      return res;
     }
 
   st->backend.ops = &g_stm32h7_rtc_ops;
@@ -1022,17 +1011,15 @@ static os_result stm32h7_rtc_probe(
   res = os_rtc_register_device(dev, &st->backend);
   if (res.code != OS_OK)
     {
-      /* Rollback IRQ & APB4 clock only; NEVER trigger BDRST and destroy BKPxR */
+      /* Rollback IRQ only (boot.c disables APB4 clock on probe failure);
+       * NEVER trigger BDRST and destroy BKPxR.
+       */
       os_device_irq_disable(dev);
       (void)os_device_irq_detach(dev, 0u);
-      goto err_clk;
+      return res;
     }
 
   return OS_RESULT_OK;
-
-err_clk:
-  os_device_clock_disable(dev);
-  return res;
 }
 
 OS_DRIVER_WITH_PRIV(stm32h7_rtc_driver,

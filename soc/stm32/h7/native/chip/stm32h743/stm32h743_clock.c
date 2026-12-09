@@ -113,10 +113,15 @@ static void h743_compute_flash_timing(uint32_t vos_scale,
           *out_latency = FLASH_LATENCY_1;
           *out_delay   = FLASH_PROGRAMMING_DELAY_1;
         }
-      else
+      else if (hclk_hz <= 165000000u)
         {
           *out_latency = FLASH_LATENCY_2;
           *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else
+        {
+          *out_latency = FLASH_LATENCY_3;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
         }
     }
   else
@@ -131,10 +136,20 @@ static void h743_compute_flash_timing(uint32_t vos_scale,
           *out_latency = FLASH_LATENCY_1;
           *out_delay   = FLASH_PROGRAMMING_DELAY_1;
         }
-      else
+      else if (hclk_hz <= 135000000u)
         {
           *out_latency = FLASH_LATENCY_2;
           *out_delay   = FLASH_PROGRAMMING_DELAY_1;
+        }
+      else if (hclk_hz <= 180000000u)
+        {
+          *out_latency = FLASH_LATENCY_3;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
+        }
+      else
+        {
+          *out_latency = FLASH_LATENCY_4;
+          *out_delay   = FLASH_PROGRAMMING_DELAY_2;
         }
     }
 }

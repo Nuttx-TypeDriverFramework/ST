@@ -802,11 +802,7 @@ static os_result stm32h7_ltdc_stop_scanout(os_display_backend *backend,
               os_result wrc = os_typed_sem_wait_deadline(&st->stop_reload_sem,
                                                          deadline,
                                                          OS_DOMAIN_DISPLAY);
-              if (wrc.code == OS_TIMEOUT || wrc.code == OS_INVALID_CONTEXT)
-                {
-                  break;
-                }
-              if (wrc.code != OS_OK && os_typed_deadline_expired(deadline))
+              if (wrc.code != OS_OK)
                 {
                   break;
                 }
@@ -1219,6 +1215,7 @@ static os_result stm32h7_ltdc_probe(
     {
       return LTDC_RES(OS_NO_MEMORY);
     }
+  (void)nxsem_set_protocol(&st->stop_reload_sem, SEM_PRIO_NONE);
   st->lock                   = SP_UNLOCKED;
   st->dev                    = dev;
   st->cfg                    = cfg;

@@ -28,6 +28,7 @@
 #include <arch/chip/stm32h7_irq.h>
 #include <arch/chip/stm32h7_variant.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -954,9 +955,18 @@ static os_result fdcan_poll_rx(os_can_backend *hw)
   uint32_t events = 0u;
   uint32_t tx_completed = 0u;
   bool notify_tx = false;
+  int lret;
 
   /* P0-1 & P1-5: serialize multi-thread Poll callers over isr_rx_frame */
-  nxmutex_lock(&port->poll_lock);
+  do
+    {
+      lret = nxmutex_lock(&port->poll_lock);
+    }
+  while (lret == -EINTR);
+  if (lret < 0)
+    {
+      return CAN_HW_RES(OS_CANCELLED);
+    }
 
   flags = spin_lock_irqsave(&port->lock);
   if (!port->started)

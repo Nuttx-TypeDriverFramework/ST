@@ -1,4 +1,5 @@
-/* STM32H723 silicon-specific power supply, Flash latency & peripheral clock hooks */
+/* STM32H723 silicon-specific power supply (LDO/Bypass), Flash latency & peripheral clock hooks */
+#include <nuttx/config.h>
 #include <arch/chip/stm32h7_clock.h>
 #include <arch/chip/stm32h7_variant.h>
 
@@ -16,12 +17,27 @@ __attribute__((optimize("O2"), no_instrument_function))
 void stm32h7_variant_supply_init(void)
 {
   uint32_t timeout = 0x100000u;
+  uint32_t supply = LL_PWR_LDO_SUPPLY;
+
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+  if (g_stm32h7_clock_config.supply_mode == STM32H7_SUPPLY_EXTERNAL_BYPASS)
+    {
+      supply = LL_PWR_EXTERNAL_SOURCE_SUPPLY;
+    }
+  else if (g_stm32h7_clock_config.supply_mode != STM32H7_SUPPLY_LDO)
+    {
+      for (;;)
+        {
+          __NOP();
+        }
+    }
+#endif
 
   if (__HAL_PWR_GET_FLAG(PWR_FLAG_SCUEN) != 0u)
     {
-      LL_PWR_ConfigSupply(LL_PWR_LDO_SUPPLY);
+      LL_PWR_ConfigSupply(supply);
     }
-  else if (LL_PWR_GetSupply() != LL_PWR_LDO_SUPPLY)
+  else if (LL_PWR_GetSupply() != supply)
     {
       for (;;)
         {

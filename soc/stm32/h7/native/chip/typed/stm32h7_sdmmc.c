@@ -1958,6 +1958,7 @@ static os_result stm32h7_sdmmc_probe(
     {
       return SDMMC_HW_RES(OS_NO_MEMORY);
     }
+  (void)nxsem_set_protocol(&port->busy_sem, SEM_PRIO_NONE);
 #ifdef CONFIG_SCHED_LPWORK
   memset(&port->cd_debounce_work, 0, sizeof(port->cd_debounce_work));
 #endif

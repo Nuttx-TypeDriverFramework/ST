@@ -286,15 +286,10 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
 
           if (deadline.monotonic_ns == 0u)
             {
-              /* OS_DEADLINE_IMMEDIATE: NEVER block in DeInit+Init */
-              if (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) == RESET)
-                {
-                  __HAL_RNG_CLEAR_IT(&st->hrng, RNG_IT_SEI);
-                }
-              else
-                {
-                  return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-                }
+              /* OS_DEADLINE_IMMEDIATE: NEVER block in DeInit+Init, and NEVER
+               * clear SEIS or fall through to read unconditioned RNG->DR.
+               */
+              return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
             }
           else
             {
@@ -448,10 +443,9 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
 
           if (deadline.monotonic_ns == 0u)
             {
-              if (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) == RESET)
-                {
-                  __HAL_RNG_CLEAR_IT(&st->hrng, RNG_IT_SEI);
-                }
+              /* Keep SEIS latched until conditioning recovery runs on a
+               * non-immediate call or session reopen.
+               */
               return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
             }
 

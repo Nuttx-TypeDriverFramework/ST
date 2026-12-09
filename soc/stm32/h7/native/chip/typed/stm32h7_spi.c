@@ -270,9 +270,14 @@ static void start_next_irq_chunk_locked(stm32h7_spi_port *port)
     }
 
   LL_SPI_EnableIT_RXP(spix);
-  if (port->irq_tx_idx < (port->irq_rx_idx + chunk))
+  if (port->irq_tx_idx < (port->irq_rx_idx + chunk) &&
+      (port->irq_tx_idx - port->irq_rx_idx) < 8u)
     {
       LL_SPI_EnableIT_TXP(spix);
+    }
+  else
+    {
+      LL_SPI_DisableIT_TXP(spix);
     }
   LL_SPI_EnableIT_EOT(spix);
   LL_SPI_EnableIT_OVR(spix);
@@ -409,9 +414,14 @@ static void stm32h7_spi_irq_handler(os_irq_listener *self)
       port->irq_tx_idx++;
     }
 
-  if (port->irq_tx_idx >= chunk_target)
+  if (port->irq_tx_idx >= chunk_target ||
+      (port->irq_tx_idx - port->irq_rx_idx) >= 8u)
     {
       LL_SPI_DisableIT_TXP(spix);
+    }
+  else
+    {
+      LL_SPI_EnableIT_TXP(spix);
     }
 
   if (port->irq_rx_idx >= chunk_target && LL_SPI_IsActiveFlag_EOT(spix))

@@ -1686,6 +1686,7 @@ static os_result stm32h7_qspi_flash_probe(
       memset(st, 0, sizeof(*st));
       return QSPI_ERR(OS_UNAVAILABLE, 14u);
     }
+  (void)nxsem_set_protocol(&st->xfer_sem, SEM_PRIO_NONE);
   st->sem_init = true;
 
   is_dual = qspi_is_dual(cfg);

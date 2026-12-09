@@ -22,15 +22,17 @@
  *      #if defined(DUAL_BANK) clean gating for H723 Single-Bank.
  *   5. Module-level g_iflash_hw_sem (50 ms bounded-slice abortable lock) +
  *      g_iflash_bank_xip_count[2] cross-partition Per-Bank XIP lease
- *      arbitration. xip_exit() & close() acquire g_iflash_hw_sem directly via
- *      os_typed_sem_wait_deadline(..., OS_DEADLINE_INFINITE, ...) so XIP
- *      bank refcounts are ALWAYS decremented even after abort().
+ *      arbitration guarded by leaf spinlock g_iflash_xip_lock. xip_exit() &
+ *      close() release XIP leases atomically under g_iflash_xip_lock without
+ *      blocking on g_iflash_hw_sem, so XIP bank refcounts are ALWAYS
+ *      decremented even after abort() or thread cancellation (-ECANCELED).
  */
 #include <nuttx/config.h>
 #include <nuttx/arch.h>
 #include <nuttx/cache.h>
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
+#include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/backend/sync.h>
 #include <nuttx/typed/driver.h>
@@ -98,10 +100,13 @@ _Static_assert(_Alignof(stm32h7_internal_flash_state) <=
                _Alignof(stm32h7_internal_flash_priv_storage),
                "stm32h7_internal_flash_priv_storage alignment insufficient");
 
-/* Module-level cross-partition Flash hardware mutex & Per-Bank XIP lease counters */
-static sem_t    g_iflash_hw_sem;
-static bool     g_iflash_hw_sem_init = false;
-static uint32_t g_iflash_bank_xip_count[2] = { 0u, 0u };
+/* Module-level cross-partition Flash hardware mutex & Per-Bank XIP lease counters
+ * Lock hierarchy: g_iflash_hw_sem -> g_iflash_xip_lock (strict leaf spinlock).
+ */
+static sem_t      g_iflash_hw_sem;
+static bool       g_iflash_hw_sem_init = false;
+static spinlock_t g_iflash_xip_lock = SP_UNLOCKED;
+static uint32_t   g_iflash_bank_xip_count[2] = { 0u, 0u };
 
 static inline stm32h7_internal_flash_state *iflash_from_backend(os_mtd_backend *hw)
 {
@@ -255,27 +260,21 @@ static inline void iflash_unlock_hw(void)
   (void)nxsem_post(&g_iflash_hw_sem);
 }
 
-/* Direct infinite-wait release used strictly by xip_exit() and close().
- * Never calls iflash_lock_hw(), guaranteeing g_iflash_bank_xip_count[] is
- * always cleanly decremented even if abort() was signalled beforehand.
+/* Non-blocking atomic XIP lease release used strictly by xip_exit() and
+ * close(). Uses leaf spinlock g_iflash_xip_lock (never blocks on
+ * g_iflash_hw_sem), guaranteeing g_iflash_bank_xip_count[] and st->xip_active
+ * are ALWAYS cleanly decremented/cleared even after abort() or -ECANCELED.
  */
 static void iflash_release_xip_lease_unconditional(stm32h7_internal_flash_state *st)
 {
-  os_result wres;
+  irqstate_t flags;
 
-  if (st == NULL || !g_iflash_hw_sem_init)
+  if (st == NULL)
     {
       return;
     }
 
-  wres = os_typed_sem_wait_deadline(&g_iflash_hw_sem,
-                                    OS_DEADLINE_INFINITE,
-                                    OS_DOMAIN_STORAGE);
-  if (wres.code != OS_OK)
-    {
-      return;
-    }
-
+  flags = spin_lock_irqsave(&g_iflash_xip_lock);
   if (st->xip_active)
     {
       if ((st->xip_bank_mask & 1u) != 0u && g_iflash_bank_xip_count[0] > 0u)
@@ -291,8 +290,18 @@ static void iflash_release_xip_lease_unconditional(stm32h7_internal_flash_state 
       st->xip_active    = false;
       st->xip_bank_mask = 0u;
     }
+  spin_unlock_irqrestore(&g_iflash_xip_lock, flags);
+}
 
-  iflash_unlock_hw();
+static bool iflash_bank_has_xip_lease(uint32_t bank_index)
+{
+  irqstate_t flags;
+  bool busy;
+
+  flags = spin_lock_irqsave(&g_iflash_xip_lock);
+  busy = (g_iflash_bank_xip_count[bank_index - 1u] != 0u);
+  spin_unlock_irqrestore(&g_iflash_xip_lock, flags);
+  return busy;
 }
 
 static uint8_t iflash_compute_region_bank_mask(uintptr_t region_base,
@@ -442,7 +451,7 @@ static __attribute__((noinline)) os_result iflash_erase_one_sector(
       return IFLASH_ERR(OS_INVALID_ARGUMENT, STM32H7_IFLASH_ERR_OUT_OF_FLASH);
     }
 
-  if (g_iflash_bank_xip_count[bank_index - 1u] != 0u)
+  if (iflash_bank_has_xip_lease(bank_index))
     {
       return IFLASH_ERR(OS_BUSY, STM32H7_IFLASH_ERR_BANK_XIP_BUSY);
     }
@@ -581,7 +590,7 @@ static __attribute__((noinline)) os_result iflash_program_one_word(
       return IFLASH_ERR(OS_INVALID_ARGUMENT, STM32H7_IFLASH_ERR_OUT_OF_FLASH);
     }
 
-  if (g_iflash_bank_xip_count[bank_index - 1u] != 0u)
+  if (iflash_bank_has_xip_lease(bank_index))
     {
       return IFLASH_ERR(OS_BUSY, STM32H7_IFLASH_ERR_BANK_XIP_BUSY);
     }
@@ -730,10 +739,7 @@ static void iflash_op_close(os_mtd_backend *hw)
 
   st = iflash_from_backend(hw);
   __atomic_store_n(&st->abort_requested, false, __ATOMIC_RELEASE);
-  if (st->xip_active)
-    {
-      iflash_release_xip_lease_unconditional(st);
-    }
+  iflash_release_xip_lease_unconditional(st);
 }
 
 static void iflash_op_abort(os_mtd_backend *hw)
@@ -1100,21 +1106,25 @@ static os_result iflash_op_xip_enter(os_mtd_backend *hw,
       goto out;
     }
 
-  if (!st->xip_active)
-    {
-      if ((bank_mask & 1u) != 0u)
-        {
-          g_iflash_bank_xip_count[0]++;
-        }
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_iflash_xip_lock);
+    if (!st->xip_active)
+      {
+        if ((bank_mask & 1u) != 0u)
+          {
+            g_iflash_bank_xip_count[0]++;
+          }
 
-      if ((bank_mask & 2u) != 0u)
-        {
-          g_iflash_bank_xip_count[1]++;
-        }
+        if ((bank_mask & 2u) != 0u)
+          {
+            g_iflash_bank_xip_count[1]++;
+          }
 
-      st->xip_active    = true;
-      st->xip_bank_mask = bank_mask;
-    }
+        st->xip_active    = true;
+        st->xip_bank_mask = bank_mask;
+      }
+    spin_unlock_irqrestore(&g_iflash_xip_lock, flags);
+  }
 
   /* MPU Region 2 is NEVER touched; refresh caches for a coherent read-only view */
   up_invalidate_dcache(st->region_base,

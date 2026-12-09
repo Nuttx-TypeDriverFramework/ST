@@ -65,6 +65,38 @@ static int adc_lock_mutex(mutex_t *mtx)
   return lret;
 }
 
+#if defined(CONFIG_STM32H7_ADC_CH) || \
+    (defined(CONFIG_STM32H7_ADC_STREAM) && defined(CONFIG_OS_DMA))
+/* Unconditional teardown lock: acquires mtx even if the calling thread has a
+ * pending cancellation (-ECANCELED) or signal (-EINTR). Falls back to
+ * non-blocking nxmutex_trylock() + uninterruptible 1 ms scheduler sleep so
+ * teardown never runs unlocked, never leaks resources, and never livelocks a
+ * lower-priority holder.
+ */
+static void adc_lock_mutex_teardown(mutex_t *mtx)
+{
+  for (;;)
+    {
+      int lret = nxmutex_lock(mtx);
+      if (lret == 0)
+        {
+          return;
+        }
+
+      if (lret == -EINTR)
+        {
+          continue;
+        }
+
+      while (nxmutex_trylock(mtx) != 0)
+        {
+          os_typed_sleep_us(1000u);
+        }
+      return;
+    }
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * Shared STM32H7 ADC register & lookup helpers
  * ------------------------------------------------------------------------- */
@@ -485,7 +517,6 @@ void stm32h7_adc_irq_unregister(uint32_t instance_number,
   uint32_t slot_idx;
   irqstate_t flags;
   bool removed = false;
-  int lret;
 
   if (target == NULL)
     {
@@ -512,7 +543,7 @@ void stm32h7_adc_irq_unregister(uint32_t instance_number,
       return;
     }
 
-  lret = adc_lock_mutex(&bus->reg_lock);
+  adc_lock_mutex_teardown(&bus->reg_lock);
 
   flags = spin_lock_irqsave(&bus->lock);
   if (bus->targets[slot_idx] == target)
@@ -532,10 +563,7 @@ void stm32h7_adc_irq_unregister(uint32_t instance_number,
         }
     }
 
-  if (lret >= 0)
-    {
-      nxmutex_unlock(&bus->reg_lock);
-    }
+  nxmutex_unlock(&bus->reg_lock);
 }
 
 #endif /* CONFIG_STM32H7_ADC_CH || (CONFIG_STM32H7_ADC_STREAM && CONFIG_OS_DMA) */
@@ -948,6 +976,7 @@ static os_result stm32h7_adc_driver_probe(
   slot->irq_target.on_adc_irq = on_ctrl_adc_irq;
   nxmutex_init(&slot->bus_lock);
   nxsem_init(&slot->done_sem, 0, 0);
+  (void)nxsem_set_protocol(&slot->done_sem, SEM_PRIO_NONE);
 
 #ifdef CONFIG_OS_DMA
   if (cfg->transport_mode == OS_TRANSPORT_DMA)
@@ -1053,10 +1082,7 @@ static os_result adc_ch_close(os_adc_backend *hw, os_deadline deadline)
       return OS_RESULT_OK;
     }
 
-  if (adc_lock_mutex(&ctrl->bus_lock) < 0)
-    {
-      return ADC_RES(OS_CANCELLED);
-    }
+  adc_lock_mutex_teardown(&ctrl->bus_lock);
   if (ch->is_open)
     {
       ch->is_open = false;

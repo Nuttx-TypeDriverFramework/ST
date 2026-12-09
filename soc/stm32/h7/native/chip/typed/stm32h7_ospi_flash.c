@@ -1400,6 +1400,7 @@ static os_result stm32h7_ospi_flash_probe(
       memset(st, 0, sizeof(*st));
       return OSPI_ERR(OS_UNAVAILABLE, 14u);
     }
+  (void)nxsem_set_protocol(&st->xfer_sem, SEM_PRIO_NONE);
   st->sem_init = true;
 
   /* 1. Enable shared I/O compensation (OCTOSPIx & OCTOSPIM AHB3 clocks are

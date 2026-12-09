@@ -808,20 +808,27 @@ static uint32_t uart_rx_write_index(os_uart_backend *hw)
 {
   stm32h7_uart_port *port =
       OS_CONTAINER_OF(hw, stm32h7_uart_port, backend);
+  uint32_t ring_bytes;
   uint32_t ndtr;
+  irqstate_t flags;
 
+  flags = spin_lock_irqsave(&port->lock);
   if (!port->rx_running || !port->active_rx_dma || port->rx_ring_bytes == 0u)
     {
+      spin_unlock_irqrestore(&port->lock, flags);
       return 0u;
     }
 
+  ring_bytes = port->rx_ring_bytes;
   ndtr = stm32h7_dma_get_ndtr(&port->rx_dma_tok);
-  if (ndtr == 0u || ndtr > port->rx_ring_bytes)
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  if (ndtr == 0u || ndtr > ring_bytes)
     {
       return 0u;
     }
 
-  return (port->rx_ring_bytes - ndtr) % port->rx_ring_bytes;
+  return (ring_bytes - ndtr) % ring_bytes;
 }
 #endif /* CONFIG_OS_DMA */
 
