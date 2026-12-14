@@ -206,6 +206,12 @@ public sealed record Pwm : PwmChannelNodeBase
     public static DriverSupport Support(
         uint maxDevices = 1,
         [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        PwmFamily.Support(DriverRef, maxDevices, file, member);
+        [CallerMemberName] string member = "")
+    {
+        var sup = PwmFamily.Support(DriverRef, maxDevices, file, member);
+        return sup with
+        {
+            ExtraConfigSymbols = [.. (sup.ExtraConfigSymbols ?? []), "STM32H7_TIM"]
+        };
+    }
 }

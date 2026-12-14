@@ -181,10 +181,9 @@ public sealed record Gpio : GpioNodeBase
                 $"GPIO '{Name}' speed ({Speed}) is not a valid PinSpeed value.");
         }
 
-        if (EnableIrq && EffectiveIrqPriority is < 8 or > 15)
+        if (EnableIrq)
         {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"GPIO '{Name}' ({pin.GpioName}) EXTI NVIC priority ({EffectiveIrqPriority}) must be within kernel-safe range 8..15.");
+            Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"GPIO '{Name}' ({pin.GpioName}) EXTI NVIC priority", EffectiveIrqPriority);
         }
     }
 

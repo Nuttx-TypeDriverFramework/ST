@@ -10,8 +10,12 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     public const uint MaxSdrClockHz = 140_000_000u; // DS13313 VOS0 OCTOSPI SDR ceiling
     public const uint MinFlashSizeBytes = 1u * 1024u * 1024u;
     public const uint MaxFlashSizeBytes = 256u * 1024u * 1024u;
+    public const uint MaxPageBytes = XspiFlashValidation.MaxPageBytes;
     public const uint MinPrescaler = 1u;
     public const uint MaxPrescaler = 256u;
+    public const byte MinCsHighTimeCycles = 2;
+    public const byte MaxCsHighTimeCycles = 8;
+    public const ulong MinCsHighTimeNs = 50UL;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string OspiFlashHeader = "<arch/chip/stm32h7_ospi_flash.h>";
@@ -33,6 +37,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
             new CField("io_port", new CInt(1u, CIntKind.U8)),
             new CField("mpu_region", new CInt(0UL, CIntKind.U8)),
             new CField("device_size_pow2", new CInt(26u, CIntKind.U8)),
+            new CField("cs_high_time_cycles", new CInt(6u, CIntKind.U8)),
             new CField("quad_read_cmd", new CInt(0x6Cu, CIntKind.U8)),
             new CField("quad_read_dummy", new CInt(8u, CIntKind.U8)),
             new CField("quad_prog_cmd", new CInt(0x34u, CIntKind.U8)),
@@ -190,6 +195,21 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         }
     }
 
+    public byte EffectiveCsHighTimeCycles
+    {
+        get
+        {
+            if (BoundClock is null)
+                return 6;
+            uint actualHz = ActualClockHz;
+            if (actualHz == 0u)
+                return MaxCsHighTimeCycles;
+            // ceil(50 ns * actualHz) + 1, clamped to [2..8]
+            ulong cycles = ((ulong)actualHz * MinCsHighTimeNs + 999_999_999UL) / 1_000_000_000UL + 1UL;
+            return (byte)Math.Clamp(cycles, (ulong)MinCsHighTimeCycles, (ulong)MaxCsHighTimeCycles);
+        }
+    }
+
     public override CValue FamilyConfig => new CStruct(
         MtdFamily.Ref.FamilyConfigType,
         [
@@ -215,7 +235,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
                 CpuBase: Instance.XipBase,
                 DmaBase: Instance.XipBase,
                 Size: Profile.TotalBytes,
-                MasterMask: (1UL << (int)PartSelection.MdmaMasterId) | (1UL << (int)PartSelection.Dma2dMasterId),
+                MasterMask: XspiFlashValidation.XipMasterMask,
                 Access: access,
                 CachePolicy: CachePolicy.WriteThrough,
                 CacheLineBytes: Part.CacheLineBytes);
@@ -311,6 +331,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
             new CField("io_port", new CInt(IoPort, CIntKind.U8)),
             new CField("mpu_region", MpuRegionIdent),
             new CField("device_size_pow2", new CInt(DeviceSizePow2, CIntKind.U8)),
+            new CField("cs_high_time_cycles", new CInt(EffectiveCsHighTimeCycles, CIntKind.U8)),
             new CField("quad_read_cmd", new CInt(Profile?.QuadReadCmd ?? 0u, CIntKind.U8)),
             new CField("quad_read_dummy", new CInt(Profile?.QuadReadDummy ?? 0u, CIntKind.U8)),
             new CField("quad_prog_cmd", new CInt(Profile?.QuadProgCmd ?? 0u, CIntKind.U8)),
@@ -327,6 +348,13 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(ctx);
+
+        if (plan.LineProfile is not { HasOctospi: true })
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"OCTOSPI flash '{Name}' is not supported on SoC line '{plan.LineProfile?.LineName ?? "unknown"}'.");
+            return;
+        }
 
         var clk = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
         uint fwOspiHz = plan.OspiKernelHz(Instance);
@@ -350,6 +378,13 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         SourceRef source,
         ValidationContext ctx)
     {
+        if (fwClock.Plan.LineProfile is not { HasOctospi: true })
+        {
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Firmware.AlsoSupport includes STM32H7_OSPI_FLASH, which is not supported on SoC line '{fwClock.Plan.LineProfile?.LineName ?? "unknown"}'.");
+            return;
+        }
+
         uint fwOspiHz = fwClock.Plan.OspiKerHz;
         if (fwOspiHz == 0u)
         {
@@ -362,6 +397,12 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     {
         ArgumentNullException.ThrowIfNull(ctx);
         var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
+
+        if (!Part.LineProfile.HasOctospi)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"OCTOSPI flash '{Name}' is not supported on '{Part.Part}' ({Part.LineProfile.LineName}).");
+        }
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
@@ -385,11 +426,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
                 $"OCTOSPI flash '{Name}' supports Poll or Irq transport modes (got {Transport}).");
         }
 
-        if (NvicPriority is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"OCTOSPI flash '{Name}' nvicPriority ({NvicPriority}) must be within kernel-allowed range 8..15.");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"OCTOSPI flash '{Name}' nvicPriority", NvicPriority);
 
         // NOR profile geometry & command checks
         if (Profile is null)
@@ -399,77 +436,20 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         }
         else
         {
-            if (!BitOperations.IsPow2(Profile.TotalBytes) ||
-                Profile.TotalBytes < MinFlashSizeBytes ||
-                Profile.TotalBytes > MaxFlashSizeBytes)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.TotalBytes ({Profile.TotalBytes}) must be a power of two within [{MinFlashSizeBytes}, {MaxFlashSizeBytes}].");
-            }
-
-            if (Profile.EraseSize < 4096u || !BitOperations.IsPow2(Profile.EraseSize) ||
-                (Profile.TotalBytes > 0u && Profile.TotalBytes % Profile.EraseSize != 0u))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.EraseSize ({Profile.EraseSize}) must be a power of two >= 4096 dividing TotalBytes.");
-            }
-
-            if (Profile.PageSize == 0u || !BitOperations.IsPow2(Profile.PageSize) ||
-                (Profile.EraseSize > 0u && Profile.PageSize > Profile.EraseSize))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.PageSize ({Profile.PageSize}) must be a power of two <= EraseSize.");
-            }
-
-            if (Profile.BlockEraseSize != 0u &&
-                (!BitOperations.IsPow2(Profile.BlockEraseSize) ||
-                 Profile.BlockEraseSize < Profile.EraseSize ||
-                 (Profile.TotalBytes > 0u && Profile.TotalBytes % Profile.BlockEraseSize != 0u)))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.BlockEraseSize ({Profile.BlockEraseSize}) must be 0 or a power of two >= EraseSize dividing TotalBytes.");
-            }
-
-            if (Profile.ExpectedJedecId == 0u || (Profile.ExpectedJedecId & 0xFF000000u) != 0u)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.ExpectedJedecId (0x{Profile.ExpectedJedecId:X8}) must be a non-zero 24-bit JEDEC ID.");
-            }
-
-            if (Profile.QuadReadCmd is not (0x6C or 0xEC))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.QuadReadCmd (0x{Profile.QuadReadCmd:X2}) must be 0x6C (1-1-4 4B) or 0xEC (1-4-4 4B).");
-            }
-
-            if (Profile.QuadReadDummy > 31)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.QuadReadDummy ({Profile.QuadReadDummy}) must be within 0..31.");
-            }
-
-            if (Profile.QuadProgCmd == 0u || Profile.SectorEraseCmd == 0u)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"OCTOSPI flash '{Name}' profile.QuadProgCmd and SectorEraseCmd must be non-zero.");
-            }
-
-            if (Profile.MaxHz == 0u)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"OCTOSPI flash '{Name}' profile.MaxHz must be greater than 0.");
-            }
-
-            if (MaxHz == 0u)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"OCTOSPI flash '{Name}' maxHz must be greater than 0.");
-            }
-            else if (Profile.MaxHz > 0u && MaxHz > Profile.MaxHz)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"OCTOSPI flash '{Name}' requested maxHz ({MaxHz} Hz) exceeds profile '{Profile.Name}' ceiling ({Profile.MaxHz} Hz).");
-            }
+            XspiFlashValidation.ValidateProfile(
+                ctx: ctx,
+                source: Source,
+                controllerLabel: "OCTOSPI",
+                nodeName: Name,
+                profile: Profile,
+                requestedMaxHz: MaxHz,
+                totalBytes: Profile.TotalBytes,
+                minLogicalBytes: MinFlashSizeBytes,
+                maxLogicalBytes: MaxFlashSizeBytes,
+                eraseBytes: Profile.EraseSize,
+                blockBytes: Profile.BlockEraseSize,
+                pageBytes: Profile.PageSize,
+                allow3ByteOpcodes: false);
         }
 
         if (clockPlan.HasZeroDivider())
@@ -477,7 +457,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"OCTOSPI flash '{Name}' cannot compute kernel clock because the clock plan contains a zero divider.");
         }
-        else if (Profile is not null)
+        else if (Part.LineProfile.HasOctospi && Profile is not null)
         {
             try
             {

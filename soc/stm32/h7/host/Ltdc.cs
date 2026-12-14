@@ -89,8 +89,8 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
     public const uint MaxCfbLines = 2047u;
     public const uint FbBurstAlignBytes = 64u;
     public const byte HardwareMaxLayers = 2;
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string LtdcHeader = "<arch/chip/stm32h7_ltdc.h>";
@@ -336,6 +336,36 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
         }
     }
 
+    internal static void ValidateAlsoSupportClock(
+        Stm32H7FirmwareClockContext fwClock,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(fwClock);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (fwClock.HasZeroDivider ||
+            fwClock.AllFirmwareDevices.Any(static d => d is IStm32H7Pll3PixelClockConsumer))
+        {
+            return;
+        }
+
+        if (!fwClock.Plan.UsesExplicitPll3Vco)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol} without a mainboard LTDC device, which requires explicit Pll3M and Pll3N on Clock so derived boards share a fixed VCO3.");
+            return;
+        }
+
+        if (fwClock.Plan.HasSharedPll3Consumer(out string lockReason) &&
+            fwClock.Plan.Pll3R == 0u)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol} without a mainboard LTDC device, but {lockReason} locks PLL3 and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT) while Pll3R=0. Set explicit Pll3R on mainboard Clock or move shared consumers off PLL3.");
+        }
+    }
+
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -373,11 +403,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
 
         ctx.Claim(new ResourceKey("ltdc", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
 
-        if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"LTDC '{Name}' nvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"LTDC '{Name}' nvicPriority", NvicPriority);
 
         if (Panel is not null)
         {
@@ -492,10 +518,10 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
                 try
                 {
                     uint af = pin.AlternateFunction(sig);
-                    if (af is not (9u or 13u or 14u))
+                    if (af > 15u)
                     {
                         ctx.Error(Source, "OSCFG_PIN_CONFLICT",
-                            $"LTDC '{Name}' pin '{pin.Name}' ({sig}) resolved unexpected AF{af}; expected LTDC AF14 (or alternate AF9/AF13).");
+                            $"LTDC '{Name}' pin '{pin.Name}' ({sig}) resolved out-of-range GPIO AF{af} (expected 0..15).");
                     }
                 }
                 catch (InvalidDataException ex)
@@ -514,7 +540,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
         }
         else if (Panel is not null && Panel.PclkMinHz > 0u && Panel.PclkTypHz >= Panel.PclkMinHz && Panel.PclkMaxHz >= Panel.PclkTypHz)
         {
-            if (!clockPlan.TrySolvePll3ForPixelClocks([PixelClockConstraint], out _, out string pllErr))
+            if (!clockPlan.TrySolvePll3ForNodeValidation(PixelClockConstraint, out _, out string pllErr))
             {
                 ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", pllErr);
             }

@@ -301,13 +301,13 @@ var h723 = STM32H723ZGT6.Chip;
     // 7d. NvicPriority out of [8..15]
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomH743Board([new Jpeg("jpeg0", h743.JPEG) { NvicPriority = 7 }])),
-        "OSCFG_VALUE_RANGE",
+        "OSCFG_IRQ_CONFLICT",
         "NvicPriority",
         "NvicPriorityTooLow");
 
     ExpectOscfgError(
         () => HardwareProfile.From(new CustomH743Board([new Jpeg("jpeg0", h743.JPEG) { NvicPriority = 16 }])),
-        "OSCFG_VALUE_RANGE",
+        "OSCFG_IRQ_CONFLICT",
         "NvicPriority",
         "NvicPriorityTooHigh");
 

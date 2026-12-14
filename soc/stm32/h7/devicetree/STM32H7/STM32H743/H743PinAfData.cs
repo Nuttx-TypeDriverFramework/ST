@@ -2,9 +2,9 @@ using System.Collections.Frozen;
 
 namespace ST.STM32.STM32H7.STM32H743;
 
-// STM32H743 alternate-function deltas (192 entries) merged over Stm32H7BasePinAfData.CommonSignals (333 entries).
-// Verified against ST STM32H743xI Datasheet (DS12110 Table 10 & Table 11) and RM0433 Reference Manual,
-// covering all TFBGA240+25 bonded ports PA..PK.
+// STM32H743 alternate-function deltas (136 entries) merged over Stm32H7BasePinAfData.CommonSignals (403 entries).
+// Verified against ST STM32_open_pin_data (STM32H743XIHx.xml / GPIO-STM32H747_gpio_v1_0_Modes.xml),
+// STM32H743xI Datasheet (DS12110 Tables 8-11), and RM0433, covering all TFBGA240+25 bonded ports PA..PK.
 public static class H743PinAfData
 {
     public static readonly FrozenDictionary<(string Pin, string Signal), byte> Signals =
@@ -52,12 +52,24 @@ public static class H743PinAfData
             new(("PH6", "FMC_SDNE1"), 12),
             new(("PH5", "FMC_SDNWE"), 12),
 
-            // ===== LTDC RGB =====
+            // ===== LTDC RGB (STM32H743-only deltas over CommonSignals; DS12110) =====
+            new(("PI0", "LTDC_G5"), 14),
+            new(("PI1", "LTDC_G6"), 14),
+            new(("PI2", "LTDC_G7"), 14),
+            new(("PI4", "LTDC_B4"), 14),
+            new(("PI5", "LTDC_B5"), 14),
+            new(("PI6", "LTDC_B6"), 14),
+            new(("PI7", "LTDC_B7"), 14),
+            new(("PI9", "LTDC_VSYNC"), 14),
+            new(("PI10", "LTDC_HSYNC"), 14),
+            new(("PI11", "LTDC_G6"), 9),
             new(("PI12", "LTDC_HSYNC"), 14),
             new(("PI13", "LTDC_VSYNC"), 14),
             new(("PI14", "LTDC_CLK"), 14),
             new(("PI15", "LTDC_R0"), 14),
+            new(("PI15", "LTDC_G2"), 9),
             new(("PJ0", "LTDC_R1"), 14),
+            new(("PJ0", "LTDC_R7"), 9),
             new(("PJ1", "LTDC_R2"), 14),
             new(("PJ2", "LTDC_R3"), 14),
             new(("PJ3", "LTDC_R4"), 14),
@@ -65,15 +77,10 @@ public static class H743PinAfData
             new(("PJ5", "LTDC_R6"), 14),
             new(("PJ6", "LTDC_R7"), 14),
             new(("PJ7", "LTDC_G0"), 14),
-            new(("PJ8", "LTDC_G1"), 14),
-            new(("PJ9", "LTDC_G2"), 14),
-            new(("PJ10", "LTDC_G3"), 14),
-            new(("PJ11", "LTDC_G4"), 14),
-            new(("PK0", "LTDC_G5"), 14),
-            new(("PK1", "LTDC_G6"), 14),
-            new(("PK2", "LTDC_G7"), 14),
             new(("PJ12", "LTDC_B0"), 14),
+            new(("PJ12", "LTDC_G3"), 9),
             new(("PJ13", "LTDC_B1"), 14),
+            new(("PJ13", "LTDC_B4"), 9),
             new(("PJ14", "LTDC_B2"), 14),
             new(("PJ15", "LTDC_B3"), 14),
             new(("PK3", "LTDC_B4"), 14),
@@ -81,69 +88,6 @@ public static class H743PinAfData
             new(("PK5", "LTDC_B6"), 14),
             new(("PK6", "LTDC_B7"), 14),
             new(("PK7", "LTDC_DE"), 14),
-            new(("PG7", "LTDC_CLK"), 14),
-            new(("PE14", "LTDC_CLK"), 14),
-            new(("PC6", "LTDC_HSYNC"), 14),
-            new(("PI10", "LTDC_HSYNC"), 14),
-            new(("PA4", "LTDC_VSYNC"), 14),
-            new(("PI9", "LTDC_VSYNC"), 14),
-            new(("PF10", "LTDC_DE"), 14),
-            new(("PE13", "LTDC_DE"), 14),
-            new(("PG13", "LTDC_R0"), 14),
-            new(("PH2", "LTDC_R0"), 14),
-            new(("PA2", "LTDC_R1"), 14),
-            new(("PH3", "LTDC_R1"), 14),
-            new(("PA1", "LTDC_R2"), 14),
-            new(("PC10", "LTDC_R2"), 14),
-            new(("PH8", "LTDC_R2"), 14),
-            new(("PB0", "LTDC_R3"), 9),
-            new(("PH9", "LTDC_R3"), 14),
-            new(("PA5", "LTDC_R4"), 14),
-            new(("PA11", "LTDC_R4"), 14),
-            new(("PH10", "LTDC_R4"), 14),
-            new(("PA9", "LTDC_R5"), 14),
-            new(("PA12", "LTDC_R5"), 14),
-            new(("PC0", "LTDC_R5"), 14),
-            new(("PH11", "LTDC_R5"), 14),
-            new(("PA8", "LTDC_R6"), 14),
-            new(("PB1", "LTDC_R6"), 9),
-            new(("PH12", "LTDC_R6"), 14),
-            new(("PE15", "LTDC_R7"), 14),
-            new(("PG6", "LTDC_R7"), 14),
-            new(("PE5", "LTDC_G0"), 14),
-            new(("PE6", "LTDC_G1"), 14),
-            new(("PA6", "LTDC_G2"), 14),
-            new(("PH13", "LTDC_G2"), 14),
-            new(("PE11", "LTDC_G3"), 14),
-            new(("PG10", "LTDC_G3"), 9),
-            new(("PH14", "LTDC_G3"), 14),
-            new(("PB10", "LTDC_G4"), 14),
-            new(("PH15", "LTDC_G4"), 14),
-            new(("PB11", "LTDC_G5"), 14),
-            new(("PI0", "LTDC_G5"), 14),
-            new(("PC7", "LTDC_G6"), 14),
-            new(("PI1", "LTDC_G6"), 14),
-            new(("PD3", "LTDC_G7"), 14),
-            new(("PG8", "LTDC_G7"), 14),
-            new(("PI2", "LTDC_G7"), 14),
-            new(("PE4", "LTDC_B0"), 14),
-            new(("PG14", "LTDC_B0"), 14),
-            new(("PG12", "LTDC_B1"), 14),
-            new(("PA10", "LTDC_B1"), 14),
-            new(("PD6", "LTDC_B2"), 14),
-            new(("PG10", "LTDC_B2"), 14),
-            new(("PA8", "LTDC_B3"), 13),
-            new(("PD10", "LTDC_B3"), 14),
-            new(("PG11", "LTDC_B3"), 14),
-            new(("PE12", "LTDC_B4"), 14),
-            new(("PG12", "LTDC_B4"), 9),
-            new(("PI4", "LTDC_B4"), 14),
-            new(("PA3", "LTDC_B5"), 14),
-            new(("PI5", "LTDC_B5"), 14),
-            new(("PB8", "LTDC_B6"), 14),
-            new(("PI6", "LTDC_B6"), 14),
-            new(("PB9", "LTDC_B7"), 14),
-            new(("PI7", "LTDC_B7"), 14),
 
             // ===== QUADSPI =====
             new(("PB2", "QUADSPI_CLK"), 9),
@@ -233,6 +177,49 @@ public static class H743PinAfData
     public static uint Lookup(ChipPin pin, string signal) =>
         Stm32H7BasePinAfData.Lookup(Signals, pin, signal, "H743");
 
+    // STM32H743XIH6 TFBGA240+25 analog pin signals (84 ADC1/2/3_INP/INN + 2 DAC1_OUT;
+    // verified against ST STM32_open_pin_data STM32H743XIHx.xml & DS12110 Table 9).
+    private static readonly FrozenDictionary<string, string[]> Tfbga240AnalogSignals =
+        new Dictionary<string, string[]>(StringComparer.Ordinal)
+        {
+            ["PA0"]   = ["ADC1_INP16"],
+            ["PA0_C"] = ["ADC1_INN1", "ADC1_INP0", "ADC2_INN1", "ADC2_INP0"],
+            ["PA1"]   = ["ADC1_INN16", "ADC1_INP17"],
+            ["PA1_C"] = ["ADC1_INP1", "ADC2_INP1"],
+            ["PA2"]   = ["ADC1_INP14", "ADC2_INP14"],
+            ["PA3"]   = ["ADC1_INP15", "ADC2_INP15"],
+            ["PA4"]   = ["ADC1_INP18", "ADC2_INP18", "DAC1_OUT1"],
+            ["PA5"]   = ["ADC1_INN18", "ADC1_INP19", "ADC2_INN18", "ADC2_INP19", "DAC1_OUT2"],
+            ["PA6"]   = ["ADC1_INP3", "ADC2_INP3"],
+            ["PA7"]   = ["ADC1_INN3", "ADC1_INP7", "ADC2_INN3", "ADC2_INP7"],
+            ["PB0"]   = ["ADC1_INN5", "ADC1_INP9", "ADC2_INN5", "ADC2_INP9"],
+            ["PB1"]   = ["ADC1_INP5", "ADC2_INP5"],
+            ["PC0"]   = ["ADC1_INP10", "ADC2_INP10", "ADC3_INP10"],
+            ["PC1"]   = ["ADC1_INN10", "ADC1_INP11", "ADC2_INN10", "ADC2_INP11", "ADC3_INN10", "ADC3_INP11"],
+            ["PC2"]   = ["ADC1_INN11", "ADC1_INP12", "ADC2_INN11", "ADC2_INP12", "ADC3_INN11", "ADC3_INP12"],
+            ["PC2_C"] = ["ADC3_INN1", "ADC3_INP0"],
+            ["PC3"]   = ["ADC1_INN12", "ADC1_INP13", "ADC2_INN12", "ADC2_INP13"],
+            ["PC3_C"] = ["ADC3_INP1"],
+            ["PC4"]   = ["ADC1_INP4", "ADC2_INP4"],
+            ["PC5"]   = ["ADC1_INN4", "ADC1_INP8", "ADC2_INN4", "ADC2_INP8"],
+            ["PF3"]   = ["ADC3_INP5"],
+            ["PF4"]   = ["ADC3_INN5", "ADC3_INP9"],
+            ["PF5"]   = ["ADC3_INP4"],
+            ["PF6"]   = ["ADC3_INN4", "ADC3_INP8"],
+            ["PF7"]   = ["ADC3_INP3"],
+            ["PF8"]   = ["ADC3_INN3", "ADC3_INP7"],
+            ["PF9"]   = ["ADC3_INP2"],
+            ["PF10"]  = ["ADC3_INN2", "ADC3_INP6"],
+            ["PF11"]  = ["ADC1_INP2"],
+            ["PF12"]  = ["ADC1_INN2", "ADC1_INP6"],
+            ["PF13"]  = ["ADC2_INP2"],
+            ["PF14"]  = ["ADC2_INN2", "ADC2_INP6"],
+            ["PH2"]   = ["ADC3_INP13"],
+            ["PH3"]   = ["ADC3_INN13", "ADC3_INP14"],
+            ["PH4"]   = ["ADC3_INN14", "ADC3_INP15"],
+            ["PH5"]   = ["ADC3_INN15", "ADC3_INP16"],
+        }.ToFrozenDictionary(StringComparer.Ordinal);
+
     internal static ChipPinData[] BuildTfbga240Bondout()
     {
         // Build lookup from pad/gpio name -> all AF signals defined in Signals table.
@@ -275,13 +262,9 @@ public static class H743PinAfData
             {
                 foreach (var s in exact) pinSigs.Add(s);
             }
-            if (pad == "PA4")
+            if (Tfbga240AnalogSignals.TryGetValue(pad, out var analog))
             {
-                pinSigs.Add("DAC1_OUT1");
-            }
-            else if (pad == "PA5")
-            {
-                pinSigs.Add("DAC1_OUT2");
+                foreach (var s in analog) pinSigs.Add(s);
             }
             result[i] = new ChipPinData(pad, string.Empty, 0, pinSigs.Order(StringComparer.Ordinal).ToArray());
         }

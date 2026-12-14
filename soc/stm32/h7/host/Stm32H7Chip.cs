@@ -208,6 +208,7 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
             new("RAM_SIZE", NuttXSymbolType.Int, AxiSramBytes.ToString(CultureInfo.InvariantCulture), "board.cs"),
             new("FLASH_START", NuttXSymbolType.Hex, $"0x{FlashBase:x8}", "board.cs"),
             new("FLASH_SIZE", NuttXSymbolType.Int, FlashBytes.ToString(CultureInfo.InvariantCulture), "board.cs"),
+            new("STM32H7_EXT_IRQ_COUNT", NuttXSymbolType.Int, ExtIrqCount.ToString(CultureInfo.InvariantCulture), "board.cs"),
         ];
     }
 

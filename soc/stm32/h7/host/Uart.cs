@@ -29,6 +29,9 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
             new CField("enable_fifo", new CBool(true))
         ]);
 
+    private static readonly uint[] UartPrescalerDivs =
+        [1u, 2u, 4u, 6u, 8u, 10u, 12u, 16u, 32u, 64u, 128u, 256u];
+
     public static DriverRef DriverRef { get; } = new(
         Symbol: "stm32h7_uart_driver",
         Compatible: "st,stm32h7-uart",
@@ -36,7 +39,9 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
         ConfigSymbol: "STM32H7_UART",
         Family: UartFamily.Ref,
         ConfigSchema: UartDriverConfigSchema,
-        SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) | (1UL << (int)PartSelection.Dma2MasterId),
+        SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
+                             (1UL << (int)PartSelection.Dma2MasterId) |
+                             (1UL << (int)PartSelection.BdmaMasterId),
         PrivStateType: new CType("stm32h7_uart_priv_storage", UartHeader));
 
     public Uart(
@@ -57,7 +62,9 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
     public IoMode<ChipDmaStream> RxIo { get; init; } = Io.Irq;
     public UartClockSource? KernelSource { get; init; }
     public UartClockSource EffectiveKernelSource =>
-        KernelSource ?? (Instance.IsApb2 ? UartClockSource.Pclk2 : UartClockSource.Pclk1);
+        KernelSource ?? (Instance.ClockMuxGroup == UartClockMuxGroup.Lpuart1
+            ? UartClockSource.Pclk4
+            : Instance.IsApb2 ? UartClockSource.Pclk2 : UartClockSource.Pclk1);
     public uint? ExpectedKernelHz { get; init; }
     public PinPull PinPull { get; init; } = PinPull.Up;
     public UartPinDrive PinDrive { get; init; } = UartPinDrive.PushPull;
@@ -79,7 +86,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
     protected override IChip Chip => Part;
     protected override uint? TxDmaMasterId => TxTransport == TransportMode.Dma ? TxDma?.Controller.MasterId : null;
     protected override uint? RxDmaMasterId =>
-        (RxTransport == TransportMode.Dma || !IsRxEnabled)
+        RxTransport == TransportMode.Dma && IsRxEnabled
             ? RxDma?.Controller.MasterId
             : null;
     protected override ushort TxDmaAlignBytes => 1;
@@ -106,19 +113,14 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
         if (Line is null || Line.Baudrate == 0 || Tx is null)
             return null;
 
-        uint af;
         try
         {
-            af = Tx.AlternateFunction(Instance.Name + "_TX");
+            _ = Tx.AlternateFunction(Instance.Name + "_TX");
         }
         catch (InvalidDataException)
         {
             return null;
         }
-
-        var (modeMacro, modeVal) = Stm32H7Providers.GpioModeIdent(alternateFunction: true, openDrain: PinDrive == UartPinDrive.OpenDrain);
-        var (pullMacro, pullVal) = Stm32H7Providers.GpioPullIdent(PinPull);
-        var (speedMacro, speedVal) = Stm32H7Providers.GpioSpeedIdent(PinSpeed);
 
         var value = new CStruct(
             EarlyUartConfigType,
@@ -129,14 +131,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 new CField("bus_group", new CIdent(Instance.BusGroupMacro, VariantHeader, Instance.BusGroupVal, CIntKind.U32)),
                 new CField("ll_bus_periph", new CIdent(Instance.BusPeriphMacro, LlBusHeader, Instance.BusPeriphVal, CIntKind.Hex32)),
                 new CField("hal_periph_clk", new CIdent(Instance.PeriphClkMacro, HalHeader, Instance.PeriphClkVal, CIntKind.Hex64)),
-                new CField("tx_port_index", new CInt(Tx.PortIndex, CIntKind.U32)),
-                new CField("tx_pin_mask", new CIdent("GPIO_PIN_" + Tx.Line, HalHeader, 1UL << (int)Tx.Line, CIntKind.Hex32)),
-                new CField("tx_pin_id", new CInt(Tx.PinId, CIntKind.U32)),
-                new CField("tx_mode", new CIdent(modeMacro, HalHeader, modeVal, CIntKind.U8)),
-                new CField("tx_pull", new CIdent(pullMacro, HalHeader, pullVal, CIntKind.U8)),
-                new CField("tx_speed", new CIdent(speedMacro, HalHeader, speedVal, CIntKind.U8)),
-                new CField("tx_alternate", new CInt(af, CIntKind.U32)),
-                new CField("tx_analog_switch", new CBool(Tx.IsAnalogSwitchPad))
+                new CField("tx_pin", BuildPinSpec(Tx, Instance.Name + "_TX"))
             ]);
         return new CObjectDecl("g_stm32h7_early_uart_config", value);
     }
@@ -195,7 +190,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                     Stm32H7Providers.Dma,
                     BuildDmaConfig(rxStream, isRx: true, rxReq, RxDmaPriority, Nvic.RxDma),
                     [
-                        new ResourceKey("dma-stream", $"{rxStream.Controller.Name}.S{rxStream.Number}"),
+                        new ResourceKey("dma-stream", $"{rxStream.Controller.Name}.{(rxStream.IsBdma ? "CH" : "S")}{rxStream.Number}"),
                         new ResourceKey("irq", $"IRQ:{rxStream.InterruptNumber}")
                     ]);
             }
@@ -206,7 +201,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                     Stm32H7Providers.Dma,
                     BuildDmaConfig(txStream, isRx: false, txReq, TxDmaPriority, Nvic.TxDma),
                     [
-                        new ResourceKey("dma-stream", $"{txStream.Controller.Name}.S{txStream.Number}"),
+                        new ResourceKey("dma-stream", $"{txStream.Controller.Name}.{(txStream.IsBdma ? "CH" : "S")}{txStream.Number}"),
                         new ResourceKey("irq", $"IRQ:{txStream.InterruptNumber}")
                     ]);
             }
@@ -274,6 +269,25 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
             ValidateAgainstClockPlan(fwClock.Plan, ctx);
     }
 
+    internal static void ValidateAlsoSupportClock(
+        Stm32H7FirmwareClockContext fwClock,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(fwClock);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (fwClock.HasZeroDivider)
+            return;
+
+        if (fwClock.Plan.Pclk1Hz == 0u && fwClock.Plan.Pclk2Hz == 0u && fwClock.Plan.Pclk4Hz == 0u)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol}, which requires non-zero APB bus clocks.");
+        }
+    }
+
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -327,16 +341,21 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
             }
             else
             {
-                bool usesAnyDma = TxTransport == TransportMode.Dma || (IsRxEnabled && RxTransport == TransportMode.Dma);
                 string category = ex.Message.StartsWith("OSCFG_CLOCK_CONFLICT:", StringComparison.Ordinal)
                     ? "OSCFG_CLOCK_CONFLICT"
-                    : ex.Message.Contains("LPUART1", StringComparison.Ordinal)
-                        ? (usesAnyDma ? "OSCFG_DMA_EXHAUSTED" : "OSCFG_CLOCK_CONFLICT")
-                        : ex.Message.Contains("mixed chip instances", StringComparison.Ordinal)
-                            ? "OSCFG_TOPOLOGY"
-                            : "OSCFG_PIN_CONFLICT";
+                    : ex.Message.Contains("mixed chip instances", StringComparison.Ordinal)
+                        ? "OSCFG_TOPOLOGY"
+                        : "OSCFG_PIN_CONFLICT";
                 ctx.Error(Source, category, Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
+        }
+
+        if (Instance.ClockMuxGroup == UartClockMuxGroup.Lpuart1 &&
+            Line is not null &&
+            Line.StopHalfBits is not (2 or 4))
+        {
+            ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                $"UART '{Name}' ({Instance.Name}) supports only 1 or 2 stop bits (StopHalfBits 2 or 4), got StopHalfBits={Line.StopHalfBits}.");
         }
 
         if (!Enum.IsDefined(PinPull) || !Enum.IsDefined(PinDrive) || !Enum.IsDefined(PinSpeed))
@@ -351,21 +370,32 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
 
         bool hasRxDma = IsRxEnabled && RxTransport == TransportMode.Dma && RxDma is not null;
         bool hasTxDma = TxTransport == TransportMode.Dma && TxDma is not null;
-        if (Nvic.Uart is < 8 or > 15 ||
-            (hasRxDma && Nvic.RxDma is < 8 or > 15) ||
-            (hasTxDma && Nvic.TxDma is < 8 or > 15))
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"UART '{Name}' {Instance.Name} NVIC priority", Nvic.Uart);
+        if (hasRxDma)
         {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                $"UART '{Name}' NVIC and DMA IRQ priorities must be within NuttX normal priority levels 8..15.");
+            Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"UART '{Name}' RX DMA IRQ NVIC priority", Nvic.RxDma);
+        }
+        if (hasTxDma)
+        {
+            Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"UART '{Name}' TX DMA IRQ NVIC priority", Nvic.TxDma);
         }
 
-        bool ValidStream(ChipDmaStream? s) => s is not null && (s.Controller == Part.DMA1 || s.Controller == Part.DMA2);
-        if (IsRxEnabled && RxTransport == TransportMode.Dma && RxDma is not null)
+        bool ValidStream(ChipDmaStream? s) => s is not null &&
+            (Instance.UsesBdma
+                ? s.Controller == Part.BDMA
+                : (s.Controller == Part.DMA1 || s.Controller == Part.DMA2));
+
+        if (Instance.UsesBdma && IsRxEnabled && RxTransport == TransportMode.Dma)
+        {
+            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                $"UART '{Name}' ({Instance.Name}) resides in D3 domain (BDMA) and cannot use RX DMA because static .bss RX rings live in AXI_SRAM, which is unreachable from D3 BDMA (only D3_SRAM4 is accessible; use RX Poll/IRQ/Disabled or TX-only BDMA).");
+        }
+        else if (IsRxEnabled && RxTransport == TransportMode.Dma && RxDma is not null)
         {
             if (!ValidStream(RxDma))
             {
-                ctx.Error(Source, "OSCFG_DMA_EXHAUSTED",
-                    $"UART '{Name}' RX DMA stream must belong to DMA1 or DMA2.");
+                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                    $"UART '{Name}' ({Instance.Name}) RX DMA stream must belong to DMA1 or DMA2, got '{RxDma.Controller.Name}'.");
             }
             else
             {
@@ -381,8 +411,9 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
         {
             if (!ValidStream(TxDma))
             {
-                ctx.Error(Source, "OSCFG_DMA_EXHAUSTED",
-                    $"UART '{Name}' TX DMA stream must belong to DMA1 or DMA2.");
+                string expectedCtrl = Instance.UsesBdma ? "BDMA" : "DMA1 or DMA2";
+                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                    $"UART '{Name}' ({Instance.Name}) TX DMA stream must belong to {expectedCtrl}, got '{TxDma.Controller.Name}'.");
             }
             else
             {
@@ -431,22 +462,51 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 }
                 else if (Line is not null && Line.Baudrate > 0)
                 {
-                    if ((ulong)kernelHz < 16UL * Line.Baudrate || (ulong)kernelHz > 65535UL * Line.Baudrate)
+                    bool isLpuart = Instance.ClockMuxGroup == UartClockMuxGroup.Lpuart1;
+                    ulong baud = Line.Baudrate;
+                    bool solved = false;
+                    bool anyBrrInRange = false;
+
+                    foreach (uint div in UartPrescalerDivs)
                     {
-                        ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                            $"UART '{Name}' kernel frequency {kernelHz} Hz cannot achieve {Line.Baudrate} bps within hardware divisor range.");
-                    }
-                    else
-                    {
-                        ulong baud = Line.Baudrate;
-                        ulong divisor = (kernelHz + baud / 2UL) / baud;
-                        ulong actual = (kernelHz + divisor / 2UL) / divisor;
-                        ulong diff = actual > baud ? actual - baud : baud - actual;
-                        if (100UL * diff > 2UL * baud)
+                        uint kerPres = kernelHz / div;
+                        if (kerPres == 0u)
+                            break;
+
+                        ulong brr;
+                        ulong realBaud;
+                        if (isLpuart)
                         {
-                            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                                $"UART '{Name}' baudrate error for {Line.Baudrate} bps exceeds 2% at kernel frequency {kernelHz} Hz.");
+                            if ((ulong)kerPres < 3UL * baud || (ulong)kerPres > 4096UL * baud)
+                                continue;
+                            brr = (256UL * kerPres + baud / 2UL) / baud;
+                            if (brr < 0x300UL || brr > 0xFFFFFUL)
+                                continue;
+                            realBaud = (256UL * kerPres + brr / 2UL) / brr;
                         }
+                        else
+                        {
+                            brr = ((ulong)kerPres + baud / 2UL) / baud;
+                            if (brr < 16UL || brr > 65535UL)
+                                continue;
+                            realBaud = ((ulong)kerPres + brr / 2UL) / brr;
+                        }
+
+                        anyBrrInRange = true;
+                        ulong diff = realBaud > baud ? realBaud - baud : baud - realBaud;
+                        if (diff * 50UL <= baud)
+                        {
+                            solved = true;
+                            break;
+                        }
+                    }
+
+                    if (!solved)
+                    {
+                        string msg = anyBrrInRange
+                            ? $"UART '{Name}' baudrate error for {Line.Baudrate} bps exceeds 2% at kernel frequency {kernelHz} Hz across hardware prescalers."
+                            : $"UART '{Name}' kernel frequency {kernelHz} Hz cannot achieve {Line.Baudrate} bps within 2% across hardware prescaler/BRR range.";
+                        ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", msg);
                     }
                 }
             }
@@ -475,7 +535,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
     private CStruct BuildDmaConfig(ChipDmaStream stream, bool isRx, int requestNumber, Stm32H7DmaPriority priority, byte irqPriority) =>
         Stm32H7Providers.BuildDmaRoute(
             stream,
-            $"DMA_REQUEST_{Instance.Name}_{(isRx ? "RX" : "TX")}",
+            $"{(Instance.UsesBdma ? "BDMA_REQUEST" : "DMA_REQUEST")}_{Instance.Name}_{(isRx ? "RX" : "TX")}",
             requestNumber,
             priority,
             irqPriority);

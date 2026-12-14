@@ -4,6 +4,7 @@
 #include <arch/chip/stm32h7_variant.h>
 #include <nuttx/typed/provider.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -91,6 +92,30 @@ uint32_t stm32h7_dma_stop_sync(const os_dma_token *token,
                                uint32_t total_length);
 
 uint32_t stm32h7_dma_get_ndtr(const os_dma_token *token);
+
+bool stm32h7_dma_is_drain_pending(const os_dma_token *token);
+
+bool stm32h7_dma_is_faulted(const os_dma_token *token);
+
+bool stm32h7_dma_is_event_stale(const os_dma_token *token);
+
+static inline os_status_code stm32h7_dma_pair_status(const os_dma_token *rx,
+                                                     const os_dma_token *tx)
+{
+  if ((rx != NULL && stm32h7_dma_is_drain_pending(rx)) ||
+      (tx != NULL && stm32h7_dma_is_drain_pending(tx)))
+    {
+      return OS_BUSY;
+    }
+
+  if ((rx != NULL && stm32h7_dma_is_faulted(rx)) ||
+      (tx != NULL && stm32h7_dma_is_faulted(tx)))
+    {
+      return OS_IO_ERROR;
+    }
+
+  return OS_OK;
+}
 
 #endif /* USE_HAL_DRIVER */
 

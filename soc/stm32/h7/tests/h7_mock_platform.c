@@ -24,8 +24,10 @@
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/provider.h>
+#include <arch/chip/stm32h7_clock.h>
 #include <arch/chip/stm32h7_gpio.h>
 #include <arch/chip/stm32h7_irq.h>
+#include <arch/chip/stm32h7_syscfg.h>
 #include <arch/chip/stm32h7_tim.h>
 #include <arch/chip/stm32h7_uart_early.h>
 #include <arch/chip/stm32h7_variant.h>
@@ -57,6 +59,9 @@ ADC_Common_TypeDef   g_mock_adc12_common;
 ADC_Common_TypeDef   g_mock_adc3_common;
 DAC_TypeDef          g_mock_dac1;
 RTC_TypeDef          g_mock_rtc;
+SYSCFG_TypeDef       g_mock_syscfg;
+CRS_TypeDef          g_mock_crs;
+FMC_Bank5_6_TypeDef  g_mock_fmc_sdram;
 
 const uint16_t g_mock_vrefint_cal = 1500u;
 const uint16_t g_mock_ts_cal1     = 12000u;
@@ -67,6 +72,7 @@ h7_mock_env g_h7_mock;
 static uint32_t g_mock_tick = 1u;
 static uint32_t g_mock_pll3r_div = 10u;
 static bool     g_mock_pll3_ready = true;
+static bool     g_mock_pll3r_enabled = true;
 static uint32_t g_mock_rtc_bkp[32];
 
 void h7_mock_env_reset(void)
@@ -90,15 +96,25 @@ void h7_mock_env_reset(void)
   memset(&g_mock_adc3_common, 0, sizeof(g_mock_adc3_common));
   memset(&g_mock_dac1, 0, sizeof(g_mock_dac1));
   memset(&g_mock_rtc, 0, sizeof(g_mock_rtc));
+  memset(&g_mock_syscfg, 0, sizeof(g_mock_syscfg));
+  memset(&g_mock_crs, 0, sizeof(g_mock_crs));
+  memset(&g_mock_fmc_sdram, 0, sizeof(g_mock_fmc_sdram));
   memset(g_mock_rtc_bkp, 0, sizeof(g_mock_rtc_bkp));
 
+  g_h7_mock.rev_id        = UINT32_C(0x2003);
   g_h7_mock.pwr_scuen     = 1u;
   g_h7_mock.pwr_actvos    = 1u;
+  g_h7_mock.pwr_vos_scale = PWR_REGULATOR_VOLTAGE_SCALE0;
   g_h7_mock.clk_rate_hz   = UINT64_C(48000000);
-  g_h7_mock.rtc_lse_ready = 1u;
-  g_h7_mock.rtc_lsi_ready = 1u;
-  g_mock_pll3r_div        = 10u;
+  g_h7_mock.rtc_lse_ready     = 1u;
+  g_h7_mock.rtc_lsi_ready     = 1u;
+  g_h7_mock.rtc_shadow_year   = 26u;
+  g_h7_mock.rtc_shadow_month  = 1u;
+  g_h7_mock.rtc_shadow_day    = 1u;
+  g_h7_mock.rtc_shadow_subsec = 255u;
+  g_mock_pll3r_div            = 10u;
   g_mock_pll3_ready       = true;
+  g_mock_pll3r_enabled    = true;
 }
 
 int h7_test_record_sem_protocol(sem_t *sem, int protocol)
@@ -234,6 +250,26 @@ void up_udelay(uint32_t us)
 uint32_t HAL_GetTick(void)
 {
   return g_mock_tick++;
+}
+
+uint32_t HAL_GetREVID(void)
+{
+  return (g_h7_mock.rev_id != 0u) ? g_h7_mock.rev_id : UINT32_C(0x2003);
+}
+
+uint32_t HAL_PWREx_GetVoltageRange(void)
+{
+  return g_h7_mock.pwr_vos_scale;
+}
+
+uint32_t stm32h7_variant_active_vos(void)
+{
+  return HAL_PWREx_GetVoltageRange();
+}
+
+uint32_t stm32h7_variant_max_sdmmc_ker_hz(void)
+{
+  return UINT32_C(200000000);
 }
 
 void HAL_NVIC_DisableIRQ(IRQn_Type irqn) { (void)irqn; }
@@ -412,9 +448,10 @@ bool stm32h7_ll_bus_clock_control(uint8_t bus_group,
   return true;
 }
 
+uint32_t HAL_RCC_GetHCLKFreq(void)    { return (uint32_t)g_h7_mock.clk_rate_hz; }
 uint32_t stm32h7_adc_clock_hz(void)   { return 50000000u; }
 uint32_t stm32h7_fdcan_clock_hz(void) { return 40000000u; }
-void stm32h7_enable_io_compensation(void) {}
+os_result stm32h7_enable_io_compensation(void) { return OS_RESULT_OK; }
 
 void stm32h7_early_uart_release(uintptr_t reg_base) { (void)reg_base; }
 void stm32h7_early_uart_notify_driver_active(uintptr_t reg_base,
@@ -440,6 +477,15 @@ stm32h7_tim_host *stm32h7_tim_find_by_device(const os_device_desc *dev)
 }
 bool stm32h7_tim_is_trgo_update(const stm32h7_tim_host *tim) { return tim != NULL; }
 uint32_t stm32h7_tim_get_instance_number(const stm32h7_tim_host *tim) { (void)tim; return 6u; }
+os_result stm32h7_tim_claim_trgo(stm32h7_tim_host *tim)
+{
+  (void)tim;
+  return OS_RESULT_OK;
+}
+void stm32h7_tim_release_trgo(stm32h7_tim_host *tim)
+{
+  (void)tim;
+}
 os_result stm32h7_tim_trgo_start(stm32h7_tim_host *tim)
 {
   (void)tim;
@@ -462,10 +508,16 @@ os_result stm32h7_tim_trgo_stop(stm32h7_tim_host *tim)
 /* ==================== Typed Family Backend Stubs ==================== */
 static int g_dummy_family_dev;
 
-os_can_dev *os_can_backend_register(const os_device_desc *dev, os_can_backend *hw)
+os_result os_can_register_device(const os_device_desc *dev, os_can_backend *hw)
 {
-  (void)dev; (void)hw;
-  return (os_can_dev *)(void *)&g_dummy_family_dev;
+  (void)dev;
+  if (hw != NULL)
+    {
+      __atomic_store_n(&hw->owner,
+                       (os_can_dev *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
+  return OS_RESULT_OK;
 }
 void os_can_backend_notify_rx(os_can_dev *dev, const os_can_frame *frame)
 {
@@ -475,10 +527,16 @@ void os_can_backend_notify_rx(os_can_dev *dev, const os_can_frame *frame)
 void os_can_backend_notify_tx_space(os_can_dev *dev, uint32_t n) { (void)dev; (void)n; }
 void os_can_backend_notify_event(os_can_dev *dev, uint32_t ev) { (void)dev; (void)ev; }
 
-os_uart_port *os_uart_backend_register(const os_device_desc *dev, os_uart_backend *hw)
+os_result os_uart_register_device(const os_device_desc *dev, os_uart_backend *hw)
 {
-  (void)dev; (void)hw;
-  return (os_uart_port *)(void *)&g_dummy_family_dev;
+  (void)dev;
+  if (hw != NULL)
+    {
+      __atomic_store_n(&hw->owner,
+                       (os_uart_port *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
+  return OS_RESULT_OK;
 }
 void os_uart_backend_rx_push(os_uart_port *p, const uint8_t *b, uint32_t n, uint32_t f)
 {
@@ -488,10 +546,16 @@ void os_uart_backend_rx_event(os_uart_port *p, uint32_t f) { (void)p; (void)f; }
 void os_uart_backend_tx_done(os_uart_port *p) { (void)p; }
 void os_uart_backend_tx_error(os_uart_port *p, uint32_t s) { (void)p; (void)s; }
 
-os_spi_bus *os_spi_backend_register(const os_device_desc *dev, os_spi_backend *hw)
+os_result os_spi_register_device(const os_device_desc *dev, os_spi_backend *hw)
 {
-  (void)dev; (void)hw;
-  return (os_spi_bus *)(void *)&g_dummy_family_dev;
+  (void)dev;
+  if (hw != NULL)
+    {
+      __atomic_store_n(&hw->owner,
+                       (os_spi_bus *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
+  return OS_RESULT_OK;
 }
 void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)
 {
@@ -502,13 +566,25 @@ void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)
 
 os_result os_rng_register_device(const os_device_desc *dev, os_rng_backend *b)
 {
-  (void)dev; (void)b;
+  (void)dev;
+  if (b != NULL)
+    {
+      __atomic_store_n(&b->owner,
+                       (struct os_rng_dev *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
   return OS_RESULT_OK;
 }
 
 os_result os_display_register_device(const os_device_desc *dev, os_display_backend *b)
 {
-  (void)dev; (void)b;
+  (void)dev;
+  if (b != NULL)
+    {
+      __atomic_store_n(&b->owner,
+                       (struct os_display_dev *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
   return OS_RESULT_OK;
 }
 void os_display_backend_on_vsync(os_display_backend *b) { (void)b; }
@@ -518,49 +594,160 @@ void os_display_backend_on_error(os_display_backend *b, bool fu, bool te)
   (void)b; (void)fu; (void)te;
 }
 
-os_mtd_port *os_mtd_backend_register(const os_device_desc *dev, os_mtd_backend *hw)
+os_result os_mtd_register_device(const os_device_desc *dev, os_mtd_backend *hw)
 {
-  (void)dev; (void)hw;
-  return (os_mtd_port *)(void *)&g_dummy_family_dev;
+  (void)dev;
+  if (hw != NULL)
+    {
+      __atomic_store_n(&hw->owner,
+                       (os_mtd_port *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
+  return OS_RESULT_OK;
 }
 
-os_adc_dev *os_adc_backend_register(const os_device_desc *dev, os_adc_backend *hw)
+os_result os_adc_register_device(const os_device_desc *dev, os_adc_backend *hw)
 {
-  (void)dev; (void)hw;
-  return (os_adc_dev *)(void *)&g_dummy_family_dev;
+  (void)dev;
+  if (hw != NULL)
+    {
+      __atomic_store_n(&hw->owner,
+                       (os_adc_dev *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
+  return OS_RESULT_OK;
 }
 
-os_dac_dev *os_dac_backend_register(const os_device_desc *dev, os_dac_backend *hw)
+bool os_adc_backend_is_cancelled(const os_adc_backend *hw)
 {
-  (void)dev; (void)hw;
-  return (os_dac_dev *)(void *)&g_dummy_family_dev;
+  (void)hw;
+  return __atomic_load_n(&g_h7_mock.adc_cancelled, __ATOMIC_SEQ_CST);
+}
+
+os_result os_dac_register_device(const os_device_desc *dev, os_dac_backend *hw)
+{
+  (void)dev;
+  if (hw != NULL)
+    {
+      __atomic_store_n(&hw->owner,
+                       (os_dac_dev *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
+  return OS_RESULT_OK;
 }
 void os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t ev) { (void)dev; (void)ev; }
 
 os_result os_rtc_register_device(const os_device_desc *dev, os_rtc_backend *b)
 {
-  (void)dev; (void)b;
+  (void)dev;
+  if (b != NULL)
+    {
+      __atomic_store_n(&b->owner,
+                       (struct os_rtc_dev *)(void *)&g_dummy_family_dev,
+                       __ATOMIC_RELEASE);
+    }
   return OS_RESULT_OK;
 }
-void os_rtc_backend_on_alarm(os_rtc_backend *b, uint8_t id) { (void)b; (void)id; }
+void os_rtc_backend_on_alarm(os_rtc_backend *b, uint8_t id)
+{
+  (void)b;
+  g_h7_mock.rtc_alarm_cb_calls++;
+  g_h7_mock.rtc_alarm_cb_last_id = id;
+}
+
+static int64_t h7_mock_days_from_civil(uint16_t year, uint8_t month, uint8_t day)
+{
+  int64_t y = (int64_t)year - (month <= 2u ? 1 : 0);
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  uint32_t yoe = (uint32_t)(y - era * 400);
+  uint32_t mp = (uint32_t)(month > 2u ? (month - 3u) : (month + 9u));
+  uint32_t doy = (153u * mp + 2u) / 5u + (uint32_t)day - 1u;
+  uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+
+  return era * INT64_C(146097) + (int64_t)doe - INT64_C(719468);
+}
+
 os_result os_rtc_time_to_unix(const os_rtc_time *t, int64_t *out_sec, uint32_t *out_ns)
 {
-  (void)t;
-  if (out_sec != NULL) { *out_sec = 0; }
-  if (out_ns != NULL) { *out_ns = 0u; }
+  int64_t days;
+
+  if (t == NULL || out_sec == NULL || t->year < 1970u ||
+      t->month < 1u || t->month > 12u || t->day < 1u || t->day > 31u ||
+      t->hour > 23u || t->minute > 59u || t->second > 59u)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_RTC, 0u, 0u };
+    }
+
+  days = h7_mock_days_from_civil(t->year, t->month, t->day);
+  *out_sec = days * INT64_C(86400) +
+             (int64_t)t->hour * INT64_C(3600) +
+             (int64_t)t->minute * INT64_C(60) +
+             (int64_t)t->second;
+  if (out_ns != NULL)
+    {
+      *out_ns = t->subsec_ns;
+    }
   return OS_RESULT_OK;
 }
+
 os_result os_rtc_unix_to_time(int64_t unix_sec, uint32_t ns, os_rtc_time *out)
 {
-  (void)unix_sec; (void)ns;
-  if (out != NULL) { memset(out, 0, sizeof(*out)); }
+  int64_t days;
+  uint32_t rem;
+  int64_t z;
+  int64_t era;
+  uint32_t doe;
+  uint32_t yoe;
+  int64_t y;
+  uint32_t doy;
+  uint32_t mp;
+  uint32_t d;
+  uint32_t m;
+
+  if (out == NULL || unix_sec < 0)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_RTC, 0u, 0u };
+    }
+
+  days = unix_sec / INT64_C(86400);
+  rem  = (uint32_t)(unix_sec % INT64_C(86400));
+  z    = days + INT64_C(719468);
+  era  = (z >= 0 ? z : z - 146096) / 146097;
+  doe  = (uint32_t)(z - era * 146097);
+  yoe  = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+  y    = (int64_t)yoe + era * 400;
+  doy  = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+  mp   = (5u * doy + 2u) / 153u;
+  d    = doy - (153u * mp + 2u) / 5u + 1u;
+  m    = mp < 10u ? (mp + 3u) : (mp - 9u);
+  y   += (m <= 2u) ? 1 : 0;
+
+  memset(out, 0, sizeof(*out));
+  out->year      = (uint16_t)y;
+  out->month     = (uint8_t)m;
+  out->day       = (uint8_t)d;
+  out->hour      = (uint8_t)(rem / 3600u);
+  out->minute    = (uint8_t)((rem % 3600u) / 60u);
+  out->second    = (uint8_t)(rem % 60u);
+  out->weekday   = (uint8_t)(((days + INT64_C(3)) % INT64_C(7)) + INT64_C(1));
+  out->subsec_ns = ns;
   return OS_RESULT_OK;
 }
 
 /* ==================== Mock HAL / LL Functions ==================== */
 uint32_t h7_mock_pwr_get_flag(uint32_t flag)
 {
-  return (flag == PWR_FLAG_SCUEN) ? g_h7_mock.pwr_scuen : 0u;
+  if (flag == PWR_FLAG_SCUEN)
+    {
+      return g_h7_mock.pwr_scuen;
+    }
+
+  if (flag == PWR_FLAG_ACTVOSRDY)
+    {
+      return g_h7_mock.pwr_actvos;
+    }
+
+  return 0u;
 }
 void LL_PWR_ConfigSupply(uint32_t supply)
 {
@@ -589,14 +776,15 @@ void h7_mock_rcc_rtc_enable(void) { g_h7_mock.rtc_enabled = 1u; }
 void h7_mock_rcc_backup_reset(bool force) { if (force) { g_h7_mock.rtc_source = 0u; } }
 
 uint32_t LL_RCC_PLL3_IsReady(void)     { return g_mock_pll3_ready ? 1u : 0u; }
-uint32_t LL_RCC_PLL3R_IsEnabled(void)  { return 1u; }
+uint32_t LL_RCC_PLL3R_IsEnabled(void)  { return g_mock_pll3r_enabled ? 1u : 0u; }
 uint32_t LL_RCC_PLL3P_IsEnabled(void)  { return 0u; }
 uint32_t LL_RCC_PLL3Q_IsEnabled(void)  { return 0u; }
 uint32_t LL_RCC_PLL3_GetM(void)        { return 5u; }
 uint32_t LL_RCC_PLL3_GetR(void)        { return g_mock_pll3r_div; }
 void     LL_RCC_PLL3_Disable(void)     { g_mock_pll3_ready = false; }
 void     LL_RCC_PLL3_SetR(uint32_t r)  { g_mock_pll3r_div = r; }
-void     LL_RCC_PLL3R_Enable(void)     {}
+void     LL_RCC_PLL3R_Enable(void)     { g_mock_pll3r_enabled = true; }
+void     LL_RCC_PLL3R_Disable(void)    { g_mock_pll3r_enabled = false; }
 void     LL_RCC_PLL3_Enable(void)      { g_mock_pll3_ready = true; }
 uint32_t LL_RCC_LSE_IsReady(void)      { return g_h7_mock.rtc_lse_ready; }
 void     LL_RCC_LSE_Enable(void)       {}
@@ -692,20 +880,6 @@ uintptr_t LL_SPI_DMA_GetRxRegAddr(const SPI_TypeDef *s) { return (uintptr_t)&s->
 /* RNG HAL */
 HAL_StatusTypeDef HAL_RNG_Init(RNG_HandleTypeDef *h) { if (h) h->ErrorCode = HAL_RNG_ERROR_NONE; return HAL_OK; }
 HAL_StatusTypeDef HAL_RNG_DeInit(RNG_HandleTypeDef *h) { (void)h; return HAL_OK; }
-HAL_StatusTypeDef HAL_RNG_GenerateRandomNumber(RNG_HandleTypeDef *h, uint32_t *out)
-{
-  g_h7_mock.rng_gen_calls++;
-  if (g_h7_mock.on_rng_generate != NULL)
-    {
-      return g_h7_mock.on_rng_generate(h, out);
-    }
-  if (out != NULL && h != NULL && h->Instance != NULL)
-    {
-      *out = h->Instance->DR;
-      h->RandomNumber = *out;
-    }
-  return HAL_OK;
-}
 uint32_t HAL_RNG_GetError(const RNG_HandleTypeDef *h) { return h ? h->ErrorCode : 0u; }
 
 /* LTDC HAL */
@@ -809,7 +983,15 @@ uintptr_t LL_DAC_DMA_GetRegAddr(const DAC_TypeDef *d, uint32_t ch, uint32_t reg)
 }
 HAL_StatusTypeDef HAL_DAC_Init(DAC_HandleTypeDef *h) { (void)h; return HAL_OK; }
 HAL_StatusTypeDef HAL_DAC_DeInit(DAC_HandleTypeDef *h) { (void)h; return HAL_OK; }
-HAL_StatusTypeDef HAL_DAC_ConfigChannel(DAC_HandleTypeDef *h, const DAC_ChannelConfTypeDef *c, uint32_t ch) { (void)h;(void)c;(void)ch; return HAL_OK; }
+HAL_StatusTypeDef HAL_DAC_ConfigChannel(DAC_HandleTypeDef *h, const DAC_ChannelConfTypeDef *c, uint32_t ch)
+{
+  (void)h;
+  if (g_h7_mock.dac_on_config_channel != NULL)
+    {
+      return g_h7_mock.dac_on_config_channel(c, ch);
+    }
+  return HAL_OK;
+}
 HAL_StatusTypeDef HAL_DAC_Start(DAC_HandleTypeDef *h, uint32_t ch)
 {
   if (g_h7_mock.dac_on_start != NULL) { g_h7_mock.dac_on_start(false); }
@@ -851,8 +1033,32 @@ uint32_t LL_RTC_CAL_GetMinus(const RTC_TypeDef *r) { (void)r; return 0u; }
 HAL_StatusTypeDef HAL_RTC_Init(RTC_HandleTypeDef *h) { (void)h; g_h7_mock.rtc_init_calls++; return HAL_OK; }
 HAL_StatusTypeDef HAL_RTC_DeInit(RTC_HandleTypeDef *h) { (void)h; g_h7_mock.rtc_deinit_calls++; return HAL_OK; }
 HAL_StatusTypeDef HAL_RTC_WaitForSynchro(RTC_HandleTypeDef *h) { (void)h; return HAL_OK; }
-HAL_StatusTypeDef HAL_RTC_GetTime(const RTC_HandleTypeDef *h, RTC_TimeTypeDef *t, uint32_t f) { (void)h;(void)t;(void)f; return HAL_OK; }
-HAL_StatusTypeDef HAL_RTC_GetDate(const RTC_HandleTypeDef *h, RTC_DateTypeDef *d, uint32_t f) { (void)h;(void)d;(void)f; return HAL_OK; }
+HAL_StatusTypeDef HAL_RTC_GetTime(const RTC_HandleTypeDef *h, RTC_TimeTypeDef *t, uint32_t f)
+{
+  (void)h;
+  (void)f;
+  if (t != NULL)
+    {
+      t->Hours      = g_h7_mock.rtc_shadow_hour;
+      t->Minutes    = g_h7_mock.rtc_shadow_minute;
+      t->Seconds    = g_h7_mock.rtc_shadow_second;
+      t->SubSeconds = g_h7_mock.rtc_shadow_subsec;
+    }
+  return HAL_OK;
+}
+HAL_StatusTypeDef HAL_RTC_GetDate(const RTC_HandleTypeDef *h, RTC_DateTypeDef *d, uint32_t f)
+{
+  (void)h;
+  (void)f;
+  if (d != NULL)
+    {
+      d->Year    = g_h7_mock.rtc_shadow_year;
+      d->Month   = g_h7_mock.rtc_shadow_month;
+      d->Date    = g_h7_mock.rtc_shadow_day;
+      d->WeekDay = 1u;
+    }
+  return HAL_OK;
+}
 HAL_StatusTypeDef HAL_RTC_SetTime(RTC_HandleTypeDef *h, RTC_TimeTypeDef *t, uint32_t f) { (void)h;(void)t;(void)f; return HAL_OK; }
 HAL_StatusTypeDef HAL_RTC_SetDate(RTC_HandleTypeDef *h, RTC_DateTypeDef *d, uint32_t f) { (void)h;(void)d;(void)f; return HAL_OK; }
 HAL_StatusTypeDef HAL_RTC_SetAlarm_IT(RTC_HandleTypeDef *h, RTC_AlarmTypeDef *a, uint32_t f) { (void)h;(void)a;(void)f; return HAL_OK; }

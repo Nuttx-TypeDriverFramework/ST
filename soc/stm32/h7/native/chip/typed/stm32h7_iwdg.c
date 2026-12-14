@@ -5,14 +5,14 @@
  *  - Shared identically by STM32H743 (RM0433) and STM32H723 (RM0468) with
  *    zero sub-series #ifdefs.
  *  - 100% ST official HAL_IWDG_Init(), HAL_IWDG_Refresh(), and
- *    __HAL_DBGMCU_FREEZE_IWDG1() / __HAL_DBGMCU_UnFreeze_IWDG1() (zero raw
- *    register writes).
+ *    __HAL_DBGMCU_FREEZE_IWDG1() / __HAL_DBGMCU_UnFreeze_IWDG1().
+ *  - Gate 6: validates dev->family, dev->family_config, and instance == IWDG1
+ *    BEFORE touching DBGMCU freeze bit; clears priv storage on register fail.
  *  - probe() NEVER arms the hardware watchdog; arming happens strictly in
  *    os_wdt_start().
  *  - Reset-cause attribution reads Stage-0 latched stm32h7_boot_reset_flags()
  *    so IWDG1 and WWDG1 never clobber each other's RCC->RSR flags.
- *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); zero large stack
- *    temporaries.
+ *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); minimal 2-field state.
  */
 #include <nuttx/config.h>
 #include <nuttx/irq.h>
@@ -34,11 +34,8 @@
 
 typedef struct stm32h7_iwdg_state
 {
-  os_wdt_backend                           backend;
-  const os_device_desc                    *dev;
-  const struct stm32h7_iwdg_driver_config *cfg;
-  IWDG_HandleTypeDef                       hiwdg;
-  bool                                     running;
+  os_wdt_backend     backend;
+  IWDG_HandleTypeDef hiwdg;
 } stm32h7_iwdg_state;
 
 _Static_assert(sizeof(stm32h7_iwdg_state) <= sizeof(stm32h7_iwdg_priv_storage),
@@ -79,14 +76,12 @@ static os_result stm32h7_iwdg_start(os_wdt_backend *backend,
   OS_TRY(stm32h7_iwdg_solve_timing((uint32_t)LSI_VALUE, cfg, &plan, out_timing));
 
   /* HAL_IWDG_Init() starts LSI immediately via __HAL_IWDG_START() and polls
-   * IWDG_SR using HAL_GetTick() (typical sync <= 40 ms; HAL_IWDG_DEFAULT_TIMEOUT
-   * ~6145 ms is an exception backstop mapped to OS_WDT_ERR_HW_SYNC_TIMEOUT).
+   * IWDG_SR using HAL_GetTick() (typical sync <= 40 ms).
    */
-
   st->hiwdg.Init.Prescaler = g_iwdg_prescaler_hal[plan.prescaler_idx];
-  st->hiwdg.Init.Reload = plan.reload;
-  st->hiwdg.Init.Window =
-    (cfg->window_min_us > 0u) ? plan.window : IWDG_WINDOW_DISABLE;
+  st->hiwdg.Init.Reload    = plan.reload;
+  st->hiwdg.Init.Window    =
+      (cfg->window_min_us > 0u) ? plan.window : IWDG_WINDOW_DISABLE;
 
   hal_rc = HAL_IWDG_Init(&st->hiwdg);
   if (hal_rc == HAL_TIMEOUT)
@@ -94,25 +89,16 @@ static os_result stm32h7_iwdg_start(os_wdt_backend *backend,
       return iwdg_err(OS_TIMEOUT, OS_WDT_ERR_HW_SYNC_TIMEOUT);
     }
 
-  if (hal_rc != HAL_OK)
-    {
-      return iwdg_res(OS_IO_ERROR);
-    }
-
-  st->running = true;
-  return OS_RESULT_OK;
+  return (hal_rc == HAL_OK) ? OS_RESULT_OK : iwdg_res(OS_IO_ERROR);
 }
 
 static os_result stm32h7_iwdg_feed(os_wdt_backend *backend)
 {
   stm32h7_iwdg_state *st = OS_CONTAINER_OF(backend, stm32h7_iwdg_state, backend);
 
-  if (HAL_IWDG_Refresh(&st->hiwdg) != HAL_OK)
-    {
-      return iwdg_res(OS_IO_ERROR);
-    }
-
-  return OS_RESULT_OK;
+  return (HAL_IWDG_Refresh(&st->hiwdg) == HAL_OK)
+           ? OS_RESULT_OK
+           : iwdg_res(OS_IO_ERROR);
 }
 
 static const os_wdt_backend_ops g_stm32h7_iwdg_ops =
@@ -132,11 +118,23 @@ static os_result stm32h7_iwdg_probe(const os_device_desc *dev,
   uint32_t max_us = 0u;
   uint32_t reset_flags;
   irqstate_t flags;
+  os_result res;
 
-  if (dev == NULL || cfg == NULL || dev->drv_priv == 0u ||
-      cfg->instance != IWDG1)
+  /* Gate 6: validate ALL DTB inputs BEFORE mutating DBGMCU freeze bit */
+  if (dev == NULL || cfg == NULL || dev->family != OS_FAMILY_WDT ||
+      dev->family_config == NULL)
     {
       return iwdg_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (dev->drv_priv == 0u)
+    {
+      return iwdg_res(OS_UNAVAILABLE);
+    }
+
+  if (cfg->instance != IWDG1)
+    {
+      return iwdg_res(OS_CONFIG_CONFLICT);
     }
 
   if (!stm32h7_iwdg_calc_bounds((uint32_t)LSI_VALUE, &min_us, &max_us))
@@ -146,15 +144,11 @@ static os_result stm32h7_iwdg_probe(const os_device_desc *dev,
 
   st = (stm32h7_iwdg_state *)(uintptr_t)dev->drv_priv;
   memset(st, 0, sizeof(*st));
-  st->dev = dev;
-  st->cfg = cfg;
   st->hiwdg.Instance = cfg->instance;
-  st->running = false;
 
   /* Symmetrically configure debug-halt freeze so warm resets never retain a
    * stale DBGMCU freeze bit when FreezeOnDebug == false.
    */
-
   flags = up_irq_save();
   if (cfg->freeze_on_debug)
     {
@@ -168,19 +162,24 @@ static os_result stm32h7_iwdg_probe(const os_device_desc *dev,
 
   reset_flags = stm32h7_boot_reset_flags();
 
-  st->backend.ops = &g_stm32h7_iwdg_ops;
-  st->backend.info.min_timeout_us = min_us;
-  st->backend.info.max_timeout_us = max_us;
-  st->backend.info.clock_hz = (uint32_t)LSI_VALUE;
-  st->backend.info.caps = STM32H7_IWDG_CAPS;
-  st->backend.info.clock_tolerance_ppm = STM32H7_IWDG_LSI_TOLERANCE_PPM;
-  st->backend.info.caused_last_reset =
-    (reset_flags & STM32H7_RESET_FLAG_IWDG1) != 0u;
+  st->backend.ops                       = &g_stm32h7_iwdg_ops;
+  st->backend.info.min_timeout_us       = min_us;
+  st->backend.info.max_timeout_us       = max_us;
+  st->backend.info.clock_hz             = (uint32_t)LSI_VALUE;
+  st->backend.info.caps                 = STM32H7_IWDG_CAPS;
+  st->backend.info.clock_tolerance_ppm  = STM32H7_IWDG_LSI_TOLERANCE_PPM;
+  st->backend.info.caused_last_reset    =
+      (reset_flags & STM32H7_RESET_FLAG_IWDG1) != 0u;
   st->backend.info.debug_freeze_enabled = cfg->freeze_on_debug;
-  st->backend.info.reserved[0] = 0u;
-  st->backend.info.reserved[1] = 0u;
 
-  return os_wdt_register_device(dev, &st->backend);
+  res = os_wdt_register_device(dev, &st->backend);
+  if (res.code != OS_OK)
+    {
+      memset(st, 0, sizeof(*st));
+      return res;
+    }
+
+  return OS_RESULT_OK;
 }
 
 OS_DRIVER_WITH_PRIV(stm32h7_iwdg_driver,

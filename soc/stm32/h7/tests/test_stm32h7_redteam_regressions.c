@@ -34,7 +34,11 @@ int main(void)
     { "S4-BUG-4",           "adc_irq_unregister_ecanceled_contended",    test_s4_bug4_adc_irq_unregister_ecanceled_contended },
     { "S4-BUG-5+S4-BUG-8",  "adc_ch_close_ecanceled_contended",          test_s4_bug5_adc_ch_close_ecanceled_contended },
     { "S4-BUG-6+S4-BUG-9",  "dac_cr_spinlock_and_twakeup_order",         test_s4_bug6_s4_bug9_dac_cr_spinlock_and_twakeup_order },
-    { "S4-BUG-7",           "rtc_probe_balanced_clock_gating",           test_s4_bug7_rtc_probe_balanced_clock_gating }
+    { "S4-BUG-7",           "rtc_probe_balanced_clock_gating",           test_s4_bug7_rtc_probe_balanced_clock_gating },
+    { "W1-EARLY-UART",      "early_uart_primask_handoff_baud",           test_w1_early_uart_primask_handoff_baud },
+    { "W1-MPU-CACHE-MEM",   "mpu_cache_and_memory_windows",              test_w1_mpu_cache_and_memory },
+    { "W1-BOOT-PLL3R",      "heap_syscfg_tick_and_pll3r_reconfig",       test_w1_heap_syscfg_tick_and_pll3r },
+    { "W1-PROVIDERS",       "rcc_irq_and_gpio_providers",                test_w1_rcc_irq_and_gpio_providers }
   };
   size_t i;
 
@@ -46,9 +50,35 @@ int main(void)
           return 1;
         }
       printf("  PASS [%s] %s\n", cases[i].bug_id, cases[i].name);
+      fflush(stdout);
     }
 
-  printf("test_stm32h7_redteam_regressions: ALL %zu SUITES PASSED (17/17 bugs)\n",
+  printf("  RUN  [W2-STORAGE-DMA] run_h7_storage_dma_tests\n");
+  fflush(stdout);
+  run_h7_storage_dma_tests();
+  printf("  PASS [W2-STORAGE-DMA] run_h7_storage_dma_tests\n");
+  fflush(stdout);
+
+  printf("  RUN  [W3-BUS-NET-USB] run_h7_bus_net_usb_tests\n");
+  fflush(stdout);
+  run_h7_bus_net_usb_tests();
+  printf("  PASS [W3-BUS-NET-USB] run_h7_bus_net_usb_tests\n");
+  fflush(stdout);
+
+  printf("  RUN  [W4-ANALOG-TIM] run_h7_analog_tim_tests\n");
+  fflush(stdout);
+  run_h7_analog_tim_tests();
+  printf("  PASS [W4-ANALOG-TIM] run_h7_analog_tim_tests\n");
+  fflush(stdout);
+
+  printf("  RUN  [W5-GFX-RTC-WDT] run_h7_gfx_rtc_wdt_tests\n");
+  fflush(stdout);
+  run_h7_gfx_rtc_wdt_tests();
+  printf("  PASS [W5-GFX-RTC-WDT] run_h7_gfx_rtc_wdt_tests\n");
+  fflush(stdout);
+
+  printf("test_stm32h7_redteam_regressions: ALL %zu BASE + 4 WAVE 2-5 SUITES PASSED (17/17 bugs + Waves 1-5)\n",
          sizeof(cases) / sizeof(cases[0]));
+  fflush(stdout);
   return 0;
 }

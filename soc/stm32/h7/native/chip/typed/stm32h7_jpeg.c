@@ -11,9 +11,13 @@
  *      * Pre-submit D-Cache maintenance (CLEAN_INVALIDATE / INVALIDATE) on
  *        returned ping-pong output slots executes in thread context before
  *        returning slot k to the free pool (zero 12 KB D-Cache work in MDMA_IRQn).
- *      * Per-slot slot_skip_post_inv[2] + slot_cpu_dirty[2] + active_out_slot
- *        state machine closes all 4 JPEG_DMA_PollResidualData WBWA paths and
- *        paused JPEG_DMA_EndProcess double-delivery.
+ *      * Per-slot skip_post_inv[2] + cpu_dirty[2] + out.active_slot state
+ *        machine plus jpeg_pre_inv_idle_out_slot() closes all 4
+ *        JPEG_DMA_PollResidualData WBWA paths (incl. mid-ISR HPDF -> EOCF and
+ *        encode EOCF) and paused JPEG_DMA_EndProcess double-delivery.
+ *  - Atomic EOF publication (JPEG-P0-1): in_stream_eof is published ONLY under
+ *    up_irq_save() after os_dma_sync_range(CLEAN) succeeds, so on_get_data()
+ *    can never observe EOF before the final non-empty chunk enters READY/HW.
  *  - 9-step idempotent abort_hw() masks JPEG_IRQn + JPEG/MDMA ITs + __DSB()
  *    before HAL_JPEG_Abort() to prevent level-triggered IRQ storm livelock,
  *    clears stale ErrorCode, and re-inits any non-READY MDMA channel.
@@ -22,6 +26,12 @@
  *  - Re-registers all 6 HAL callbacks after every HAL_JPEG_Init().
  */
 #include <nuttx/config.h>
+#include <stm32h7_cmsis.h>
+
+#if !defined(JPEG)
+#  error "stm32h7_jpeg.c requires hardware JPEG peripheral (e.g. STM32H743)"
+#endif
+
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/typed/backend/jpeg.h>
@@ -43,7 +53,6 @@
 #include <string.h>
 
 #include "stm32h7_res_helpers.h"
-#include <stm32h7_cmsis.h>
 
 #if !defined(USE_HAL_JPEG_REGISTER_CALLBACKS) || \
     (USE_HAL_JPEG_REGISTER_CALLBACKS != 1U)
@@ -55,9 +64,6 @@
 #define STM32H7_JPEG_FIFO_TLEN        UINT32_C(32)
 #define STM32H7_JPEG_MDMA_MAX_XFER    UINT32_C(65504) /* 2047 * 32 B <= 65536 */
 #define STM32H7_JPEG_EOF_WATCHDOG_NS  UINT64_C(50000000) /* 50 ms */
-
-/* Matches private JPEG_CONTEXT_ENDING_DMA in stm32h7xx_hal_jpeg.c:266. */
-#define STM32H7_HAL_JPEG_CTX_ENDING_DMA UINT32_C(0x00008000)
 
 #define STM32H7_JPEG_ALL_ITS \
   (JPEG_IT_IFT | JPEG_IT_IFNF | JPEG_IT_OFT | JPEG_IT_OFNE | \
@@ -92,15 +98,52 @@
    (uint32_t)OS_JPEG_CAP_SUBRECT_CLIP)
 
 /* Ping-pong slot ownership states */
-#define JPEG_SLOT_FREE  UINT8_C(0)
-#define JPEG_SLOT_HW    UINT8_C(1)
-#define JPEG_SLOT_READY UINT8_C(2)
+typedef enum jpeg_slot_state
+{
+  JPEG_SLOT_FREE  = 0u,
+  JPEG_SLOT_HW    = 1u,
+  JPEG_SLOT_READY = 2u
+} jpeg_slot_state;
 
 /* Virtual staged decode stream segments (with optional Annex K DHT) */
-#define JPEG_DEC_SEG_PRE_SOS  UINT8_C(0)
-#define JPEG_DEC_SEG_DHT      UINT8_C(1)
-#define JPEG_DEC_SEG_POST_SOS UINT8_C(2)
-#define JPEG_DEC_SEG_EOF      UINT8_C(3)
+typedef enum jpeg_dec_seg
+{
+  JPEG_DEC_SEG_PRE_SOS  = 0u,
+  JPEG_DEC_SEG_DHT      = 1u,
+  JPEG_DEC_SEG_POST_SOS = 2u,
+  JPEG_DEC_SEG_EOF      = 3u
+} jpeg_dec_seg;
+
+typedef struct jpeg_slot_ring
+{
+  uint8_t         *buf[2];
+  uint32_t         slot_cap;
+  uint32_t         ready_len[2];
+  jpeg_slot_state  state[2];
+  int8_t           active_slot;
+  bool             paused;
+} jpeg_slot_ring;
+
+typedef struct jpeg_out_queue
+{
+  uint8_t fifo[2];
+  uint8_t head;
+  uint8_t count;
+  bool    skip_post_inv[2];
+  bool    cpu_dirty[2];
+} jpeg_out_queue;
+
+typedef struct jpeg_dec_cursor
+{
+  const uint8_t *src;
+  size_t         src_len;
+  size_t         sos_offset;
+  uintptr_t      src_bus_addr;
+  size_t         pos;
+  jpeg_dec_seg   seg;
+  bool           zero_copy;
+  bool           inject_dht;
+} jpeg_dec_cursor;
 
 /* Standard ISO/IEC 10918-1 Annex K.3.3 DHT segment (420 bytes) for MJPEG */
 static const uint8_t k_annex_k_dht[420] =
@@ -189,20 +232,10 @@ typedef struct stm32h7_jpeg_state
   MDMA_HandleTypeDef                       hmdma_out;
   sem_t                                    event_sem;
 
-  /* Active job ping-pong slot bindings */
-  uint8_t                                 *in_buf[2];
-  uint8_t                                 *out_buf[2];
-  uint32_t                                 in_slot_cap;
-  uint32_t                                 out_slot_cap;
-  uint32_t                                 in_ready_len[2];
-  uint32_t                                 out_ready_len[2];
-
-  /* Decode input stream cursor */
-  const uint8_t                           *dec_src;
-  size_t                                   dec_src_len;
-  size_t                                   dec_sos_offset;
-  uintptr_t                                dec_src_bus_addr;
-  size_t                                   in_pos;
+  jpeg_slot_ring                           in;
+  jpeg_slot_ring                           out;
+  jpeg_out_queue                           outq;
+  jpeg_dec_cursor                          dec;
 
   /* Expected header geometry for InfoReadyCallback verification */
   os_result                                hw_err;
@@ -211,30 +244,16 @@ typedef struct stm32h7_jpeg_state
   uint16_t                                 exp_width;
   uint16_t                                 exp_height;
 
-  /* Slot state machine & WBWA D-Cache coherency flags */
-  int8_t                                   active_in_slot;
-  int8_t                                   active_out_slot;
-  uint8_t                                  in_slot_state[2];
-  uint8_t                                  out_slot_state[2];
-  uint8_t                                  out_fifo[2];
-  uint8_t                                  out_fifo_head;
-  uint8_t                                  out_fifo_count;
-  uint8_t                                  dec_seg;
-  bool                                     slot_skip_post_inv[2];
-  bool                                     slot_cpu_dirty[2];
-  bool                                     dec_zero_copy;
-  bool                                     dec_inject_dht;
+  /* Job & session lifecycle flags */
   bool                                     in_stream_eof;
   bool                                     in_eof_fed;
-  bool                                     in_paused;
-  bool                                     out_paused;
+  bool                                     in_jpeg_isr;
+  bool                                     in_resume_out;
   bool                                     ending_dma;
   bool                                     hw_done;
-  bool                                     is_decode;
   bool                                     clock_enabled;
   bool                                     mdma_in_claimed;
   bool                                     mdma_out_claimed;
-  bool                                     sem_init;
   bool                                     faulted;
 } stm32h7_jpeg_state;
 
@@ -242,6 +261,40 @@ _Static_assert(sizeof(stm32h7_jpeg_state) <= sizeof(stm32h7_jpeg_priv_storage),
                "stm32h7_jpeg_priv_storage too small for stm32h7_jpeg_state");
 _Static_assert(_Alignof(stm32h7_jpeg_state) <= _Alignof(stm32h7_jpeg_priv_storage),
                "stm32h7_jpeg_priv_storage alignment insufficient");
+
+typedef struct jpeg_job_ctx jpeg_job_ctx;
+
+typedef struct jpeg_job_ops
+{
+  os_result (*consume_out)(jpeg_job_ctx *ctx, const uint8_t *buf, uint32_t len);
+  bool      (*has_more_in)(const jpeg_job_ctx *ctx);
+  os_result (*fill_in)(jpeg_job_ctx *ctx, uint8_t slot,
+                       uint32_t *out_len, bool *out_eof);
+} jpeg_job_ops;
+
+struct jpeg_job_ctx
+{
+  const jpeg_job_ops *ops;
+};
+
+typedef struct jpeg_dec_job_ctx
+{
+  jpeg_job_ctx          base;
+  stm32h7_jpeg_state   *st;
+  os_jpeg_mcu_consumer *consumer;
+} jpeg_dec_job_ctx;
+
+typedef struct jpeg_enc_job_ctx
+{
+  jpeg_job_ctx                  base;
+  stm32h7_jpeg_state           *st;
+  const os_jpeg_encode_mcu_req *req;
+  os_jpeg_mcu_producer         *producer;
+  size_t                        total_written;
+  uint8_t                       pad_overflow[3];
+  uint8_t                       pad_overflow_len;
+  bool                          eof;
+} jpeg_enc_job_ctx;
 
 static inline os_result jpeg_drv_res(uint16_t code)
 {
@@ -251,16 +304,6 @@ static inline os_result jpeg_drv_res(uint16_t code)
 static inline os_result jpeg_drv_err(uint16_t code, os_jpeg_error_detail detail)
 {
   return (os_result){ code, OS_DOMAIN_JPEG, 0u, (uint32_t)detail };
-}
-
-static inline bool jpeg_addr_fits_u32(uintptr_t addr)
-{
-#if UINTPTR_MAX > UINT32_MAX
-  return addr <= (uintptr_t)UINT32_MAX;
-#else
-  (void)addr;
-  return true;
-#endif
 }
 
 static bool jpeg_map_chroma(os_jpeg_chroma chroma,
@@ -294,44 +337,114 @@ static bool jpeg_map_chroma(os_jpeg_chroma chroma,
     }
 }
 
-static void jpeg_config_mdma_handles(stm32h7_jpeg_state *st)
+static void jpeg_init_mdma_handle(MDMA_HandleTypeDef *hmdma,
+                                  uint8_t channel,
+                                  bool is_input)
 {
-  MDMA_HandleTypeDef *in  = &st->hmdma_in;
-  MDMA_HandleTypeDef *out = &st->hmdma_out;
+  memset(hmdma, 0, sizeof(*hmdma));
+  hmdma->Instance                      = stm32h7_mdma_channel_instance(channel);
+  hmdma->Init.TransferTriggerMode      = MDMA_BUFFER_TRANSFER;
+  hmdma->Init.Endianness               = MDMA_LITTLE_ENDIANNESS_PRESERVE;
+  hmdma->Init.DataAlignment            = MDMA_DATAALIGN_PACKENABLE;
+  hmdma->Init.BufferTransferLength     = STM32H7_JPEG_FIFO_TLEN;
+  hmdma->Init.SourceBlockAddressOffset = 0;
+  hmdma->Init.DestBlockAddressOffset   = 0;
 
-  memset(in, 0, sizeof(*in));
-  in->Instance                      = stm32h7_mdma_channel_instance(st->cfg->in_mdma_channel);
-  in->Init.Request                  = MDMA_REQUEST_JPEG_INFIFO_TH;
-  in->Init.TransferTriggerMode      = MDMA_BUFFER_TRANSFER;
-  in->Init.Priority                 = MDMA_PRIORITY_HIGH;
-  in->Init.Endianness               = MDMA_LITTLE_ENDIANNESS_PRESERVE;
-  in->Init.SourceInc                = MDMA_SRC_INC_BYTE;
-  in->Init.DestinationInc           = MDMA_DEST_INC_DISABLE;
-  in->Init.SourceDataSize           = MDMA_SRC_DATASIZE_BYTE;
-  in->Init.DestDataSize             = MDMA_DEST_DATASIZE_WORD;
-  in->Init.DataAlignment            = MDMA_DATAALIGN_PACKENABLE;
-  in->Init.BufferTransferLength     = STM32H7_JPEG_FIFO_TLEN;
-  in->Init.SourceBurst              = MDMA_SOURCE_BURST_16BEATS;
-  in->Init.DestBurst                = MDMA_DEST_BURST_8BEATS;
-  in->Init.SourceBlockAddressOffset = 0;
-  in->Init.DestBlockAddressOffset   = 0;
+  if (is_input)
+    {
+      hmdma->Init.Request        = MDMA_REQUEST_JPEG_INFIFO_TH;
+      hmdma->Init.Priority       = MDMA_PRIORITY_HIGH;
+      hmdma->Init.SourceInc      = MDMA_SRC_INC_BYTE;
+      hmdma->Init.DestinationInc = MDMA_DEST_INC_DISABLE;
+      hmdma->Init.SourceDataSize = MDMA_SRC_DATASIZE_BYTE;
+      hmdma->Init.DestDataSize   = MDMA_DEST_DATASIZE_WORD;
+      hmdma->Init.SourceBurst    = MDMA_SOURCE_BURST_16BEATS;
+      hmdma->Init.DestBurst      = MDMA_DEST_BURST_8BEATS;
+    }
+  else
+    {
+      hmdma->Init.Request        = MDMA_REQUEST_JPEG_OUTFIFO_TH;
+      hmdma->Init.Priority       = MDMA_PRIORITY_VERY_HIGH;
+      hmdma->Init.SourceInc      = MDMA_SRC_INC_DISABLE;
+      hmdma->Init.DestinationInc = MDMA_DEST_INC_BYTE;
+      hmdma->Init.SourceDataSize = MDMA_SRC_DATASIZE_WORD;
+      hmdma->Init.DestDataSize   = MDMA_DEST_DATASIZE_BYTE;
+      hmdma->Init.SourceBurst    = MDMA_SOURCE_BURST_8BEATS;
+      hmdma->Init.DestBurst      = MDMA_DEST_BURST_16BEATS;
+    }
+}
 
-  memset(out, 0, sizeof(*out));
-  out->Instance                      = stm32h7_mdma_channel_instance(st->cfg->out_mdma_channel);
-  out->Init.Request                  = MDMA_REQUEST_JPEG_OUTFIFO_TH;
-  out->Init.TransferTriggerMode      = MDMA_BUFFER_TRANSFER;
-  out->Init.Priority                 = MDMA_PRIORITY_VERY_HIGH;
-  out->Init.Endianness               = MDMA_LITTLE_ENDIANNESS_PRESERVE;
-  out->Init.SourceInc                = MDMA_SRC_INC_DISABLE;
-  out->Init.DestinationInc           = MDMA_DEST_INC_BYTE;
-  out->Init.SourceDataSize           = MDMA_SRC_DATASIZE_WORD;
-  out->Init.DestDataSize             = MDMA_DEST_DATASIZE_BYTE;
-  out->Init.DataAlignment            = MDMA_DATAALIGN_PACKENABLE;
-  out->Init.BufferTransferLength     = STM32H7_JPEG_FIFO_TLEN;
-  out->Init.SourceBurst              = MDMA_SOURCE_BURST_8BEATS;
-  out->Init.DestBurst                = MDMA_DEST_BURST_16BEATS;
-  out->Init.SourceBlockAddressOffset = 0;
-  out->Init.DestBlockAddressOffset   = 0;
+static HAL_StatusTypeDef jpeg_reset_mdma_if_not_ready(MDMA_HandleTypeDef *hmdma,
+                                                      bool disable_it)
+{
+  HAL_StatusTypeDef rc = HAL_OK;
+
+  if (HAL_MDMA_GetState(hmdma) != HAL_MDMA_STATE_READY)
+    {
+      if (disable_it)
+        {
+          __HAL_MDMA_DISABLE_IT(hmdma, STM32H7_MDMA_ALL_ITS);
+          __DSB();
+        }
+      rc = HAL_MDMA_Init(hmdma);
+      if (rc == HAL_OK)
+        {
+          __HAL_MDMA_CLEAR_FLAG(hmdma, STM32H7_MDMA_ALL_FLAGS);
+        }
+    }
+
+  return rc;
+}
+
+static void jpeg_clear_slot_tracking(stm32h7_jpeg_state *st)
+{
+  st->in.ready_len[0]  = 0u;
+  st->in.ready_len[1]  = 0u;
+  st->in.state[0]      = JPEG_SLOT_FREE;
+  st->in.state[1]      = JPEG_SLOT_FREE;
+  st->in.active_slot   = -1;
+  st->in.paused        = false;
+
+  st->out.ready_len[0] = 0u;
+  st->out.ready_len[1] = 0u;
+  st->out.state[0]     = JPEG_SLOT_FREE;
+  st->out.state[1]     = JPEG_SLOT_FREE;
+  st->out.active_slot  = -1;
+  st->out.paused       = false;
+
+  st->outq.head        = 0u;
+  st->outq.count       = 0u;
+
+  st->in_stream_eof    = false;
+  st->in_eof_fed       = false;
+  st->in_jpeg_isr      = false;
+  st->in_resume_out    = false;
+  st->ending_dma       = false;
+  st->hw_done          = false;
+  st->hw_err           = OS_RESULT_OK;
+}
+
+static void jpeg_release_session_resources(stm32h7_jpeg_state *st,
+                                           bool was_faulted)
+{
+  (void)HAL_JPEG_DeInit(&st->hjpeg);
+
+  if (st->mdma_out_claimed)
+    {
+      (void)HAL_MDMA_DeInit(&st->hmdma_out);
+      stm32h7_mdma_release(st->cfg->out_mdma_channel, was_faulted);
+      st->mdma_out_claimed = false;
+    }
+
+  if (st->mdma_in_claimed)
+    {
+      (void)HAL_MDMA_DeInit(&st->hmdma_in);
+      stm32h7_mdma_release(st->cfg->in_mdma_channel, was_faulted);
+      st->mdma_in_claimed = false;
+    }
+
+  st->clock_enabled = false;
+  os_device_clock_disable(st->dev);
 }
 
 static inline void jpeg_record_hw_err(stm32h7_jpeg_state *st, os_result err)
@@ -344,10 +457,22 @@ static inline void jpeg_record_hw_err(stm32h7_jpeg_state *st, os_result err)
 
 static inline void jpeg_wake(stm32h7_jpeg_state *st)
 {
-  if (st->sem_init)
+  (void)nxsem_post(&st->event_sem);
+}
+
+static inline os_result jpeg_check_session_ready(const stm32h7_jpeg_state *st)
+{
+  if (!st->clock_enabled)
     {
-      (void)nxsem_post(&st->event_sem);
+      return jpeg_drv_res(OS_UNAVAILABLE);
     }
+
+  if (st->faulted)
+    {
+      return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
+    }
+
+  return OS_RESULT_OK;
 }
 
 /* =========================================================================
@@ -361,6 +486,39 @@ static inline void jpeg_wake(stm32h7_jpeg_state *st)
  * =========================================================================
  */
 
+/* Evict speculative clean cache lines for an active output slot whose MDMA
+ * channel is no longer BUSY, before HAL_JPEG_IRQHandler can synchronously run
+ * JPEG_DMA_EndProcess -> JPEG_DMA_PollResidualData CPU writes. Guarded by
+ * !outq.skip_post_inv[k] so double-invalidation is impossible across ISR entry
+ * and mid-ISR HPDF -> EOCF callback transitions (G1-P2-5).
+ */
+static void jpeg_pre_inv_idle_out_slot(stm32h7_jpeg_state *st)
+{
+  int8_t k;
+
+  if (st->hmdma_out.State == HAL_MDMA_STATE_BUSY ||
+      st->out.active_slot < 0)
+    {
+      return;
+    }
+  k = st->out.active_slot;
+  if (!st->outq.skip_post_inv[k])
+    {
+      (void)os_dma_sync_range((uintptr_t)st->out.buf[k], st->out.slot_cap,
+                              OS_DMA_SYNC_INVALIDATE);
+      st->outq.skip_post_inv[k] = true;
+    }
+}
+
+static void jpeg_latch_eoc_and_pre_inv(stm32h7_jpeg_state *st)
+{
+  if (__HAL_JPEG_GET_FLAG(&st->hjpeg, JPEG_FLAG_EOCF) != 0UL)
+    {
+      st->ending_dma = true;
+    }
+  jpeg_pre_inv_idle_out_slot(st);
+}
+
 static void stm32h7_jpeg_mdma_out_pre_irq(MDMA_HandleTypeDef *hmdma)
 {
   stm32h7_jpeg_state *st =
@@ -368,18 +526,10 @@ static void stm32h7_jpeg_mdma_out_pre_irq(MDMA_HandleTypeDef *hmdma)
 
   if (hmdma->State == HAL_MDMA_STATE_ABORT &&
       __HAL_MDMA_GET_FLAG(hmdma, MDMA_FLAG_CTC) != 0u &&
-      st->active_out_slot >= 0)
+      st->out.active_slot >= 0)
     {
-      int8_t k = st->active_out_slot;
       st->ending_dma = true;
-      /* Evict any speculatively prefetched clean lines before HAL
-       * JPEG_MDMAOutAbortCallback -> JPEG_DMA_PollResidualData performs CPU
-       * writes into out_buf[k].
-       */
-      (void)os_dma_sync_range((uintptr_t)st->out_buf[k],
-                              st->out_slot_cap,
-                              OS_DMA_SYNC_INVALIDATE);
-      st->slot_skip_post_inv[k] = true;
+      jpeg_pre_inv_idle_out_slot(st);
     }
 }
 
@@ -393,26 +543,11 @@ static void stm32h7_jpeg_isr(os_irq_listener *listener)
       return;
     }
 
-  if (__HAL_JPEG_GET_FLAG(&st->hjpeg, JPEG_FLAG_EOCF) != 0UL)
-    {
-      st->ending_dma = true;
-      if (st->hmdma_out.State != HAL_MDMA_STATE_BUSY &&
-          st->active_out_slot >= 0)
-        {
-          int8_t k = st->active_out_slot;
-          /* MDMA Out already stopped before EOCF: HAL_JPEG_IRQHandler will
-           * enter JPEG_DMA_EndProcess -> JPEG_DMA_PollResidualData synchronously.
-           */
-          (void)os_dma_sync_range((uintptr_t)st->out_buf[k],
-                                  st->out_slot_cap,
-                                  OS_DMA_SYNC_INVALIDATE);
-          st->slot_skip_post_inv[k] = true;
-        }
-    }
-
+  jpeg_latch_eoc_and_pre_inv(st);
+  st->in_jpeg_isr = true;
   HAL_JPEG_IRQHandler(&st->hjpeg);
-  /* ARM AN321 §4.2: ensure posted CFR/CR writes complete before IRQ exit. */
-  __DSB();
+  st->in_jpeg_isr = false;
+  /* Trailing AN321 __DSB() is centralized in stm32h7_irq_trampoline(). */
 }
 
 static void stm32h7_jpeg_on_info_ready(JPEG_HandleTypeDef *hjpeg,
@@ -430,6 +565,8 @@ static void stm32h7_jpeg_on_info_ready(JPEG_HandleTypeDef *hjpeg,
       jpeg_record_hw_err(st, jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_HW_ERROR));
       jpeg_wake(st);
     }
+
+  jpeg_latch_eoc_and_pre_inv(st);
 }
 
 static void stm32h7_jpeg_on_get_data(JPEG_HandleTypeDef *hjpeg,
@@ -440,9 +577,9 @@ static void stm32h7_jpeg_on_get_data(JPEG_HandleTypeDef *hjpeg,
 
   (void)nb_consumed;
 
-  if (st->is_decode && st->dec_zero_copy)
+  if (st->dec.zero_copy)
     {
-      size_t rem = st->dec_src_len - st->in_pos;
+      size_t rem = st->dec.src_len - st->dec.pos;
 
       if (rem >= STM32H7_JPEG_FIFO_TLEN)
         {
@@ -451,9 +588,9 @@ static void stm32h7_jpeg_on_get_data(JPEG_HandleTypeDef *hjpeg,
                              : (uint32_t)(rem & ~((size_t)31u));
           HAL_JPEG_ConfigInputBuffer(
               hjpeg,
-              (uint8_t *)(uintptr_t)(st->dec_src_bus_addr + st->in_pos),
+              (uint8_t *)(uintptr_t)(st->dec.src_bus_addr + st->dec.pos),
               chunk);
-          st->in_pos += chunk;
+          st->dec.pos += chunk;
         }
       else if (rem > 0u)
         {
@@ -462,7 +599,7 @@ static void stm32h7_jpeg_on_get_data(JPEG_HandleTypeDef *hjpeg,
            */
           HAL_JPEG_ConfigInputBuffer(hjpeg, st->cfg->bs_buf0,
                                      STM32H7_JPEG_FIFO_TLEN);
-          st->in_pos = st->dec_src_len;
+          st->dec.pos = st->dec.src_len;
         }
       else
         {
@@ -474,20 +611,20 @@ static void stm32h7_jpeg_on_get_data(JPEG_HandleTypeDef *hjpeg,
     }
 
   /* Staged decode or encode ping-pong input */
-  if (st->active_in_slot >= 0)
+  if (st->in.active_slot >= 0)
     {
-      int8_t finished = st->active_in_slot;
+      int8_t finished = st->in.active_slot;
       int8_t next = (int8_t)(1 - finished);
 
-      st->in_slot_state[finished] = JPEG_SLOT_FREE;
-      st->active_in_slot = -1;
+      st->in.state[finished] = JPEG_SLOT_FREE;
+      st->in.active_slot     = -1;
 
-      if (st->in_slot_state[next] == JPEG_SLOT_READY)
+      if (st->in.state[next] == JPEG_SLOT_READY)
         {
-          st->in_slot_state[next] = JPEG_SLOT_HW;
-          st->active_in_slot = next;
-          HAL_JPEG_ConfigInputBuffer(hjpeg, st->in_buf[next],
-                                     st->in_ready_len[next]);
+          st->in.state[next] = JPEG_SLOT_HW;
+          st->in.active_slot = next;
+          HAL_JPEG_ConfigInputBuffer(hjpeg, st->in.buf[next],
+                                     st->in.ready_len[next]);
           jpeg_wake(st);
           return;
         }
@@ -501,7 +638,7 @@ static void stm32h7_jpeg_on_get_data(JPEG_HandleTypeDef *hjpeg,
       return;
     }
 
-  st->in_paused = true;
+  st->in.paused = true;
   HAL_JPEG_ConfigInputBuffer(hjpeg, NULL, 0u);
   (void)HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_INPUT);
   jpeg_wake(st);
@@ -516,7 +653,6 @@ static void stm32h7_jpeg_on_data_ready(JPEG_HandleTypeDef *hjpeg,
   int8_t k;
   int8_t next;
   uint8_t tail_idx;
-  bool ending;
 
   /* Guard paused JPEG_DMA_EndProcess zero-length callback (A2-P0-1):
    * return immediately without disturbing PAUSE_OUTPUT so residual FIFO
@@ -527,11 +663,11 @@ static void stm32h7_jpeg_on_data_ready(JPEG_HandleTypeDef *hjpeg,
       return;
     }
 
-  if (p_data_out == st->out_buf[0])
+  if (p_data_out == st->out.buf[0])
     {
       k = 0;
     }
-  else if (p_data_out == st->out_buf[1])
+  else if (p_data_out == st->out.buf[1])
     {
       k = 1;
     }
@@ -542,43 +678,47 @@ static void stm32h7_jpeg_on_data_ready(JPEG_HandleTypeDef *hjpeg,
       return;
     }
 
-  ending = st->ending_dma ||
-           ((hjpeg->Context & STM32H7_HAL_JPEG_CTX_ENDING_DMA) != 0UL);
-  if (ending)
+  if (st->in_jpeg_isr || st->in_resume_out ||
+      __HAL_JPEG_GET_FLAG(&st->hjpeg, JPEG_FLAG_EOCF) != 0UL)
     {
-      /* Covers all 4 JPEG_DMA_PollResidualData CPU-write paths (A2-P0-2). */
-      st->slot_skip_post_inv[k] = true;
-      st->slot_cpu_dirty[k]     = true;
+      st->ending_dma = true;
     }
 
-  if (st->out_fifo_count >= 2u)
+  if (st->ending_dma)
+    {
+      /* Covers all 4 JPEG_DMA_PollResidualData CPU-write paths (A2-P0-2). */
+      st->outq.skip_post_inv[k] = true;
+      st->outq.cpu_dirty[k]     = true;
+    }
+
+  if (st->outq.count >= 2u)
     {
       jpeg_record_hw_err(st, jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR));
       jpeg_wake(st);
       return;
     }
 
-  tail_idx = (uint8_t)((st->out_fifo_head + st->out_fifo_count) & 1u);
-  st->out_fifo[tail_idx] = (uint8_t)k;
-  st->out_fifo_count++;
-  st->out_ready_len[k]   = out_len;
-  st->out_slot_state[k]  = JPEG_SLOT_READY;
+  tail_idx = (uint8_t)((st->outq.head + st->outq.count) & 1u);
+  st->outq.fifo[tail_idx] = (uint8_t)k;
+  st->outq.count++;
+  st->out.ready_len[k] = out_len;
+  st->out.state[k]     = JPEG_SLOT_READY;
 
   next = (int8_t)(1 - k);
-  if (st->out_slot_state[next] == JPEG_SLOT_FREE)
+  if (st->out.state[next] == JPEG_SLOT_FREE)
     {
       /* Slot `next` was already pre-cleaned/invalidated in thread context
        * before being returned to JPEG_SLOT_FREE: zero D-Cache work in ISR!
        */
-      st->out_slot_state[next] = JPEG_SLOT_HW;
-      st->active_out_slot      = next;
-      HAL_JPEG_ConfigOutputBuffer(hjpeg, st->out_buf[next], st->out_slot_cap);
+      st->out.state[next] = JPEG_SLOT_HW;
+      st->out.active_slot = next;
+      HAL_JPEG_ConfigOutputBuffer(hjpeg, st->out.buf[next], st->out.slot_cap);
     }
   else
     {
       /* Pause-and-clear invariant (A2-P0-1) */
-      st->active_out_slot = -1;
-      st->out_paused      = true;
+      st->out.active_slot = -1;
+      st->out.paused      = true;
       HAL_JPEG_ConfigOutputBuffer(hjpeg, NULL, 0u);
       (void)HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
     }
@@ -591,9 +731,10 @@ static void stm32h7_jpeg_on_cplt(JPEG_HandleTypeDef *hjpeg)
   stm32h7_jpeg_state *st =
       OS_CONTAINER_OF(hjpeg, stm32h7_jpeg_state, hjpeg);
 
+  st->ending_dma      = true;
   st->hw_done         = true;
-  st->active_out_slot = -1;
-  st->active_in_slot  = -1;
+  st->out.active_slot = -1;
+  st->in.active_slot  = -1;
   jpeg_wake(st);
 }
 
@@ -608,8 +749,8 @@ static void stm32h7_jpeg_on_error(JPEG_HandleTypeDef *hjpeg)
         : OS_JPEG_ERR_HW_ERROR;
 
   jpeg_record_hw_err(st, jpeg_drv_err(OS_IO_ERROR, detail));
-  st->active_out_slot = -1;
-  st->active_in_slot  = -1;
+  st->out.active_slot = -1;
+  st->in.active_slot  = -1;
   jpeg_wake(st);
 }
 
@@ -636,26 +777,26 @@ static bool jpeg_register_all_callbacks(JPEG_HandleTypeDef *hjpeg)
 
 static void jpeg_prepare_out_slot_thread(stm32h7_jpeg_state *st, uint8_t k)
 {
-  if (st->out_buf[k] == NULL || st->out_slot_cap == 0u)
+  if (st->out.buf[k] == NULL || st->out.slot_cap == 0u)
     {
       return;
     }
 
-  if (st->slot_cpu_dirty[k])
+  if (st->outq.cpu_dirty[k])
     {
-      (void)os_dma_sync_range((uintptr_t)st->out_buf[k],
-                              st->out_slot_cap,
+      (void)os_dma_sync_range((uintptr_t)st->out.buf[k],
+                              st->out.slot_cap,
                               OS_DMA_SYNC_CLEAN_INVALIDATE);
-      st->slot_cpu_dirty[k] = false;
+      st->outq.cpu_dirty[k] = false;
     }
   else
     {
-      (void)os_dma_sync_range((uintptr_t)st->out_buf[k],
-                              st->out_slot_cap,
+      (void)os_dma_sync_range((uintptr_t)st->out.buf[k],
+                              st->out.slot_cap,
                               OS_DMA_SYNC_INVALIDATE);
     }
 
-  st->slot_skip_post_inv[k] = false;
+  st->outq.skip_post_inv[k] = false;
 }
 
 static void jpeg_clean_dirty_out_slots(stm32h7_jpeg_state *st)
@@ -664,15 +805,15 @@ static void jpeg_clean_dirty_out_slots(stm32h7_jpeg_state *st)
 
   for (k = 0u; k < 2u; k++)
     {
-      if (st->slot_cpu_dirty[k] && st->out_buf[k] != NULL &&
-          st->out_slot_cap > 0u)
+      if (st->outq.cpu_dirty[k] && st->out.buf[k] != NULL &&
+          st->out.slot_cap > 0u)
         {
-          (void)os_dma_sync_range((uintptr_t)st->out_buf[k],
-                                  st->out_slot_cap,
+          (void)os_dma_sync_range((uintptr_t)st->out.buf[k],
+                                  st->out.slot_cap,
                                   OS_DMA_SYNC_CLEAN_INVALIDATE);
-          st->slot_cpu_dirty[k] = false;
+          st->outq.cpu_dirty[k] = false;
         }
-      st->slot_skip_post_inv[k] = false;
+      st->outq.skip_post_inv[k] = false;
     }
 }
 
@@ -686,88 +827,116 @@ static void jpeg_release_out_slot_thread(stm32h7_jpeg_state *st, uint8_t k)
   jpeg_prepare_out_slot_thread(st, k);
 
   flags = up_irq_save();
-  st->out_slot_state[k] = JPEG_SLOT_FREE;
-  if (st->out_paused && !st->hw_done && st->hw_err.code == OS_OK &&
+  st->out.state[k] = JPEG_SLOT_FREE;
+  if (st->out.paused && !st->hw_done && st->hw_err.code == OS_OK &&
       !os_jpeg_backend_is_cancelled(&st->backend))
     {
-      st->out_paused        = false;
-      st->out_slot_state[k] = JPEG_SLOT_HW;
-      st->active_out_slot   = (int8_t)k;
-      HAL_JPEG_ConfigOutputBuffer(&st->hjpeg, st->out_buf[k], st->out_slot_cap);
-      if (HAL_JPEG_Resume(&st->hjpeg, JPEG_PAUSE_RESUME_OUTPUT) != HAL_OK)
+      HAL_StatusTypeDef hal_rc;
+
+      st->out.paused      = false;
+      st->out.state[k]    = JPEG_SLOT_HW;
+      st->out.active_slot = (int8_t)k;
+      HAL_JPEG_ConfigOutputBuffer(&st->hjpeg, st->out.buf[k], st->out.slot_cap);
+      st->in_resume_out = true;
+      hal_rc = HAL_JPEG_Resume(&st->hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
+      st->in_resume_out = false;
+      if (hal_rc != HAL_OK)
         {
           jpeg_record_hw_err(st, jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR));
-          st->active_out_slot = -1;
+          st->out.active_slot = -1;
         }
     }
   up_irq_restore(flags);
 }
 
-/* Fill staged decode input buffer from virtual stream (src[0..sos_offset) ||
+static void jpeg_dec_current_seg(const jpeg_dec_cursor *dec,
+                                 const uint8_t **out_ptr,
+                                 size_t *out_len)
+{
+  if (dec->seg == JPEG_DEC_SEG_PRE_SOS)
+    {
+      *out_ptr = dec->src;
+      *out_len = dec->inject_dht ? dec->sos_offset : dec->src_len;
+    }
+  else if (dec->seg == JPEG_DEC_SEG_DHT)
+    {
+      *out_ptr = k_annex_k_dht;
+      *out_len = sizeof(k_annex_k_dht);
+    }
+  else
+    {
+      *out_ptr = dec->src + dec->sos_offset;
+      *out_len = dec->src_len - dec->sos_offset;
+    }
+}
+
+static void jpeg_dec_advance_empty_segs(jpeg_dec_cursor *dec)
+{
+  while (dec->seg != JPEG_DEC_SEG_EOF)
+    {
+      const uint8_t *seg_ptr = NULL;
+      size_t seg_len = 0u;
+
+      jpeg_dec_current_seg(dec, &seg_ptr, &seg_len);
+      if (dec->pos < seg_len)
+        {
+          break;
+        }
+
+      dec->pos = 0u;
+      if (dec->seg == JPEG_DEC_SEG_PRE_SOS)
+        {
+          dec->seg = dec->inject_dht ? JPEG_DEC_SEG_DHT : JPEG_DEC_SEG_EOF;
+        }
+      else if (dec->seg == JPEG_DEC_SEG_DHT)
+        {
+          dec->seg = JPEG_DEC_SEG_POST_SOS;
+        }
+      else
+        {
+          dec->seg = JPEG_DEC_SEG_EOF;
+        }
+    }
+}
+
+/* Fill staged decode input slot k from virtual stream (src[0..sos_offset) ||
  * optional 420 B Annex K DHT || src[sos_offset..src_len)), zero-padding the
  * final chunk to a multiple of 32 B so MDMA In never truncates < 32 B.
+ * NEVER mutates st->in_stream_eof unlocked (JPEG-P0-1); returns EOF via out_eof.
  */
 static uint32_t jpeg_fill_staged_decode_input(stm32h7_jpeg_state *st,
-                                              uint8_t *dst,
-                                              uint32_t cap)
+                                              uint8_t k,
+                                              bool *out_eof)
 {
+  uint8_t *dst = st->in.buf[k];
+  uint32_t cap = st->in.slot_cap;
   uint32_t written = 0u;
 
-  while (written < cap && st->dec_seg != JPEG_DEC_SEG_EOF)
+  while (written < cap)
     {
       const uint8_t *seg_ptr = NULL;
       size_t seg_len = 0u;
       size_t avail;
       uint32_t take;
 
-      if (st->dec_seg == JPEG_DEC_SEG_PRE_SOS)
+      jpeg_dec_advance_empty_segs(&st->dec);
+      if (st->dec.seg == JPEG_DEC_SEG_EOF)
         {
-          seg_ptr = st->dec_src;
-          seg_len = st->dec_inject_dht ? st->dec_sos_offset : st->dec_src_len;
-        }
-      else if (st->dec_seg == JPEG_DEC_SEG_DHT)
-        {
-          seg_ptr = k_annex_k_dht;
-          seg_len = sizeof(k_annex_k_dht);
-        }
-      else /* JPEG_DEC_SEG_POST_SOS */
-        {
-          seg_ptr = st->dec_src + st->dec_sos_offset;
-          seg_len = st->dec_src_len - st->dec_sos_offset;
+          break;
         }
 
-      if (st->in_pos >= seg_len)
-        {
-          st->in_pos = 0u;
-          if (st->dec_seg == JPEG_DEC_SEG_PRE_SOS)
-            {
-              st->dec_seg = st->dec_inject_dht ? JPEG_DEC_SEG_DHT
-                                               : JPEG_DEC_SEG_EOF;
-            }
-          else if (st->dec_seg == JPEG_DEC_SEG_DHT)
-            {
-              st->dec_seg = JPEG_DEC_SEG_POST_SOS;
-            }
-          else
-            {
-              st->dec_seg = JPEG_DEC_SEG_EOF;
-            }
-          continue;
-        }
-
-      avail = seg_len - st->in_pos;
+      jpeg_dec_current_seg(&st->dec, &seg_ptr, &seg_len);
+      avail = seg_len - st->dec.pos;
       take  = (avail < (size_t)(cap - written))
                 ? (uint32_t)avail
                 : (cap - written);
-      memcpy(dst + written, seg_ptr + st->in_pos, take);
-      st->in_pos += take;
-      written    += take;
+      memcpy(dst + written, seg_ptr + st->dec.pos, take);
+      st->dec.pos += take;
+      written     += take;
     }
 
-  if (st->dec_seg == JPEG_DEC_SEG_EOF)
-    {
-      st->in_stream_eof = true;
-    }
+  jpeg_dec_advance_empty_segs(&st->dec);
+  *out_eof = (st->dec.seg == JPEG_DEC_SEG_EOF);
 
   if (written > 0u && (written & 31u) != 0u)
     {
@@ -779,48 +948,61 @@ static uint32_t jpeg_fill_staged_decode_input(stm32h7_jpeg_state *st,
   return written;
 }
 
-static void jpeg_submit_in_slot_thread(stm32h7_jpeg_state *st,
-                                       uint8_t k,
-                                       uint32_t len)
+/* Clean slot k with IRQs enabled, then atomically publish slot state and
+ * optional in_stream_eof inside up_irq_save() (JPEG-P0-1 / G1-P1-7 / R2-P2-4).
+ * Never transitions len == 0u into JPEG_SLOT_READY.
+ */
+static os_result jpeg_submit_in_slot_thread(stm32h7_jpeg_state *st,
+                                            uint8_t k,
+                                            uint32_t len,
+                                            bool reached_eof)
 {
   irqstate_t flags;
 
   if (len > 0u)
     {
-      (void)os_dma_sync_range((uintptr_t)st->in_buf[k], len, OS_DMA_SYNC_CLEAN);
+      os_result sres = os_dma_sync_range((uintptr_t)st->in.buf[k],
+                                         len, OS_DMA_SYNC_CLEAN);
+      if (sres.code != OS_OK)
+        {
+          return sres;
+        }
     }
 
   flags = up_irq_save();
-  if (len == 0u)
+  if (reached_eof)
     {
-      if (st->in_paused && !st->hw_done && st->hw_err.code == OS_OK)
-        {
-          st->in_paused  = false;
-          st->in_eof_fed = true;
-        }
-      up_irq_restore(flags);
-      return;
+      st->in_stream_eof = true;
     }
 
-  if (st->in_paused && !st->hw_done && st->hw_err.code == OS_OK &&
+  if (st->in.paused && len > 0u && !st->hw_done &&
+      st->hw_err.code == OS_OK &&
       !os_jpeg_backend_is_cancelled(&st->backend))
     {
-      st->in_paused        = false;
-      st->in_slot_state[k] = JPEG_SLOT_HW;
-      st->active_in_slot   = (int8_t)k;
-      HAL_JPEG_ConfigInputBuffer(&st->hjpeg, st->in_buf[k], len);
+      st->in.paused      = false;
+      st->in.state[k]    = JPEG_SLOT_HW;
+      st->in.active_slot = (int8_t)k;
+      HAL_JPEG_ConfigInputBuffer(&st->hjpeg, st->in.buf[k], len);
       if (HAL_JPEG_Resume(&st->hjpeg, JPEG_PAUSE_RESUME_INPUT) != HAL_OK)
         {
           jpeg_record_hw_err(st, jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR));
-          st->active_in_slot = -1;
+          st->in.active_slot = -1;
         }
     }
-  else
+  else if (len > 0u)
     {
-      st->in_ready_len[k]  = len;
-      st->in_slot_state[k] = JPEG_SLOT_READY;
+      st->in.ready_len[k] = len;
+      st->in.state[k]     = JPEG_SLOT_READY;
     }
+  else if (reached_eof && st->in.paused && !st->hw_done &&
+           st->hw_err.code == OS_OK)
+    {
+      st->in.paused  = false;
+      st->in_eof_fed = true;
+    }
+
   up_irq_restore(flags);
+  return OS_RESULT_OK;
 }
 
 static bool jpeg_pop_ready_out_slot(stm32h7_jpeg_state *st,
@@ -832,44 +1014,28 @@ static bool jpeg_pop_ready_out_slot(stm32h7_jpeg_state *st,
   uint8_t k;
 
   flags = up_irq_save();
-  if (st->out_fifo_count == 0u)
+  if (st->outq.count == 0u)
     {
       up_irq_restore(flags);
       return false;
     }
 
-  k = st->out_fifo[st->out_fifo_head];
-  st->out_fifo_head = (uint8_t)((st->out_fifo_head + 1u) & 1u);
-  st->out_fifo_count--;
+  k = st->outq.fifo[st->outq.head];
+  st->outq.head = (uint8_t)((st->outq.head + 1u) & 1u);
+  st->outq.count--;
   *out_slot     = k;
-  *out_len      = st->out_ready_len[k];
-  *out_skip_inv = st->slot_skip_post_inv[k];
+  *out_len      = st->out.ready_len[k];
+  *out_skip_inv = st->outq.skip_post_inv[k];
   up_irq_restore(flags);
   return true;
 }
 
 static os_result jpeg_quiesce_mdma_post_cplt(stm32h7_jpeg_state *st)
 {
-  if (HAL_MDMA_GetState(&st->hmdma_in) != HAL_MDMA_STATE_READY)
+  if (jpeg_reset_mdma_if_not_ready(&st->hmdma_in, true) != HAL_OK ||
+      jpeg_reset_mdma_if_not_ready(&st->hmdma_out, true) != HAL_OK)
     {
-      __HAL_MDMA_DISABLE_IT(&st->hmdma_in, STM32H7_MDMA_ALL_ITS);
-      __DSB();
-      if (HAL_MDMA_Init(&st->hmdma_in) != HAL_OK)
-        {
-          return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
-        }
-      __HAL_MDMA_CLEAR_FLAG(&st->hmdma_in, STM32H7_MDMA_ALL_FLAGS);
-    }
-
-  if (HAL_MDMA_GetState(&st->hmdma_out) != HAL_MDMA_STATE_READY)
-    {
-      __HAL_MDMA_DISABLE_IT(&st->hmdma_out, STM32H7_MDMA_ALL_ITS);
-      __DSB();
-      if (HAL_MDMA_Init(&st->hmdma_out) != HAL_OK)
-        {
-          return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
-        }
-      __HAL_MDMA_CLEAR_FLAG(&st->hmdma_out, STM32H7_MDMA_ALL_FLAGS);
+      return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
     }
 
   return OS_RESULT_OK;
@@ -1019,10 +1185,9 @@ static os_result jpeg_wait_event(stm32h7_jpeg_state *st,
 
   if (wres.code == OS_TIMEOUT)
     {
-      /* Re-check if ISR completed or queued data right at timeout edge. */
       bool has_work;
       flags    = up_irq_save();
-      has_work = (st->out_fifo_count > 0u || st->hw_done ||
+      has_work = (st->outq.count > 0u || st->hw_done ||
                   st->hw_err.code != OS_OK);
       up_irq_restore(flags);
       if (has_work)
@@ -1047,42 +1212,17 @@ static os_result jpeg_wait_event(stm32h7_jpeg_state *st,
 
 static void jpeg_reset_job_state(stm32h7_jpeg_state *st, bool is_decode)
 {
-  st->in_buf[0]       = is_decode ? st->cfg->bs_buf0 : st->cfg->mcu_buf0;
-  st->in_buf[1]       = is_decode ? st->cfg->bs_buf1 : st->cfg->mcu_buf1;
-  st->out_buf[0]      = is_decode ? st->cfg->mcu_buf0 : st->cfg->bs_buf0;
-  st->out_buf[1]      = is_decode ? st->cfg->mcu_buf1 : st->cfg->bs_buf1;
-  st->in_slot_cap     = is_decode ? st->cfg->bs_buf_bytes : st->cfg->mcu_buf_bytes;
-  st->out_slot_cap    = is_decode ? st->cfg->mcu_buf_bytes : st->cfg->bs_buf_bytes;
-  st->in_ready_len[0] = 0u;
-  st->in_ready_len[1] = 0u;
-  st->out_ready_len[0] = 0u;
-  st->out_ready_len[1] = 0u;
+  st->in.buf[0]    = is_decode ? st->cfg->bs_buf0 : st->cfg->mcu_buf0;
+  st->in.buf[1]    = is_decode ? st->cfg->bs_buf1 : st->cfg->mcu_buf1;
+  st->out.buf[0]   = is_decode ? st->cfg->mcu_buf0 : st->cfg->bs_buf0;
+  st->out.buf[1]   = is_decode ? st->cfg->mcu_buf1 : st->cfg->bs_buf1;
+  st->in.slot_cap  = is_decode ? st->cfg->bs_buf_bytes : st->cfg->mcu_buf_bytes;
+  st->out.slot_cap = is_decode ? st->cfg->mcu_buf_bytes : st->cfg->bs_buf_bytes;
 
-  st->dec_src          = NULL;
-  st->dec_src_len      = 0u;
-  st->dec_sos_offset   = 0u;
-  st->dec_src_bus_addr = 0u;
-  st->in_pos           = 0u;
+  memset(&st->dec, 0, sizeof(st->dec));
+  st->dec.seg = JPEG_DEC_SEG_PRE_SOS;
 
-  st->hw_err           = OS_RESULT_OK;
-  st->active_in_slot   = -1;
-  st->active_out_slot  = -1;
-  st->in_slot_state[0] = JPEG_SLOT_FREE;
-  st->in_slot_state[1] = JPEG_SLOT_FREE;
-  st->out_slot_state[0] = JPEG_SLOT_FREE;
-  st->out_slot_state[1] = JPEG_SLOT_FREE;
-  st->out_fifo_head    = 0u;
-  st->out_fifo_count   = 0u;
-  st->dec_seg          = JPEG_DEC_SEG_PRE_SOS;
-  st->dec_zero_copy    = false;
-  st->dec_inject_dht   = false;
-  st->in_stream_eof    = false;
-  st->in_eof_fed       = false;
-  st->in_paused        = false;
-  st->out_paused       = false;
-  st->ending_dma       = false;
-  st->hw_done          = false;
-  st->is_decode        = is_decode;
+  jpeg_clear_slot_tracking(st);
 
   /* Pre-clean/invalidate both output slots in thread context before MDMA! */
   jpeg_prepare_out_slot_thread(st, 0u);
@@ -1090,6 +1230,197 @@ static void jpeg_reset_job_state(stm32h7_jpeg_state *st, bool is_decode)
 
   os_typed_sem_drain(&st->event_sem);
 }
+
+static os_result jpeg_run_job_loop(stm32h7_jpeg_state *st,
+                                   jpeg_job_ctx *ctx,
+                                   os_deadline deadline,
+                                   os_jpeg_error_detail eof_err_detail)
+{
+  bool eof_timer_armed = false;
+  uint64_t eof_dl_ns = 0u;
+
+  for (;;)
+    {
+      bool did_work = false;
+      uint8_t out_slot = 0u;
+      uint32_t out_len = 0u;
+      bool skip_inv = false;
+      os_result hw_err;
+      bool done;
+      bool out_empty;
+      irqstate_t flags;
+
+      /* 1. Drain any ready output slots */
+      while (jpeg_pop_ready_out_slot(st, &out_slot, &out_len, &skip_inv))
+        {
+          os_result cres;
+
+          did_work = true;
+          if (!skip_inv)
+            {
+              cres = os_dma_sync_range((uintptr_t)st->out.buf[out_slot],
+                                       st->out.slot_cap,
+                                       OS_DMA_SYNC_INVALIDATE);
+              if (cres.code != OS_OK)
+                {
+                  jpeg_release_out_slot_thread(st, out_slot);
+                  return cres;
+                }
+            }
+
+          cres = ctx->ops->consume_out(ctx, st->out.buf[out_slot], out_len);
+          jpeg_release_out_slot_thread(st, out_slot);
+          if (cres.code != OS_OK)
+            {
+              return cres;
+            }
+        }
+
+      /* 2. Check cancellation and asynchronous HW/DMA errors */
+      if (os_jpeg_backend_is_cancelled(&st->backend))
+        {
+          return jpeg_drv_res(OS_CANCELLED);
+        }
+
+      flags     = up_irq_save();
+      hw_err    = st->hw_err;
+      done      = st->hw_done;
+      out_empty = (st->outq.count == 0u);
+      up_irq_restore(flags);
+
+      if (hw_err.code != OS_OK)
+        {
+          return hw_err;
+        }
+      if (done && out_empty)
+        {
+          break;
+        }
+
+      /* 3. Refill any free ping-pong input slot in thread context */
+      if (ctx->ops->has_more_in(ctx))
+        {
+          uint8_t k;
+          for (k = 0u; k < 2u && ctx->ops->has_more_in(ctx); k++)
+            {
+              bool is_free;
+
+              flags   = up_irq_save();
+              is_free = (st->in.state[k] == JPEG_SLOT_FREE);
+              up_irq_restore(flags);
+
+              if (is_free)
+                {
+                  uint32_t filled = 0u;
+                  bool reached_eof = false;
+
+                  OS_TRY(ctx->ops->fill_in(ctx, k, &filled, &reached_eof));
+                  OS_TRY(jpeg_submit_in_slot_thread(st, k, filled, reached_eof));
+                  did_work = true;
+                }
+            }
+        }
+
+      if (did_work)
+        {
+          continue;
+        }
+
+      /* 4. Sleep until ISR posts event_sem, cancellation, or deadline/watchdog */
+      OS_TRY(jpeg_wait_event(st, deadline, &eof_timer_armed, &eof_dl_ns,
+                             eof_err_detail));
+    }
+
+  jpeg_clean_dirty_out_slots(st);
+  return jpeg_quiesce_mdma_post_cplt(st);
+}
+
+/* =========================================================================
+ * Decode / Encode Job Adapters
+ * =========================================================================
+ */
+
+static os_result jpeg_dec_consume_out(jpeg_job_ctx *base,
+                                      const uint8_t *buf,
+                                      uint32_t len)
+{
+  jpeg_dec_job_ctx *ctx = OS_CONTAINER_OF(base, jpeg_dec_job_ctx, base);
+  return ctx->consumer->on_mcu_chunk(ctx->consumer, buf, len);
+}
+
+static bool jpeg_dec_has_more_in(const jpeg_job_ctx *base)
+{
+  const jpeg_dec_job_ctx *ctx = OS_CONTAINER_OF(base, jpeg_dec_job_ctx, base);
+  return !ctx->st->dec.zero_copy && ctx->st->dec.seg != JPEG_DEC_SEG_EOF;
+}
+
+static os_result jpeg_dec_fill_in(jpeg_job_ctx *base,
+                                  uint8_t slot,
+                                  uint32_t *out_len,
+                                  bool *out_eof)
+{
+  jpeg_dec_job_ctx *ctx = OS_CONTAINER_OF(base, jpeg_dec_job_ctx, base);
+  *out_len = jpeg_fill_staged_decode_input(ctx->st, slot, out_eof);
+  return OS_RESULT_OK;
+}
+
+static const jpeg_job_ops g_jpeg_dec_job_ops =
+{
+  .consume_out = jpeg_dec_consume_out,
+  .has_more_in = jpeg_dec_has_more_in,
+  .fill_in     = jpeg_dec_fill_in
+};
+
+static os_result jpeg_enc_consume_out(jpeg_job_ctx *base,
+                                      const uint8_t *buf,
+                                      uint32_t len)
+{
+  jpeg_enc_job_ctx *ctx = OS_CONTAINER_OF(base, jpeg_enc_job_ctx, base);
+  return jpeg_encode_append_chunk(ctx->req->dst, ctx->req->dst_cap,
+                                  &ctx->total_written,
+                                  ctx->pad_overflow, &ctx->pad_overflow_len,
+                                  buf, len);
+}
+
+static bool jpeg_enc_has_more_in(const jpeg_job_ctx *base)
+{
+  const jpeg_enc_job_ctx *ctx = OS_CONTAINER_OF(base, jpeg_enc_job_ctx, base);
+  return !ctx->eof;
+}
+
+static os_result jpeg_enc_fill_in(jpeg_job_ctx *base,
+                                  uint8_t slot,
+                                  uint32_t *out_len,
+                                  bool *out_eof)
+{
+  jpeg_enc_job_ctx *ctx = OS_CONTAINER_OF(base, jpeg_enc_job_ctx, base);
+  uint32_t filled = 0u;
+  os_result rc;
+
+  rc = ctx->producer->fill_mcu_chunk(ctx->producer, ctx->st->in.buf[slot],
+                                     ctx->st->in.slot_cap, &filled);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  if (filled > 0u && ((filled & 31u) != 0u || filled > ctx->st->in.slot_cap))
+    {
+      return jpeg_drv_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_HW_ERROR);
+    }
+
+  ctx->eof = (filled == 0u);
+  *out_len = filled;
+  *out_eof = ctx->eof;
+  return OS_RESULT_OK;
+}
+
+static const jpeg_job_ops g_jpeg_enc_job_ops =
+{
+  .consume_out = jpeg_enc_consume_out,
+  .has_more_in = jpeg_enc_has_more_in,
+  .fill_in     = jpeg_enc_fill_in
+};
 
 /* =========================================================================
  * Backend Operations (session_open / close / decode_mcu / encode_mcu / abort)
@@ -1111,7 +1442,8 @@ static os_result stm32h7_jpeg_session_open(os_jpeg_backend *backend)
   st->clock_enabled = true;
   st->faulted       = false;
 
-  jpeg_config_mdma_handles(st);
+  jpeg_init_mdma_handle(&st->hmdma_in, st->cfg->in_mdma_channel, true);
+  jpeg_init_mdma_handle(&st->hmdma_out, st->cfg->out_mdma_channel, false);
 
   rc = stm32h7_mdma_claim(st->cfg->in_mdma_channel, &st->hmdma_in,
                           NULL, st->cfg->nvic_priority);
@@ -1142,14 +1474,8 @@ static os_result stm32h7_jpeg_session_open(os_jpeg_backend *backend)
 
   __HAL_JPEG_RESET_HANDLE_STATE(&st->hjpeg);
   st->hjpeg.Instance = st->cfg->instance;
-  if (HAL_JPEG_Init(&st->hjpeg) != HAL_OK)
-    {
-      rc = jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_HW_ERROR);
-      goto err_rollback;
-    }
-
-  /* Re-register all 6 HAL callbacks after every HAL_JPEG_Init() (A2-P1-3). */
-  if (!jpeg_register_all_callbacks(&st->hjpeg))
+  if (HAL_JPEG_Init(&st->hjpeg) != HAL_OK ||
+      !jpeg_register_all_callbacks(&st->hjpeg))
     {
       rc = jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_HW_ERROR);
       goto err_rollback;
@@ -1165,22 +1491,17 @@ static os_result stm32h7_jpeg_session_open(os_jpeg_backend *backend)
 
 err_rollback:
   (void)os_device_irq_disable(st->dev);
-  (void)HAL_JPEG_DeInit(&st->hjpeg);
-  if (st->mdma_out_claimed)
-    {
-      (void)HAL_MDMA_DeInit(&st->hmdma_out);
-      stm32h7_mdma_release(st->cfg->out_mdma_channel, false);
-      st->mdma_out_claimed = false;
-    }
-  if (st->mdma_in_claimed)
-    {
-      (void)HAL_MDMA_DeInit(&st->hmdma_in);
-      stm32h7_mdma_release(st->cfg->in_mdma_channel, false);
-      st->mdma_in_claimed = false;
-    }
-  st->clock_enabled = false;
-  os_device_clock_disable(st->dev);
+  jpeg_release_session_resources(st, false);
   return rc;
+}
+
+static void jpeg_mask_all_irqs(stm32h7_jpeg_state *st)
+{
+  (void)os_device_irq_disable(st->dev);
+  __HAL_JPEG_DISABLE_IT(&st->hjpeg, STM32H7_JPEG_ALL_ITS);
+  __HAL_MDMA_DISABLE_IT(&st->hmdma_in, STM32H7_MDMA_ALL_ITS);
+  __HAL_MDMA_DISABLE_IT(&st->hmdma_out, STM32H7_MDMA_ALL_ITS);
+  __DSB();
 }
 
 static void stm32h7_jpeg_session_close(os_jpeg_backend *backend)
@@ -1194,16 +1515,12 @@ static void stm32h7_jpeg_session_close(os_jpeg_backend *backend)
       return;
     }
 
-  (void)os_device_irq_disable(st->dev);
-  __HAL_JPEG_DISABLE_IT(&st->hjpeg, STM32H7_JPEG_ALL_ITS);
-  __HAL_MDMA_DISABLE_IT(&st->hmdma_in, STM32H7_MDMA_ALL_ITS);
-  __HAL_MDMA_DISABLE_IT(&st->hmdma_out, STM32H7_MDMA_ALL_ITS);
-  __DSB();
+  jpeg_mask_all_irqs(st);
 
   was_faulted         = st->faulted;
   st->faulted         = false;
-  st->active_out_slot = -1;
-  st->active_in_slot  = -1;
+  st->out.active_slot = -1;
+  st->in.active_slot  = -1;
 
   jpeg_clean_dirty_out_slots(st);
 
@@ -1218,23 +1535,7 @@ static void stm32h7_jpeg_session_close(os_jpeg_backend *backend)
       __DSB();
     }
 
-  (void)HAL_JPEG_DeInit(&st->hjpeg);
-
-  if (st->mdma_out_claimed)
-    {
-      (void)HAL_MDMA_DeInit(&st->hmdma_out);
-      stm32h7_mdma_release(st->cfg->out_mdma_channel, was_faulted);
-      st->mdma_out_claimed = false;
-    }
-  if (st->mdma_in_claimed)
-    {
-      (void)HAL_MDMA_DeInit(&st->hmdma_in);
-      stm32h7_mdma_release(st->cfg->in_mdma_channel, was_faulted);
-      st->mdma_in_claimed = false;
-    }
-
-  st->clock_enabled = false;
-  os_device_clock_disable(st->dev);
+  jpeg_release_session_resources(st, was_faulted);
 }
 
 static void stm32h7_jpeg_signal_abort(os_jpeg_backend *backend)
@@ -1251,8 +1552,8 @@ static os_result stm32h7_jpeg_abort_hw(os_jpeg_backend *backend)
   stm32h7_jpeg_state *st =
       OS_CONTAINER_OF(backend, stm32h7_jpeg_state, backend);
   HAL_StatusTypeDef jrc;
-  HAL_StatusTypeDef in_rc = HAL_OK;
-  HAL_StatusTypeDef out_rc = HAL_OK;
+  HAL_StatusTypeDef in_rc;
+  HAL_StatusTypeDef out_rc;
 
   if (!st->clock_enabled)
     {
@@ -1263,45 +1564,22 @@ static os_result stm32h7_jpeg_abort_hw(os_jpeg_backend *backend)
    * Steps 1-4: mask JPEG_IRQn, JPEG ITs, and both JPEG MDMA channel ITs
    * (NEVER disable shared MDMA_IRQn!) + __DSB() before HAL_JPEG_Abort().
    */
-  (void)os_device_irq_disable(st->dev);
-  __HAL_JPEG_DISABLE_IT(&st->hjpeg, STM32H7_JPEG_ALL_ITS);
-  __HAL_MDMA_DISABLE_IT(&st->hmdma_in, STM32H7_MDMA_ALL_ITS);
-  __HAL_MDMA_DISABLE_IT(&st->hmdma_out, STM32H7_MDMA_ALL_ITS);
-  __DSB();
+  jpeg_mask_all_irqs(st);
+  HAL_NVIC_ClearPendingIRQ(JPEG_IRQn);
 
-  /* Step 5: clear stale ErrorCode so HAL_JPEG_Abort does not misreport error */
+  /* Step 5-6: clear stale ErrorCode and abort JPEG core & both MDMA channels */
   st->hjpeg.ErrorCode = HAL_JPEG_ERROR_NONE;
-
-  /* Step 6: abort JPEG core & both MDMA channels */
   jrc = HAL_JPEG_Abort(&st->hjpeg);
 
   /* Step 7: restore any non-READY MDMA channel (e.g. HAL_MDMA_STATE_ABORT) */
-  if (HAL_MDMA_GetState(&st->hmdma_in) != HAL_MDMA_STATE_READY)
-    {
-      in_rc = HAL_MDMA_Init(&st->hmdma_in);
-    }
-  if (HAL_MDMA_GetState(&st->hmdma_out) != HAL_MDMA_STATE_READY)
-    {
-      out_rc = HAL_MDMA_Init(&st->hmdma_out);
-    }
+  in_rc  = jpeg_reset_mdma_if_not_ready(&st->hmdma_in, false);
+  out_rc = jpeg_reset_mdma_if_not_ready(&st->hmdma_out, false);
   __HAL_MDMA_CLEAR_FLAG(&st->hmdma_in, STM32H7_MDMA_ALL_FLAGS);
   __HAL_MDMA_CLEAR_FLAG(&st->hmdma_out, STM32H7_MDMA_ALL_FLAGS);
 
   /* Step 8: clean dirty output slots & reset software slot state */
   jpeg_clean_dirty_out_slots(st);
-  st->active_in_slot    = -1;
-  st->active_out_slot   = -1;
-  st->in_slot_state[0]  = JPEG_SLOT_FREE;
-  st->in_slot_state[1]  = JPEG_SLOT_FREE;
-  st->out_slot_state[0] = JPEG_SLOT_FREE;
-  st->out_slot_state[1] = JPEG_SLOT_FREE;
-  st->out_fifo_head     = 0u;
-  st->out_fifo_count    = 0u;
-  st->in_paused         = false;
-  st->out_paused        = false;
-  st->ending_dma        = false;
-  st->hw_done           = false;
-  st->hw_err            = OS_RESULT_OK;
+  jpeg_clear_slot_tracking(st);
   os_typed_sem_drain(&st->event_sem);
 
   if (jrc != HAL_OK || in_rc != HAL_OK || out_rc != HAL_OK)
@@ -1315,6 +1593,96 @@ static os_result stm32h7_jpeg_abort_hw(os_jpeg_backend *backend)
   return OS_RESULT_OK;
 }
 
+static os_result jpeg_prime_staged_inputs(stm32h7_jpeg_state *st,
+                                          jpeg_job_ctx *job,
+                                          os_jpeg_error_detail empty_detail,
+                                          uint32_t *out_len0)
+{
+  uint32_t len0 = 0u;
+  bool eof0 = false;
+  bool eof1 = false;
+
+  OS_TRY(job->ops->fill_in(job, 0u, &len0, &eof0));
+  if (len0 == 0u)
+    {
+      return jpeg_drv_err(OS_INVALID_ARGUMENT, empty_detail);
+    }
+  OS_TRY(os_dma_sync_range((uintptr_t)st->in.buf[0], len0, OS_DMA_SYNC_CLEAN));
+  st->in.state[0]    = JPEG_SLOT_HW;
+  st->in.active_slot = 0;
+
+  if (!eof0)
+    {
+      uint32_t len1 = 0u;
+      OS_TRY(job->ops->fill_in(job, 1u, &len1, &eof1));
+      if (len1 > 0u)
+        {
+          OS_TRY(os_dma_sync_range((uintptr_t)st->in.buf[1], len1,
+                                   OS_DMA_SYNC_CLEAN));
+          st->in.ready_len[1] = len1;
+          st->in.state[1]     = JPEG_SLOT_READY;
+        }
+    }
+  st->in_stream_eof = eof0 || eof1;
+  *out_len0         = len0;
+  return OS_RESULT_OK;
+}
+
+static os_result jpeg_prime_decode_input(stm32h7_jpeg_state *st,
+                                         const os_jpeg_decode_mcu_req *req,
+                                         uint8_t **out_ptr,
+                                         uint32_t *out_len)
+{
+  uintptr_t src_bus_addr = 0u;
+  jpeg_dec_job_ctx job;
+  uint32_t len0 = 0u;
+
+  if (!req->inject_dht &&
+      req->src_len >= STM32H7_JPEG_FIFO_TLEN &&
+      os_dma_resolve_range(st->backend.dma_master_id,
+                           (uintptr_t)req->src,
+                           req->src_len,
+                           OS_MEMORY_ACCESS_READ,
+                           &src_bus_addr).code == OS_OK &&
+      (src_bus_addr & 3u) == 0u &&
+      stm32h7_addr_fits_u32(src_bus_addr, req->src_len))
+    {
+      size_t tail = req->src_len & 31u;
+
+      /* dma_map.c auto no-ops CLEAN on Flash / Write-Through / RO windows */
+      OS_TRY(os_dma_sync_range((uintptr_t)req->src, req->src_len,
+                               OS_DMA_SYNC_CLEAN));
+
+      if (tail > 0u)
+        {
+          memcpy(st->cfg->bs_buf0, req->src + (req->src_len - tail), tail);
+          memset(st->cfg->bs_buf0 + tail, 0, STM32H7_JPEG_FIFO_TLEN - tail);
+          OS_TRY(os_dma_sync_range((uintptr_t)st->cfg->bs_buf0,
+                                   STM32H7_JPEG_FIFO_TLEN,
+                                   OS_DMA_SYNC_CLEAN));
+        }
+
+      st->dec.zero_copy    = true;
+      st->dec.src_bus_addr = src_bus_addr;
+      len0 = (req->src_len > STM32H7_JPEG_MDMA_MAX_XFER)
+               ? STM32H7_JPEG_MDMA_MAX_XFER
+               : (uint32_t)(req->src_len & ~((size_t)31u));
+      st->dec.pos = len0;
+      *out_ptr    = (uint8_t *)(uintptr_t)src_bus_addr;
+      *out_len    = len0;
+      return OS_RESULT_OK;
+    }
+
+  /* Staged ping-pong bounce path: propagate eof0 || eof1 after CLEAN OK! */
+  job.base.ops = &g_jpeg_dec_job_ops;
+  job.st       = st;
+  job.consumer = NULL;
+  OS_TRY(jpeg_prime_staged_inputs(st, &job.base, OS_JPEG_ERR_BAD_HEADER, &len0));
+  *out_ptr = st->in.buf[0];
+  *out_len = len0;
+  return OS_RESULT_OK;
+}
+
 static os_result stm32h7_jpeg_decode_mcu(os_jpeg_backend *backend,
                                          const os_jpeg_decode_mcu_req *req,
                                          os_jpeg_mcu_consumer *consumer,
@@ -1322,23 +1690,18 @@ static os_result stm32h7_jpeg_decode_mcu(os_jpeg_backend *backend,
 {
   stm32h7_jpeg_state *st =
       OS_CONTAINER_OF(backend, stm32h7_jpeg_state, backend);
-  uintptr_t src_bus_addr = 0u;
+  jpeg_dec_job_ctx job;
   uint8_t *first_in_ptr = NULL;
   uint32_t first_in_len = 0u;
-  bool eof_timer_armed = false;
-  uint64_t eof_dl_ns = 0u;
-  HAL_StatusTypeDef hal_rc;
 
   if (req == NULL || req->src == NULL || req->src_len < 4u ||
+      (req->inject_dht && req->sos_offset > req->src_len) ||
       consumer == NULL || consumer->on_mcu_chunk == NULL)
     {
       return jpeg_drv_res(OS_INVALID_ARGUMENT);
     }
 
-  if (!st->clock_enabled || st->faulted)
-    {
-      return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
-    }
+  OS_TRY(jpeg_check_session_ready(st));
 
   if (!jpeg_map_chroma(req->chroma, &st->exp_color_space, &st->exp_chroma))
     {
@@ -1353,183 +1716,34 @@ static os_result stm32h7_jpeg_decode_mcu(os_jpeg_backend *backend,
   jpeg_reset_job_state(st, true);
   st->exp_width      = req->width;
   st->exp_height     = req->height;
-  st->dec_src        = req->src;
-  st->dec_src_len    = req->src_len;
-  st->dec_sos_offset = req->sos_offset;
-  st->dec_inject_dht = req->inject_dht;
+  st->dec.src        = req->src;
+  st->dec.src_len    = req->src_len;
+  st->dec.sos_offset = req->sos_offset;
+  st->dec.inject_dht = req->inject_dht;
 
-  /* Choose zero-copy MDMA fast path vs. staged ping-pong bounce path */
-  if (!req->inject_dht &&
-      req->src_len >= STM32H7_JPEG_FIFO_TLEN &&
-      os_dma_resolve_range(st->backend.dma_master_id,
-                           (uintptr_t)req->src,
-                           req->src_len,
-                           OS_MEMORY_ACCESS_READ,
-                           &src_bus_addr).code == OS_OK &&
-      (src_bus_addr & 3u) == 0u &&
-      jpeg_addr_fits_u32(src_bus_addr))
-    {
-      size_t tail = req->src_len & 31u;
+  OS_TRY(jpeg_prime_decode_input(st, req, &first_in_ptr, &first_in_len));
 
-      /* dma_map.c auto no-ops CLEAN on Flash / Write-Through / RO windows */
-      (void)os_dma_sync_range((uintptr_t)req->src, req->src_len,
-                              OS_DMA_SYNC_CLEAN);
+  {
+    irqstate_t flags = up_irq_save();
+    HAL_StatusTypeDef hal_rc;
 
-      /* Pre-stage 1..31 B tail into idle 32 B aligned bs_buf0 in thread
-       * context so GetDataCallback performs zero memcpy/cache ops in ISR.
-       */
-      if (tail > 0u)
-        {
-          memcpy(st->cfg->bs_buf0, req->src + (req->src_len - tail), tail);
-          memset(st->cfg->bs_buf0 + tail, 0, STM32H7_JPEG_FIFO_TLEN - tail);
-          (void)os_dma_sync_range((uintptr_t)st->cfg->bs_buf0,
-                                  STM32H7_JPEG_FIFO_TLEN,
-                                  OS_DMA_SYNC_CLEAN);
-        }
-
-      st->dec_zero_copy    = true;
-      st->dec_src_bus_addr = src_bus_addr;
-      first_in_len = (req->src_len > STM32H7_JPEG_MDMA_MAX_XFER)
-                       ? STM32H7_JPEG_MDMA_MAX_XFER
-                       : (uint32_t)(req->src_len & ~((size_t)31u));
-      first_in_ptr = (uint8_t *)(uintptr_t)src_bus_addr;
-      st->in_pos   = first_in_len;
-    }
-  else
-    {
-      uint32_t len1;
-
-      first_in_len = jpeg_fill_staged_decode_input(st, st->in_buf[0],
-                                                   st->in_slot_cap);
-      if (first_in_len == 0u)
-        {
-          return jpeg_drv_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
-        }
-
-      (void)os_dma_sync_range((uintptr_t)st->in_buf[0], first_in_len,
-                              OS_DMA_SYNC_CLEAN);
-      first_in_ptr         = st->in_buf[0];
-      st->in_slot_state[0] = JPEG_SLOT_HW;
-      st->active_in_slot   = 0;
-
-      if (!st->in_stream_eof)
-        {
-          len1 = jpeg_fill_staged_decode_input(st, st->in_buf[1],
-                                               st->in_slot_cap);
-          if (len1 > 0u)
-            {
-              (void)os_dma_sync_range((uintptr_t)st->in_buf[1], len1,
-                                      OS_DMA_SYNC_CLEAN);
-              st->in_ready_len[1]  = len1;
-              st->in_slot_state[1] = JPEG_SLOT_READY;
-            }
-        }
-    }
-
-  st->out_slot_state[0] = JPEG_SLOT_HW;
-  st->active_out_slot   = 0;
-
-  hal_rc = HAL_JPEG_Decode_DMA(&st->hjpeg,
-                               first_in_ptr, first_in_len,
-                               st->out_buf[0], st->out_slot_cap);
-  if (hal_rc != HAL_OK)
-    {
-      /* jpeg.c unconditionally invokes abort_hw() on non-OS_OK exit */
-      return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
-    }
-
-  for (;;)
-    {
-      bool did_work = false;
-      uint8_t out_slot = 0u;
-      uint32_t out_len = 0u;
-      bool skip_inv = false;
-
-      /* 1. Drain any ready decoded MCU output slots */
-      while (jpeg_pop_ready_out_slot(st, &out_slot, &out_len, &skip_inv))
-        {
-          os_result cres;
-
-          did_work = true;
-          if (!skip_inv)
-            {
-              (void)os_dma_sync_range((uintptr_t)st->out_buf[out_slot],
-                                      st->out_slot_cap,
-                                      OS_DMA_SYNC_INVALIDATE);
-            }
-
-          cres = consumer->on_mcu_chunk(consumer, st->out_buf[out_slot],
-                                        out_len);
-          jpeg_release_out_slot_thread(st, out_slot);
-
-          if (cres.code != OS_OK)
-            {
-              return cres;
-            }
-        }
-
-      /* 2. Check cancellation and asynchronous HW/DMA errors */
-      if (os_jpeg_backend_is_cancelled(&st->backend))
-        {
-          return jpeg_drv_res(OS_CANCELLED);
-        }
-
+    st->out.state[0]    = JPEG_SLOT_HW;
+    st->out.active_slot = 0;
+    hal_rc = HAL_JPEG_Decode_DMA(&st->hjpeg,
+                                 first_in_ptr, first_in_len,
+                                 st->out.buf[0], st->out.slot_cap);
+    up_irq_restore(flags);
+    if (hal_rc != HAL_OK)
       {
-        os_result hw_err;
-        bool done;
-        bool out_empty;
-        irqstate_t flags = up_irq_save();
-
-        hw_err    = st->hw_err;
-        done      = st->hw_done;
-        out_empty = (st->out_fifo_count == 0u);
-        up_irq_restore(flags);
-
-        if (hw_err.code != OS_OK)
-          {
-            return hw_err;
-          }
-
-        if (done && out_empty)
-          {
-            break;
-          }
+        /* jpeg.c unconditionally invokes abort_hw() on non-OS_OK exit */
+        return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
       }
+  }
 
-      /* 3. Refill any free staged decode input slot in thread context */
-      if (!st->dec_zero_copy && !st->in_stream_eof)
-        {
-          uint8_t k;
-          for (k = 0u; k < 2u; k++)
-            {
-              bool is_free;
-              irqstate_t flags = up_irq_save();
-
-              is_free = (st->in_slot_state[k] == JPEG_SLOT_FREE);
-              up_irq_restore(flags);
-
-              if (is_free && !st->in_stream_eof)
-                {
-                  uint32_t filled = jpeg_fill_staged_decode_input(
-                      st, st->in_buf[k], st->in_slot_cap);
-                  jpeg_submit_in_slot_thread(st, k, filled);
-                  did_work = true;
-                }
-            }
-        }
-
-      if (did_work)
-        {
-          continue;
-        }
-
-      /* 4. Sleep until ISR posts event_sem, cancellation, or deadline/watchdog */
-      OS_TRY(jpeg_wait_event(st, deadline, &eof_timer_armed, &eof_dl_ns,
-                             OS_JPEG_ERR_TRUNCATED));
-    }
-
-  jpeg_clean_dirty_out_slots(st);
-  return jpeg_quiesce_mdma_post_cplt(st);
+  job.base.ops = &g_jpeg_dec_job_ops;
+  job.st       = st;
+  job.consumer = consumer;
+  return jpeg_run_job_loop(st, &job.base, deadline, OS_JPEG_ERR_TRUNCATED);
 }
 
 static os_result stm32h7_jpeg_encode_mcu(os_jpeg_backend *backend,
@@ -1541,15 +1755,8 @@ static os_result stm32h7_jpeg_encode_mcu(os_jpeg_backend *backend,
   stm32h7_jpeg_state *st =
       OS_CONTAINER_OF(backend, stm32h7_jpeg_state, backend);
   JPEG_ConfTypeDef conf;
+  jpeg_enc_job_ctx job;
   uint32_t len0 = 0u;
-  uint32_t len1 = 0u;
-  size_t total_written = 0u;
-  uint8_t pad_overflow[3];
-  uint8_t pad_overflow_len = 0u;
-  bool eof_timer_armed = false;
-  uint64_t eof_dl_ns = 0u;
-  HAL_StatusTypeDef hal_rc;
-  os_result rc;
 
   if (req == NULL || req->dst == NULL || req->dst_cap == 0u ||
       producer == NULL || producer->fill_mcu_chunk == NULL || out_len == NULL)
@@ -1558,11 +1765,7 @@ static os_result stm32h7_jpeg_encode_mcu(os_jpeg_backend *backend,
     }
 
   *out_len = 0u;
-
-  if (!st->clock_enabled || st->faulted)
-    {
-      return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
-    }
+  OS_TRY(jpeg_check_session_ready(st));
 
   if (!jpeg_map_chroma(req->chroma, &conf.ColorSpace, &conf.ChromaSubsampling))
     {
@@ -1577,170 +1780,42 @@ static os_result stm32h7_jpeg_encode_mcu(os_jpeg_backend *backend,
   conf.ImageWidth   = req->width;
   conf.ImageHeight  = req->height;
   conf.ImageQuality = req->quality;
-
   if (HAL_JPEG_ConfigEncoding(&st->hjpeg, &conf) != HAL_OK)
     {
       return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_HW_ERROR);
     }
 
   jpeg_reset_job_state(st, false);
-  memset(pad_overflow, 0, sizeof(pad_overflow));
+  memset(&job, 0, sizeof(job));
+  job.base.ops = &g_jpeg_enc_job_ops;
+  job.st       = st;
+  job.req      = req;
+  job.producer = producer;
 
-  /* Pre-fill initial MCU ping-pong input slots in thread context */
-  rc = producer->fill_mcu_chunk(producer, st->in_buf[0], st->in_slot_cap, &len0);
-  if (rc.code != OS_OK)
-    {
-      return rc;
-    }
-  if (len0 == 0u || (len0 & 31u) != 0u || len0 > st->in_slot_cap)
-    {
-      return jpeg_drv_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_HW_ERROR);
-    }
-  (void)os_dma_sync_range((uintptr_t)st->in_buf[0], len0, OS_DMA_SYNC_CLEAN);
-  st->in_slot_state[0] = JPEG_SLOT_HW;
-  st->active_in_slot   = 0;
+  /* Pre-fill initial MCU ping-pong input slots before HAL_JPEG_Encode_DMA */
+  OS_TRY(jpeg_prime_staged_inputs(st, &job.base, OS_JPEG_ERR_HW_ERROR, &len0));
 
-  rc = producer->fill_mcu_chunk(producer, st->in_buf[1], st->in_slot_cap, &len1);
-  if (rc.code != OS_OK)
-    {
-      return rc;
-    }
-  if (len1 == 0u)
-    {
-      st->in_stream_eof = true;
-    }
-  else
-    {
-      if ((len1 & 31u) != 0u || len1 > st->in_slot_cap)
-        {
-          return jpeg_drv_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_HW_ERROR);
-        }
-      (void)os_dma_sync_range((uintptr_t)st->in_buf[1], len1, OS_DMA_SYNC_CLEAN);
-      st->in_ready_len[1]  = len1;
-      st->in_slot_state[1] = JPEG_SLOT_READY;
-    }
+  {
+    irqstate_t flags = up_irq_save();
+    HAL_StatusTypeDef hal_rc;
 
-  st->out_slot_state[0] = JPEG_SLOT_HW;
-  st->active_out_slot   = 0;
-
-  hal_rc = HAL_JPEG_Encode_DMA(&st->hjpeg,
-                               st->in_buf[0], len0,
-                               st->out_buf[0], st->out_slot_cap);
-  if (hal_rc != HAL_OK)
-    {
-      return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
-    }
-
-  for (;;)
-    {
-      bool did_work = false;
-      uint8_t out_slot = 0u;
-      uint32_t out_bytes = 0u;
-      bool skip_inv = false;
-
-      /* 1. Drain any ready encoded bitstream output slots */
-      while (jpeg_pop_ready_out_slot(st, &out_slot, &out_bytes, &skip_inv))
-        {
-          did_work = true;
-          if (!skip_inv)
-            {
-              (void)os_dma_sync_range((uintptr_t)st->out_buf[out_slot],
-                                      st->out_slot_cap,
-                                      OS_DMA_SYNC_INVALIDATE);
-            }
-
-          rc = jpeg_encode_append_chunk(req->dst, req->dst_cap,
-                                        &total_written,
-                                        pad_overflow, &pad_overflow_len,
-                                        st->out_buf[out_slot], out_bytes);
-          jpeg_release_out_slot_thread(st, out_slot);
-
-          if (rc.code != OS_OK)
-            {
-              return rc;
-            }
-        }
-
-      /* 2. Check cancellation and asynchronous HW/DMA errors */
-      if (os_jpeg_backend_is_cancelled(&st->backend))
-        {
-          return jpeg_drv_res(OS_CANCELLED);
-        }
-
+    st->out.state[0]    = JPEG_SLOT_HW;
+    st->out.active_slot = 0;
+    hal_rc = HAL_JPEG_Encode_DMA(&st->hjpeg,
+                                 st->in.buf[0], len0,
+                                 st->out.buf[0], st->out.slot_cap);
+    up_irq_restore(flags);
+    if (hal_rc != HAL_OK)
       {
-        os_result hw_err;
-        bool done;
-        bool out_empty;
-        irqstate_t flags = up_irq_save();
-
-        hw_err    = st->hw_err;
-        done      = st->hw_done;
-        out_empty = (st->out_fifo_count == 0u);
-        up_irq_restore(flags);
-
-        if (hw_err.code != OS_OK)
-          {
-            return hw_err;
-          }
-
-        if (done && out_empty)
-          {
-            break;
-          }
+        return jpeg_drv_err(OS_IO_ERROR, OS_JPEG_ERR_DMA_ERROR);
       }
+  }
 
-      /* 3. Refill any free MCU input slot in thread context */
-      if (!st->in_stream_eof)
-        {
-          uint8_t k;
-          for (k = 0u; k < 2u; k++)
-            {
-              bool is_free;
-              irqstate_t flags = up_irq_save();
-
-              is_free = (st->in_slot_state[k] == JPEG_SLOT_FREE);
-              up_irq_restore(flags);
-
-              if (is_free && !st->in_stream_eof)
-                {
-                  uint32_t filled = 0u;
-                  rc = producer->fill_mcu_chunk(producer, st->in_buf[k],
-                                                st->in_slot_cap, &filled);
-                  if (rc.code != OS_OK)
-                    {
-                      return rc;
-                    }
-                  if (filled == 0u)
-                    {
-                      st->in_stream_eof = true;
-                    }
-                  else if ((filled & 31u) != 0u || filled > st->in_slot_cap)
-                    {
-                      return jpeg_drv_err(OS_INVALID_ARGUMENT,
-                                          OS_JPEG_ERR_HW_ERROR);
-                    }
-                  jpeg_submit_in_slot_thread(st, k, filled);
-                  did_work = true;
-                }
-            }
-        }
-
-      if (did_work)
-        {
-          continue;
-        }
-
-      /* 4. Sleep until ISR posts event_sem, cancellation, or deadline/watchdog */
-      OS_TRY(jpeg_wait_event(st, deadline, &eof_timer_armed, &eof_dl_ns,
-                             OS_JPEG_ERR_HW_ERROR));
-    }
-
-  jpeg_clean_dirty_out_slots(st);
-  OS_TRY(jpeg_quiesce_mdma_post_cplt(st));
+  OS_TRY(jpeg_run_job_loop(st, &job.base, deadline, OS_JPEG_ERR_HW_ERROR));
 
   return jpeg_encode_trim_eoi(req->dst, req->dst_cap,
-                              total_written, pad_overflow, pad_overflow_len,
-                              out_len);
+                              job.total_written, job.pad_overflow,
+                              job.pad_overflow_len, out_len);
 }
 
 static const os_jpeg_backend_ops g_stm32h7_jpeg_ops =
@@ -1770,7 +1845,7 @@ static bool jpeg_validate_staging_buf(const uint8_t *buf,
   if (buf == NULL || bytes == 0u ||
       (cpu_addr % (uintptr_t)req_align) != 0u ||
       (bytes % req_align) != 0u ||
-      !jpeg_addr_fits_u32(cpu_addr))
+      !stm32h7_addr_fits_u32(cpu_addr, (size_t)bytes))
     {
       return false;
     }
@@ -1787,43 +1862,72 @@ static bool jpeg_validate_staging_buf(const uint8_t *buf,
   return bus_addr == cpu_addr;
 }
 
-static os_result stm32h7_jpeg_probe(
+static bool jpeg_staging_bufs_disjoint(
+    const struct stm32h7_jpeg_driver_config *cfg)
+{
+  const uintptr_t starts[4] =
+  {
+    (uintptr_t)cfg->mcu_buf0,
+    (uintptr_t)cfg->mcu_buf1,
+    (uintptr_t)cfg->bs_buf0,
+    (uintptr_t)cfg->bs_buf1
+  };
+  const uint32_t lens[4] =
+  {
+    cfg->mcu_buf_bytes,
+    cfg->mcu_buf_bytes,
+    cfg->bs_buf_bytes,
+    cfg->bs_buf_bytes
+  };
+  size_t i;
+  size_t j;
+
+  for (i = 0u; i < 4u; i++)
+    {
+      uint64_t a0 = (uint64_t)starts[i];
+      uint64_t a1 = a0 + (uint64_t)lens[i];
+
+      for (j = i + 1u; j < 4u; j++)
+        {
+          uint64_t b0 = (uint64_t)starts[j];
+          uint64_t b1 = b0 + (uint64_t)lens[j];
+
+          if (a0 < b1 && b0 < a1)
+            {
+              return false;
+            }
+        }
+    }
+
+  return true;
+}
+
+static os_result jpeg_validate_probe_cfg(
     const os_device_desc *dev,
     const struct stm32h7_jpeg_driver_config *cfg)
 {
-  stm32h7_jpeg_state *st;
   const struct stm32h7_irq_config *irq_cfg;
   uint32_t cl_bytes;
   uint32_t req_align;
-  uint64_t hz = 0u;
-  os_result rc;
-
-  if (dev == NULL || cfg == NULL || dev->family != OS_FAMILY_JPEG ||
-      dev->family_config == NULL)
-    {
-      return jpeg_drv_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (dev->drv_priv == 0u)
-    {
-      return jpeg_drv_res(OS_UNAVAILABLE);
-    }
 
   if (cfg->instance != JPEG ||
       cfg->dma_master_id != STM32H7_MDMA_MASTER_ID ||
       cfg->in_mdma_channel >= STM32H7_MDMA_CHANNELS ||
       cfg->out_mdma_channel >= STM32H7_MDMA_CHANNELS ||
       cfg->in_mdma_channel == cfg->out_mdma_channel ||
-      cfg->nvic_priority < 8u ||
-      cfg->nvic_priority >= (1u << __NVIC_PRIO_BITS))
+      cfg->nvic_priority < STM32H7_IRQ_MIN_PRIORITY ||
+      cfg->nvic_priority > STM32H7_IRQ_MAX_PRIORITY)
     {
       return jpeg_drv_res(OS_CONFIG_CONFLICT);
     }
 
   /* Verify DTB IRQ resource matches JPEG_IRQn and equal NVIC priority */
+  if (!stm32h7_probe_check_irq(dev, 0u, JPEG_IRQn))
+    {
+      return jpeg_drv_res(OS_CONFIG_CONFLICT);
+    }
   irq_cfg = stm32h7_find_irq_config(dev, 0u);
-  if (irq_cfg == NULL || irq_cfg->irqn != JPEG_IRQn ||
-      irq_cfg->priority != cfg->nvic_priority)
+  if (irq_cfg == NULL || irq_cfg->priority != cfg->nvic_priority)
     {
       return jpeg_drv_res(OS_CONFIG_CONFLICT);
     }
@@ -1846,10 +1950,34 @@ static os_result stm32h7_jpeg_probe(
   if (!jpeg_validate_staging_buf(cfg->mcu_buf0, cfg->mcu_buf_bytes, req_align) ||
       !jpeg_validate_staging_buf(cfg->mcu_buf1, cfg->mcu_buf_bytes, req_align) ||
       !jpeg_validate_staging_buf(cfg->bs_buf0,  cfg->bs_buf_bytes,  req_align) ||
-      !jpeg_validate_staging_buf(cfg->bs_buf1,  cfg->bs_buf_bytes,  req_align))
+      !jpeg_validate_staging_buf(cfg->bs_buf1,  cfg->bs_buf_bytes,  req_align) ||
+      !jpeg_staging_bufs_disjoint(cfg))
     {
       return jpeg_drv_res(OS_CONFIG_CONFLICT);
     }
+
+  return OS_RESULT_OK;
+}
+
+static os_result stm32h7_jpeg_probe(
+    const os_device_desc *dev,
+    const struct stm32h7_jpeg_driver_config *cfg)
+{
+  stm32h7_jpeg_state *st;
+  os_result rc;
+
+  if (dev == NULL || cfg == NULL || dev->family != OS_FAMILY_JPEG ||
+      dev->family_config == NULL)
+    {
+      return jpeg_drv_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (dev->drv_priv == 0u)
+    {
+      return jpeg_drv_res(OS_UNAVAILABLE);
+    }
+
+  OS_TRY(jpeg_validate_probe_cfg(dev, cfg));
 
   st = (stm32h7_jpeg_state *)(uintptr_t)dev->drv_priv;
   memset(st, 0, sizeof(*st));
@@ -1857,8 +1985,8 @@ static os_result stm32h7_jpeg_probe(
   st->cfg                 = cfg;
   st->hjpeg.Instance      = cfg->instance;
   st->irq_listener.on_irq = stm32h7_jpeg_isr;
-  st->active_in_slot      = -1;
-  st->active_out_slot     = -1;
+  st->in.active_slot      = -1;
+  st->out.active_slot     = -1;
 
   if (nxsem_init(&st->event_sem, 0, 0) != 0)
     {
@@ -1866,12 +1994,6 @@ static os_result stm32h7_jpeg_probe(
       return jpeg_drv_res(OS_NO_MEMORY);
     }
   (void)nxsem_set_protocol(&st->event_sem, SEM_PRIO_NONE);
-  st->sem_init = true;
-
-  if (os_device_clock_rate_hz(dev, 0u, &hz).code != OS_OK || hz == 0u)
-    {
-      hz = (uint64_t)HAL_RCC_GetHCLKFreq();
-    }
 
   rc = os_device_irq_attach(dev, 0u, &st->irq_listener);
   if (rc.code != OS_OK)
@@ -1886,9 +2008,7 @@ static os_result stm32h7_jpeg_probe(
   st->backend.dma_master_id                = (uint8_t)cfg->dma_master_id;
   st->backend.info.caps                    = STM32H7_JPEG_CAPS;
   st->backend.info.supported_pixel_formats = STM32H7_JPEG_COLOR_FORMATS;
-  st->backend.info.clock_hz                = (hz > (uint64_t)UINT32_MAX)
-                                               ? UINT32_MAX
-                                               : (uint32_t)hz;
+  st->backend.info.clock_hz                = stm32h7_clock_rate_or_hclk_u32(dev);
   st->backend.info.mcu_buf_bytes           = cfg->mcu_buf_bytes;
   st->backend.info.max_width               = STM32H7_JPEG_MAX_WIDTH;
   st->backend.info.max_height              = STM32H7_JPEG_MAX_HEIGHT;

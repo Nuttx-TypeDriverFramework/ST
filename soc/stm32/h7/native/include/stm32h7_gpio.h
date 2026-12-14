@@ -10,7 +10,8 @@
 extern "C" {
 #endif
 
-#ifdef USE_HAL_DRIVER
+#define STM32H7_GPIO_PORT_COUNT 11u /* Ports A..K */
+#define STM32H7_GPIO_PIN_COUNT  16u /* Lines 0..15 */
 
 /* Linux-style single-cell 32-bit pin specification (matching Stm32H7PinSpec.cs):
  *   [ 3: 0] line          (0..15)
@@ -24,6 +25,8 @@ extern "C" {
  *   [31:22] reserved      (MUST be 0 for valid specs)
  */
 typedef uint32_t stm32h7_pin_spec;
+
+#ifdef USE_HAL_DRIVER
 
 typedef enum stm32h7_pin_mode_e
 {
@@ -116,7 +119,6 @@ OS_PIN_PROVIDER_DECLARE(stm32h7_gpio, struct stm32h7_gpio_config);
 bool stm32h7_pin_spec_valid(stm32h7_pin_spec spec);
 os_result stm32h7_gpio_claim_early_pin(stm32h7_pin_spec spec);
 void stm32h7_gpio_release_early_pin(uint32_t port_index, uint32_t pin_mask);
-void stm32h7_gpio_write_pin(stm32h7_pin_spec spec, bool high);
 GPIO_TypeDef *stm32h7_gpio_port_by_index(uint32_t port_index);
 os_result stm32h7_gpio_write_claimed_pin(uint32_t port_index,
                                          uint32_t line,

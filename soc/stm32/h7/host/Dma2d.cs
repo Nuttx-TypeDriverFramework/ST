@@ -6,8 +6,8 @@ namespace ST.STM32.STM32H7.Host;
 
 public sealed record Dma2d : Gfx2dNodeBase
 {
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
     public const byte DefaultNvicPriority = 11;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
@@ -132,11 +132,7 @@ public sealed record Dma2d : Gfx2dNodeBase
 
         ctx.Claim(new ResourceKey("dma2d", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
 
-        if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"DMA2D '{Name}' nvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"DMA2D '{Name}' nvicPriority", NvicPriority);
     }
 
     public static DriverSupport Support(

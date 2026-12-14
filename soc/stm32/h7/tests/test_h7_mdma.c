@@ -4,7 +4,29 @@
 #include <host_fault_inject.h>
 #include <string.h>
 
+#include <stm32h7xx_ll_mdma.h>
+
+static bool g_mdma_stuck_en = false;
+
+static uint32_t test_mdma_core_clock_hz(void)
+{
+  return UINT32_C(480000000);
+}
+
+static inline void test_ll_mdma_disable_channel(const MDMA_TypeDef *mdma,
+                                                uint32_t ch)
+{
+  if (!g_mdma_stuck_en)
+    {
+      LL_MDMA_DisableChannel(mdma, ch);
+    }
+}
+
+#define LL_MDMA_DisableChannel        test_ll_mdma_disable_channel
+#define stm32h7_variant_core_clock_hz test_mdma_core_clock_hz
 #include <stm32h7_mdma.c>
+#undef stm32h7_variant_core_clock_hz
+#undef LL_MDMA_DisableChannel
 
 static void mdma_reset_driver_state(void)
 {
@@ -45,8 +67,42 @@ int test_s3_bug2_mdma_unclaimed_isr_quench(void)
   TEST_CHECK((MDMA_Channel3->CCR & UINT32_C(0x00010000)) == UINT32_C(0x00010000));
   TEST_CHECK(MDMA_Channel3->CIFCR == cifcr_all);
 
+  /* P2-MDMA-1: non-last release must disarm the released channel via LL_MDMA */
+  {
+    MDMA_HandleTypeDef h1;
+    memset(&h1, 0, sizeof(h1));
+    h1.Instance = MDMA_Channel1;
+    rc = stm32h7_mdma_claim(1u, &h1, NULL, 10u);
+    TEST_CHECK(rc.code == OS_OK);
+    TEST_CHECK(g_mdma.active_count == 2u);
+
+    MDMA_Channel1->CCR   = ccr_mask | UINT32_C(0x00020000);
+    MDMA_Channel1->CIFCR = 0u;
+    stm32h7_mdma_release(1u, false);
+    TEST_CHECK(g_mdma.active_count == 1u);
+    TEST_CHECK((MDMA_Channel1->CCR & ccr_mask) == 0u);
+    TEST_CHECK((MDMA_Channel1->CCR & UINT32_C(0x00020000)) == UINT32_C(0x00020000));
+    TEST_CHECK(MDMA_Channel1->CIFCR == cifcr_all);
+  }
+
+  /* R1-MDMA-P3-1: last-channel release with pulse_reset_if_last == false must
+   * still disarm CCR.EN/IT and clear flags while preserving unrelated bits.
+   */
+  MDMA_Channel0->CCR   = ccr_mask | UINT32_C(0x00040000);
+  MDMA_Channel0->CIFCR = 0u;
   stm32h7_mdma_release(0u, false);
   TEST_CHECK(g_mdma.active_count == 0u);
+  TEST_CHECK((MDMA_Channel0->CCR & ccr_mask) == 0u);
+  TEST_CHECK((MDMA_Channel0->CCR & UINT32_C(0x00040000)) == UINT32_C(0x00040000));
+  TEST_CHECK(MDMA_Channel0->CIFCR == cifcr_all);
+
+  /* P3-MDMA-1: ISR when active_count == 0 must NOT touch unclaimed channel */
+  MDMA_Channel2->CCR   = ccr_mask;
+  MDMA_Channel2->CIFCR = 0u;
+  MDMA->GISR0          = (UINT32_C(1) << 2);
+  stm32h7_mdma_isr(&g_mdma.irq_listener);
+  TEST_CHECK(MDMA_Channel2->CCR == ccr_mask);
+  TEST_CHECK(MDMA_Channel2->CIFCR == 0u);
   return 0;
 }
 
@@ -62,6 +118,8 @@ static volatile uint32_t g_mdma_clk_enabled = 0u;
 static volatile uint32_t g_mdma_irq_attached = 0u;
 static volatile uint32_t g_mdma_sentinel_active = 0u;
 static volatile uint32_t g_mdma_clk_gated_under_active = 0u;
+static uint32_t g_mdma_reset_pulses = 0u;
+static bool     g_mdma_fail_reset_pulse = false;
 
 static bool mdma_mock_bus_clk(uint8_t bus_group,
                               uint32_t periph_mask,
@@ -70,13 +128,16 @@ static bool mdma_mock_bus_clk(uint8_t bus_group,
 {
   (void)bus_group;
   (void)periph_mask;
-  if (!pulse_reset)
+  if (pulse_reset)
     {
-      __atomic_store_n(&g_mdma_clk_enabled, enable ? 1u : 0u, __ATOMIC_SEQ_CST);
-      if (!enable && __atomic_load_n(&g_mdma_sentinel_active, __ATOMIC_SEQ_CST) != 0u)
-        {
-          __atomic_fetch_add(&g_mdma_clk_gated_under_active, 1u, __ATOMIC_SEQ_CST);
-        }
+      g_mdma_reset_pulses++;
+      return !g_mdma_fail_reset_pulse;
+    }
+
+  __atomic_store_n(&g_mdma_clk_enabled, enable ? 1u : 0u, __ATOMIC_SEQ_CST);
+  if (!enable && __atomic_load_n(&g_mdma_sentinel_active, __ATOMIC_SEQ_CST) != 0u)
+    {
+      __atomic_fetch_add(&g_mdma_clk_gated_under_active, 1u, __ATOMIC_SEQ_CST);
     }
   return true;
 }
@@ -207,6 +268,53 @@ int test_s3_bug3_mdma_concurrent_claim_release_ecanceled(void)
   TEST_CHECK(g_mdma.active_count == 0u);
   TEST_CHECK(__atomic_load_n(&g_mdma_clk_enabled, __ATOMIC_SEQ_CST) == 0u);
   TEST_CHECK(__atomic_load_n(&g_mdma_irq_attached, __ATOMIC_SEQ_CST) == 0u);
+
+  /* Gate B: MDMA faulted_mask quarantine & last-release AHB3 reset recovery */
+  {
+    MDMA_HandleTypeDef fh0;
+    MDMA_HandleTypeDef fh1;
+
+    h7_mock_env_reset();
+    mdma_reset_driver_state();
+    g_mdma_stuck_en         = false;
+    g_mdma_clk_enabled      = 0u;
+    g_mdma_reset_pulses     = 0u;
+    g_mdma_fail_reset_pulse = false;
+    g_h7_mock.on_bus_clk_ctrl = mdma_mock_bus_clk;
+
+    memset(&fh0, 0, sizeof(fh0));
+    memset(&fh1, 0, sizeof(fh1));
+    fh0.Instance = MDMA_Channel0;
+    fh1.Instance = MDMA_Channel1;
+
+    TEST_CHECK(stm32h7_mdma_claim(0u, &fh0, NULL, 10u).code == OS_OK);
+    TEST_CHECK(stm32h7_mdma_claim(1u, &fh1, NULL, 10u).code == OS_OK);
+
+    /* Disarm timeout on ch1 release sets bit 1 in faulted_mask */
+    MDMA_Channel1->CCR = MDMA_CCR_EN;
+    g_mdma_stuck_en    = true;
+    stm32h7_mdma_release(1u, false);
+    g_mdma_stuck_en    = false;
+    TEST_CHECK(g_mdma.faulted_mask == (UINT16_C(1) << 1));
+    TEST_CHECK(stm32h7_mdma_claim(1u, &fh1, NULL, 10u).code == OS_IO_ERROR);
+
+    /* Failed AHB3 reset on last release retains faulted_mask & clock ON */
+    g_mdma_fail_reset_pulse = true;
+    stm32h7_mdma_release(0u, false);
+    TEST_CHECK(g_mdma_reset_pulses == 1u);
+    TEST_CHECK(g_mdma.faulted_mask == (UINT16_C(1) << 1));
+    TEST_CHECK(__atomic_load_n(&g_mdma_clk_enabled, __ATOMIC_SEQ_CST) == 1u);
+
+    /* Successful AHB3 reset on subsequent last release clears faulted_mask & gates clock */
+    g_mdma_fail_reset_pulse = false;
+    TEST_CHECK(stm32h7_mdma_claim(0u, &fh0, NULL, 10u).code == OS_OK);
+    stm32h7_mdma_release(0u, false);
+    TEST_CHECK(g_mdma_reset_pulses == 2u);
+    TEST_CHECK(g_mdma.faulted_mask == 0u);
+    TEST_CHECK(__atomic_load_n(&g_mdma_clk_enabled, __ATOMIC_SEQ_CST) == 0u);
+    TEST_CHECK(stm32h7_mdma_claim(1u, &fh1, NULL, 10u).code == OS_OK);
+    stm32h7_mdma_release(1u, false);
+  }
 
   host_fault_inject_reset();
   return 0;

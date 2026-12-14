@@ -251,6 +251,25 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
         }
     }
 
+    internal static void ValidateAlsoSupportClock(
+        Stm32H7FirmwareClockContext fwClock,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(fwClock);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (fwClock.HasZeroDivider)
+            return;
+
+        if (fwClock.Plan.Pclk1Hz == 0u && fwClock.Plan.Pclk2Hz == 0u && fwClock.Plan.Pclk4Hz == 0u)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol}, which requires non-zero APB bus clocks.");
+        }
+    }
+
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -318,7 +337,7 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
                 $"SPI bus '{Name}' has an invalid DMA priority.");
         }
 
-        CheckNvicPriority(ctx, Nvic.Spi, $"{Instance.Name} IRQ");
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"SPI bus '{Name}' {Instance.Name} IRQ NVIC priority", Nvic.Spi);
 
         if (Transport == TransportMode.Dma)
         {
@@ -362,8 +381,8 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
                         $"SPI bus '{Name}' RX and TX must use distinct DMA streams/channels.");
                 }
 
-                CheckNvicPriority(ctx, Nvic.RxDma, $"{Instance.Name} RX DMA IRQ");
-                CheckNvicPriority(ctx, Nvic.TxDma, $"{Instance.Name} TX DMA IRQ");
+                Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"SPI bus '{Name}' {Instance.Name} RX DMA IRQ NVIC priority", Nvic.RxDma);
+                Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"SPI bus '{Name}' {Instance.Name} TX DMA IRQ NVIC priority", Nvic.TxDma);
             }
         }
 
@@ -378,11 +397,13 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             {
                 clockPlan.Validate();
                 uint kernelHz = clockPlan.SpiKernelHz(Instance);
-                uint maxKernelHz = Instance.Name is "SPI1" or "SPI2" or "SPI3" ? 250_000_000u : 125_000_000u;
+                uint maxKernelHz = Instance.Name is "SPI1" or "SPI2" or "SPI3"
+                    ? Part.LineProfile.MaxSpi123KernelHz
+                    : Part.LineProfile.MaxSpi456KernelHz;
                 if (kernelHz == 0u || kernelHz > maxKernelHz)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"SPI bus '{Name}' ({Instance.Name}) kernel frequency {kernelHz} Hz exceeds DS13313 limit ({maxKernelHz} Hz).");
+                        $"SPI bus '{Name}' ({Instance.Name}) kernel frequency {kernelHz} Hz exceeds {Part.LineProfile.LineName} limit ({maxKernelHz} Hz).");
                 }
                 else if (MaxHz > 0u)
                 {
@@ -398,15 +419,6 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             {
                 ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
-        }
-    }
-
-    private void CheckNvicPriority(ValidationContext ctx, byte prio, string label)
-    {
-        if (prio is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"SPI bus '{Name}' {label} NVIC priority ({prio}) must be within kernel-safe range 8..15.");
         }
     }
 

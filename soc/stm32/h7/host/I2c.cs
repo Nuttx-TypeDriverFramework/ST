@@ -22,7 +22,6 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("instance_number", new CInt(3, CIntKind.U32)),
             new CField("timingr", new CInt(0, CIntKind.Hex32)),
-            new CField("speed_hz", new CInt(400_000, CIntKind.U32)),
             new CField("dnf", new CInt(0, CIntKind.U8)),
             new CField("analog_filter", new CBool(true)),
             new CField("fm_plus", new CBool(false))
@@ -218,7 +217,6 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             new CField("instance", new CIdent(Instance.InstanceMacro + "_BASE", HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
             new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
             new CField("timingr", new CInt(SolvedTimingR, CIntKind.Hex32)),
-            new CField("speed_hz", new CInt(SpeedHz, CIntKind.U32)),
             new CField("dnf", new CInt(Dnf, CIntKind.U8)),
             new CField("analog_filter", new CBool(AnalogFilter)),
             new CField("fm_plus", new CBool(FastModePlus))
@@ -365,7 +363,7 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
 
         if (Transport != TransportMode.Poll)
         {
-            CheckNvicPriority(ctx, Nvic.I2c, $"{Instance.Name} EV/ER IRQ");
+            Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"I2C bus '{Name}' {Instance.Name} EV/ER IRQ NVIC priority", Nvic.I2c);
         }
 
         if (Transport == TransportMode.Dma)
@@ -410,8 +408,8 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
                         $"I2C bus '{Name}' RX and TX must use distinct DMA streams/channels.");
                 }
 
-                CheckNvicPriority(ctx, Nvic.RxDma, $"{Instance.Name} RX DMA IRQ");
-                CheckNvicPriority(ctx, Nvic.TxDma, $"{Instance.Name} TX DMA IRQ");
+                Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"I2C bus '{Name}' {Instance.Name} RX DMA IRQ NVIC priority", Nvic.RxDma);
+                Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"I2C bus '{Name}' {Instance.Name} TX DMA IRQ NVIC priority", Nvic.TxDma);
             }
         }
 
@@ -437,15 +435,6 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             {
                 ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
             }
-        }
-    }
-
-    private void CheckNvicPriority(ValidationContext ctx, byte prio, string label)
-    {
-        if (prio is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"I2C bus '{Name}' {label} NVIC priority ({prio}) must be within kernel-safe range 8..15.");
         }
     }
 

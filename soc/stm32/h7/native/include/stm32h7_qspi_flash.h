@@ -49,7 +49,7 @@ struct stm32h7_qspi_flash_driver_config
 
 typedef struct stm32h7_qspi_flash_priv_storage
 {
-  _Alignas(8) uint8_t opaque[768];
+  _Alignas(8) uint8_t opaque[832];
 } stm32h7_qspi_flash_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_qspi_flash_driver,

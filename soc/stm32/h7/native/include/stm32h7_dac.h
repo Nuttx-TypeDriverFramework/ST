@@ -35,8 +35,6 @@ struct stm32h7_dac_driver_config
   bool                          has_dma;       /* True iff Trigger + Dma configured */
 };
 
-typedef struct stm32h7_dac_driver_config stm32h7_dac_driver_config_t;
-
 typedef struct stm32h7_dac_priv_storage
 {
   _Alignas(8) uint8_t opaque[256]; /* Guarded by _Static_assert in stm32h7_dac.c */

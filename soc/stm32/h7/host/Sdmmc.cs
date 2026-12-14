@@ -6,9 +6,9 @@ namespace ST.STM32.STM32H7.Host;
 
 public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
 {
-    public const uint MaxSdmmcKernelHz = 200_000_000u;
     public const uint IdentCeilingHz = 400_000u;
     public const uint MaxClkDiv = 0x3FFu;
+    public const uint Max25BitSectorAlignedBytes = 0x01FFFE00u; // 65535u * 512u
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string SdmmcHeader = "<arch/chip/stm32h7_sdmmc.h>";
@@ -85,8 +85,16 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         _ => SdmmcBusWidth.Width4Bit
     };
 
+    private uint? ResolvedIdmaMasterId =>
+        Transport == TransportMode.Dma && Instance.IdmaMasterId > 0u ? Instance.IdmaMasterId : null;
+
     protected override IChip Chip => Part;
-    protected override uint? IdmaMasterId => Instance.IdmaMasterId > 0u ? Instance.IdmaMasterId : null;
+    protected override uint? TxDmaMasterId => ResolvedIdmaMasterId;
+    protected override uint? RxDmaMasterId => ResolvedIdmaMasterId;
+    protected override ushort TxDmaAlignBytes => 4;
+    protected override ushort RxDmaAlignBytes => 4;
+    protected override uint TxDmaMaxStepBytes => Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => Max25BitSectorAlignedBytes;
     public override DriverRef Driver => DriverRef;
 
     public override IDeviceNode Bind(NodeBindContext ctx)
@@ -206,6 +214,14 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                 $"SDMMC '{Name}' ({Instance.Name}) requires an enabled firmware SDMMC kernel clock (SdmmcSource = Pll1Q or Pll2R), got 0 Hz.");
             return;
         }
+        var profile = plan.LineProfile ?? Part.LineProfile;
+        uint maxKernelHz = profile.MaxSdmmcKernelHz;
+        if (fwSdmmcHz > maxKernelHz)
+        {
+            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                $"SDMMC '{Name}' ({Instance.Name}) firmware kernel clock ({fwSdmmcHz} Hz) exceeds {profile.LineName} limit ({maxKernelHz} Hz).");
+            return;
+        }
         uint devSdmmcHz = clk.HasZeroDivider() ? fwSdmmcHz : clk.SdmmcKernelHz(Instance);
         if (devSdmmcHz != fwSdmmcHz)
         {
@@ -220,10 +236,16 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         ValidationContext ctx)
     {
         uint fwSdmmcHz = fwClock.Plan.SdmmcKerHz;
+        uint maxKernelHz = fwClock.Plan.MaxSdmmcKernelHz;
         if (fwSdmmcHz == 0u)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
                 "Firmware.AlsoSupport includes STM32H7_SDMMC, which requires an enabled firmware SDMMC kernel clock (SdmmcSource = Pll1Q or Pll2R), got 0 Hz.");
+        }
+        else if (fwSdmmcHz > maxKernelHz)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes STM32H7_SDMMC, but firmware SDMMC kernel clock ({fwSdmmcHz} Hz) exceeds {fwClock.Plan.LineProfile?.LineName ?? "STM32H7"} limit ({maxKernelHz} Hz).");
         }
     }
 
@@ -356,11 +378,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
                 $"SDMMC slot '{Name}' has an invalid GPIO electrical configuration.");
         }
 
-        if (IrqPriority is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"SDMMC slot '{Name}' ({Instance.Name}) NVIC priority ({IrqPriority}) must be within kernel-safe range 8..15.");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"SDMMC slot '{Name}' ({Instance.Name}) NVIC priority", IrqPriority);
 
         if (clockPlan.HasZeroDivider())
         {
@@ -373,15 +391,16 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             {
                 clockPlan.Validate();
                 uint kernelHz = clockPlan.SdmmcKernelHz(Instance);
+                uint maxKernelHz = Part.LineProfile.MaxSdmmcKernelHz;
                 if (kernelHz == 0u)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                         $"SDMMC slot '{Name}' ({Instance.Name}) kernel clock is 0 Hz; configure ClockPlan.SdmmcSource = SdmmcClockSource.Pll1Q or Pll2R.");
                 }
-                else if (kernelHz > MaxSdmmcKernelHz)
+                else if (kernelHz > maxKernelHz)
                 {
                     ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"SDMMC slot '{Name}' ({Instance.Name}) kernel clock ({kernelHz} Hz) exceeds DS13313 limit ({MaxSdmmcKernelHz} Hz).");
+                        $"SDMMC slot '{Name}' ({Instance.Name}) kernel clock ({kernelHz} Hz) exceeds {Part.LineProfile.LineName} limit ({maxKernelHz} Hz).");
                 }
                 else
                 {

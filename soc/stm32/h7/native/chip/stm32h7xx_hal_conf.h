@@ -10,16 +10,22 @@
 #endif
 
 #define HAL_MODULE_ENABLED
-#define HAL_UART_MODULE_ENABLED
-#define HAL_SPI_MODULE_ENABLED
+#ifdef CONFIG_STM32H7_UART
+#  define HAL_UART_MODULE_ENABLED
+#endif
+#ifdef CONFIG_STM32H7_SPI
+#  define HAL_SPI_MODULE_ENABLED
+#endif
 #ifdef CONFIG_STM32H7_I2C
 #  define HAL_I2C_MODULE_ENABLED
 #endif
+#ifdef CONFIG_STM32H7_SDMMC
 /* Opens stm32h7xx_ll_sdmmc.c compile gate only; HAL_SD state machine is unused ([D-9]) */
-#define HAL_SD_MODULE_ENABLED
+#  define HAL_SD_MODULE_ENABLED
+#endif
 #ifdef CONFIG_STM32H7_USB_DEVICE
-/* Opens stm32h7xx_ll_usb.c and stm32h7xx_hal_pcd_ex.c compile gates only;
- * stm32h7xx_hal_pcd.c is NOT compiled (ST LL Plan A).
+/* Opens stm32h7xx_ll_usb.c compile gate only; stm32h7xx_hal_pcd.c and
+ * stm32h7xx_hal_pcd_ex.c are NOT compiled (ST LL Plan A).
  */
 #  define HAL_PCD_MODULE_ENABLED
 #endif
@@ -36,8 +42,8 @@
 #ifdef CONFIG_STM32H7_ETH
 #  define HAL_ETH_MODULE_ENABLED
 #endif
-#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_QSPI_FLASH) || \
-    defined(CONFIG_STM32H7_JPEG)
+#if defined(CONFIG_STM32H7_FMC_SDRAM) || defined(CONFIG_STM32H7_OSPI_FLASH) || \
+    defined(CONFIG_STM32H7_QSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
 #  define HAL_MDMA_MODULE_ENABLED
 #endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
@@ -46,7 +52,7 @@
 #ifdef CONFIG_STM32H7_QSPI_FLASH
 #  define HAL_QSPI_MODULE_ENABLED
 #endif
-#if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
+#ifdef CONFIG_STM32H7_LTDC
 #  define HAL_LTDC_MODULE_ENABLED
 #endif
 #ifdef CONFIG_STM32H7_DMA2D
@@ -111,12 +117,18 @@ extern uint32_t g_stm32h7_hse_hz;
 #define USE_SPI_CRC                     0U
 #define USE_SD_TRANSCEIVER              0U
 #define USE_SDIO_TRANSCEIVER            0U
-#define USE_HAL_UART_REGISTER_CALLBACKS 0U
-#define USE_HAL_SPI_REGISTER_CALLBACKS  0U
+#ifdef CONFIG_STM32H7_UART
+#  define USE_HAL_UART_REGISTER_CALLBACKS 0U
+#endif
+#ifdef CONFIG_STM32H7_SPI
+#  define USE_HAL_SPI_REGISTER_CALLBACKS  0U
+#endif
 #ifdef CONFIG_STM32H7_I2C
 #  define USE_HAL_I2C_REGISTER_CALLBACKS 0U
 #endif
-#define USE_HAL_PCD_REGISTER_CALLBACKS  0U
+#ifdef CONFIG_STM32H7_USB_DEVICE
+#  define USE_HAL_PCD_REGISTER_CALLBACKS  0U
+#endif
 #ifdef CONFIG_STM32H7_FMC_SDRAM
 #  define USE_HAL_SDRAM_REGISTER_CALLBACKS 0U
 #endif
@@ -130,9 +142,11 @@ extern uint32_t g_stm32h7_hse_hz;
 #ifdef CONFIG_STM32H7_ETH
 #  define USE_HAL_ETH_REGISTER_CALLBACKS 0U
 #  define ETH_MDIO_BUS_TIMEOUT           5U
+#  define ETH_TX_DESC_CNT                2U
+#  define ETH_RX_DESC_CNT                2U
 #endif
-#if defined(CONFIG_STM32H7_OSPI_FLASH) || defined(CONFIG_STM32H7_QSPI_FLASH) || \
-    defined(CONFIG_STM32H7_JPEG)
+#if defined(CONFIG_STM32H7_FMC_SDRAM) || defined(CONFIG_STM32H7_OSPI_FLASH) || \
+    defined(CONFIG_STM32H7_QSPI_FLASH) || defined(CONFIG_STM32H7_JPEG)
 #  define USE_HAL_MDMA_REGISTER_CALLBACKS 0U
 #endif
 #ifdef CONFIG_STM32H7_OSPI_FLASH
@@ -141,7 +155,7 @@ extern uint32_t g_stm32h7_hse_hz;
 #ifdef CONFIG_STM32H7_QSPI_FLASH
 #  define USE_HAL_QSPI_REGISTER_CALLBACKS 0U
 #endif
-#if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
+#ifdef CONFIG_STM32H7_LTDC
 #  define USE_HAL_LTDC_REGISTER_CALLBACKS 0U
 #endif
 #ifdef CONFIG_STM32H7_DMA2D
@@ -174,12 +188,18 @@ extern uint32_t g_stm32h7_hse_hz;
 #include <stm32h7xx_hal_gpio.h>
 #include <stm32h7xx_hal_cortex.h>
 #include <stm32h7xx_hal_dma.h>
-#include <stm32h7xx_hal_uart.h>
-#include <stm32h7xx_hal_spi.h>
+#ifdef CONFIG_STM32H7_UART
+#  include <stm32h7xx_hal_uart.h>
+#endif
+#ifdef CONFIG_STM32H7_SPI
+#  include <stm32h7xx_hal_spi.h>
+#endif
 #ifdef CONFIG_STM32H7_I2C
 #  include <stm32h7xx_hal_i2c.h>
 #endif
-#include <stm32h7xx_ll_sdmmc.h>
+#ifdef CONFIG_STM32H7_SDMMC
+#  include <stm32h7xx_ll_sdmmc.h>
+#endif
 #ifdef CONFIG_STM32H7_USB_DEVICE
 #  include <stm32h7xx_hal_pcd.h>
 #endif
@@ -206,7 +226,7 @@ extern uint32_t g_stm32h7_hse_hz;
 #ifdef CONFIG_STM32H7_QSPI_FLASH
 #  include <stm32h7xx_hal_qspi.h>
 #endif
-#if defined(CONFIG_STM32H7_LTDC) || defined(CONFIG_OS_DISPLAY)
+#ifdef CONFIG_STM32H7_LTDC
 #  include <stm32h7xx_hal_ltdc.h>
 #endif
 #ifdef CONFIG_STM32H7_DMA2D

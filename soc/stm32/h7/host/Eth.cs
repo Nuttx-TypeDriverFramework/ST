@@ -4,10 +4,11 @@ using CSConfig.NuttX.Families;
 
 namespace ST.STM32.STM32H7.Host;
 
-public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer
+public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer, IStm32H7ClockConsumer
 {
     public const uint DescriptorStrideBytes = 32u;
     public const uint FrameBufferBytes = 1536u;
+    public const uint MinMdioHclkHz = 20_000_000u;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
     private const string EthHeader = "<arch/chip/stm32h7_eth.h>";
@@ -183,6 +184,12 @@ public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer
                 $"ETH peripheral '{Instance.Name}' belongs to '{Instance.Part.Part}', expected '{Part.Part}'.");
         }
 
+        if (!Rmii)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"ETH '{Name}' ({Instance.Name}) only supports RMII mode (Rmii must be true; MII is unsupported on STM32H7).");
+        }
+
         if (Instance.RegisterBase == 0u || Instance.DmaMasterId == 0u)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
@@ -236,32 +243,54 @@ public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer
             }
         }
 
-        if (NvicPriority is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"ETH '{Name}' ({Instance.Name}) NVIC priority ({NvicPriority}) must be within kernel-safe range 8..15.");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"ETH '{Name}' ({Instance.Name}) NVIC priority", NvicPriority);
 
-        if (clockPlan.HasZeroDivider())
+        ValidateAgainstClockPlan(clockPlan, ctx);
+    }
+
+    public void ValidateAgainstClockPlan(Stm32H7ClockPlan plan, ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (plan.HasZeroDivider())
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
                 $"ETH '{Name}' cannot validate HCLK/MDC divider because the clock plan contains a zero divider.");
+            return;
         }
-        else
+
+        try
         {
-            try
+            plan.Validate();
+            if (plan.HclkHz < MinMdioHclkHz)
             {
-                clockPlan.Validate();
-                if (clockPlan.HclkHz < 20_000_000u)
-                {
-                    ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                        $"ETH '{Name}' requires AHB HCLK >= 20 MHz for MDIO CSR clock range, got {clockPlan.HclkHz} Hz.");
-                }
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
+                    $"ETH '{Name}' requires AHB HCLK >= 20 MHz for MDIO CSR clock range, got {plan.HclkHz} Hz.");
             }
-            catch (InvalidDataException ex)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
-            }
+        }
+        catch (InvalidDataException ex)
+        {
+            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+        }
+    }
+
+    internal static void ValidateAlsoSupportClock(
+        Stm32H7FirmwareClockContext fwClock,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(fwClock);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (fwClock.HasZeroDivider)
+            return;
+
+        if (fwClock.Plan.HclkHz < MinMdioHclkHz)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol}, which requires AHB HCLK >= 20 MHz for MDIO CSR clock range, got {fwClock.Plan.HclkHz} Hz.");
         }
     }
 

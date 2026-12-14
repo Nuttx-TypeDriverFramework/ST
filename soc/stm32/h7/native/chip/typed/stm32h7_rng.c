@@ -7,12 +7,11 @@
  *    macro RNG_CR_CONDRST (zero part-number #ifdefs).
  *  - 100% ST official HAL_RNG_* APIs & __HAL_RNG_* macros (zero raw register
  *    writes; defective stm32h7xx_hal_rng_ex.c is physically excluded at build).
- *  - Closes all 8 audited ST HAL RNG hazards (H1..H8) plus live HAL_ERROR with
- *    HAL_RNG_ERROR_TIMEOUT routing into the finite-deadline / 5x2ms stall
- *    watchdog.
+ *  - Closes all 8 audited ST HAL RNG hazards (H1..H8), keeps recover_budget
+ *    strictly per-slice (RNG-P2-1), and tracks explicit needs_recovery state
+ *    instead of leaking implicit HAL_RNG_STATE_BUSY (RNG-P2-3).
  *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); session-parked AHB2
- *    clock gating (0 standby power when open_sessions == 0); forward-secrecy
- *    zeroization of hrng.RandomNumber, prev_word, and stack temporaries.
+ *    clock gating; forward-secrecy zeroization of entropy words.
  */
 #include <nuttx/config.h>
 #include <nuttx/typed/backend/rng.h>
@@ -28,10 +27,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <stm32h7_cmsis.h>
+#include <stm32h7xx_ll_rng.h>
 
 #define STM32H7_RNG_MAX_CLOCK_HZ       UINT32_C(48000000)
 #define STM32H7_RNG_MAX_RECOVER_TRIES  3u
-#define STM32H7_RNG_MAX_STALL_RETRIES  5u /* 5 x 2 ms HAL tick timeout = 10 ms */
+#define STM32H7_RNG_STALL_TIMEOUT_MS   UINT32_C(10)
 
 #if defined(RNG_CR_CONDRST)
 #  define STM32H7_RNG_CAPS \
@@ -51,14 +51,14 @@
 
 typedef struct stm32h7_rng_state
 {
-  os_rng_backend                          backend;
-  const os_device_desc                   *dev;
-  const struct stm32h7_rng_driver_config *cfg;
-  RNG_HandleTypeDef                       hrng;
-  uint32_t                                prev_word;
-  uint8_t                                 repeat_run;
-  bool                                    has_prev_word;
-  bool                                    clock_enabled;
+  os_rng_backend        backend;
+  const os_device_desc *dev;
+  RNG_HandleTypeDef     hrng;
+  uint32_t              prev_word;
+  uint8_t               repeat_run;
+  bool                  has_prev_word;
+  bool                  clock_enabled;
+  bool                  needs_recovery;
 } stm32h7_rng_state;
 
 _Static_assert(sizeof(stm32h7_rng_state) <= sizeof(stm32h7_rng_priv_storage),
@@ -82,14 +82,12 @@ static inline void stm32h7_rng_zeroize_u32(volatile uint32_t *p)
   *p = 0u;
 }
 
-static inline bool stm32h7_rng_finite_expired(os_deadline deadline)
+static inline bool rng_deadline_finite_expired(os_deadline deadline)
 {
-  return deadline.monotonic_ns != 0u &&
-         deadline.monotonic_ns != UINT64_MAX &&
-         os_typed_now_ns() >= deadline.monotonic_ns;
+  return deadline.monotonic_ns != 0u && os_typed_deadline_expired(deadline);
 }
 
-/* H6: guarantee RNGEN cleared and handle reset/unlocked even if HAL_RNG_DeInit fails */
+/* H6: guarantee RNGEN cleared and handle reset/unlocked even if DeInit fails */
 static void stm32h7_rng_deinit_safe(RNG_HandleTypeDef *hrng)
 {
   if (HAL_RNG_DeInit(hrng) != HAL_OK)
@@ -100,57 +98,75 @@ static void stm32h7_rng_deinit_safe(RNG_HandleTypeDef *hrng)
     }
 }
 
+/* Fault-first LL classifier: clock errors (CEIS/CECS) ALWAYS outrank seed errors. */
+static os_rng_error_detail rng_check_fault_ll(const RNG_TypeDef *inst)
+{
+  if (LL_RNG_IsActiveFlag_CEIS(inst) != 0u ||
+      LL_RNG_IsActiveFlag_CECS(inst) != 0u)
+    {
+      return OS_RNG_ERR_CLOCK_ERROR;
+    }
+
+  if (LL_RNG_IsActiveFlag_SEIS(inst) != 0u ||
+      LL_RNG_IsActiveFlag_SECS(inst) != 0u)
+    {
+      return OS_RNG_ERR_SEED_ERROR;
+    }
+
+  return OS_RNG_ERR_NONE;
+}
+
+static os_rng_error_detail rng_check_fault(const RNG_HandleTypeDef *hrng,
+                                           uint32_t hal_err)
+{
+  os_rng_error_detail ll_fault = rng_check_fault_ll(hrng->Instance);
+
+  if (ll_fault != OS_RNG_ERR_NONE)
+    {
+      return ll_fault;
+    }
+
+  if ((hal_err & HAL_RNG_ERROR_CLOCK) != 0u)
+    {
+      return OS_RNG_ERR_CLOCK_ERROR;
+    }
+
+  if ((hal_err & STM32H7_RNG_SEED_ERR_MASK) != 0u)
+    {
+      return OS_RNG_ERR_SEED_ERROR;
+    }
+
+  return OS_RNG_ERR_NONE;
+}
+
 /* H5: inspect live CEI/CECS/SEI/SECS before DeInit can wipe CR/SR, and verify
  * clean status even when HAL_RNG_Init() returns HAL_OK.
  */
 static os_result stm32h7_rng_init_checked(stm32h7_rng_state *st)
 {
   HAL_StatusTypeDef hal_rc;
+  os_rng_error_detail fault;
 
   __HAL_RNG_RESET_HANDLE_STATE(&st->hrng);
   __HAL_UNLOCK(&st->hrng);
   st->hrng.Init.ClockErrorDetection = RNG_CED_ENABLE;
 
   hal_rc = HAL_RNG_Init(&st->hrng);
-  if (hal_rc != HAL_OK)
+  fault  = rng_check_fault(&st->hrng,
+                           (hal_rc != HAL_OK) ? HAL_RNG_GetError(&st->hrng) : 0u);
+  if (fault != OS_RNG_ERR_NONE)
     {
-      bool clk_fault =
-          (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET) ||
-          (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET);
-      bool seed_fault =
-          (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET) ||
-          (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET);
-      uint32_t hal_err = HAL_RNG_GetError(&st->hrng);
-
-      if (clk_fault || (hal_err & HAL_RNG_ERROR_CLOCK) != 0u)
-        {
-          return rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
-        }
-
-      if (seed_fault || (hal_err & STM32H7_RNG_SEED_ERR_MASK) != 0u)
-        {
-          return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-        }
-
-      return rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT);
+      return rng_err(OS_IO_ERROR, fault);
     }
 
-  if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET ||
-      __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET)
-    {
-      return rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
-    }
-
-  if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET ||
-      __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET)
-    {
-      return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-    }
-
-  return OS_RESULT_OK;
+  return (hal_rc == HAL_OK)
+           ? OS_RESULT_OK
+           : rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT);
 }
 
-/* H2/H3/H5/H6: bounded DeInit + Init seed-error recovery (never HAL_RNGEx_RecoverSeedError) */
+/* H2/H3/H5/H6: bounded per-slice DeInit + Init seed-error recovery
+ * (never HAL_RNGEx_RecoverSeedError). Clears needs_recovery only on OS_OK.
+ */
 static os_result stm32h7_rng_recover(stm32h7_rng_state *st,
                                      os_deadline deadline,
                                      os_rng_slice_diag *diag,
@@ -159,8 +175,9 @@ static os_result stm32h7_rng_recover(stm32h7_rng_state *st,
   while (*recover_budget < STM32H7_RNG_MAX_RECOVER_TRIES)
     {
       os_result rc;
+      os_rng_error_detail d;
 
-      if (stm32h7_rng_finite_expired(deadline))
+      if (rng_deadline_finite_expired(deadline))
         {
           return rng_res(OS_TIMEOUT);
         }
@@ -171,10 +188,12 @@ static os_result stm32h7_rng_recover(stm32h7_rng_state *st,
       if (rc.code == OS_OK)
         {
           stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
+          st->needs_recovery = false;
           return OS_RESULT_OK;
         }
 
-      if (os_rng_result_detail(rc) == OS_RNG_ERR_CLOCK_ERROR)
+      d = os_rng_result_detail(rc);
+      if (d == OS_RNG_ERR_CLOCK_ERROR)
         {
           if (diag != NULL)
             {
@@ -183,13 +202,106 @@ static os_result stm32h7_rng_recover(stm32h7_rng_state *st,
           return rc;
         }
 
-      if (os_rng_result_detail(rc) == OS_RNG_ERR_SEED_ERROR && diag != NULL)
+      if (d == OS_RNG_ERR_SEED_ERROR && diag != NULL)
         {
           diag->seed_errors++;
         }
     }
 
   return rng_err(OS_IO_ERROR, OS_RNG_ERR_RECOVER_FAIL);
+}
+
+static os_result rng_handle_fault(stm32h7_rng_state *st,
+                                  os_rng_error_detail detail,
+                                  os_deadline deadline,
+                                  os_rng_slice_diag *diag,
+                                  uint32_t *recover_budget)
+{
+  if (detail == OS_RNG_ERR_CLOCK_ERROR)
+    {
+      if (diag != NULL)
+        {
+          diag->clock_errors++;
+        }
+      return rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
+    }
+
+  if (diag != NULL)
+    {
+      diag->seed_errors++;
+    }
+
+  st->needs_recovery = true;
+  if (deadline.monotonic_ns == 0u)
+    {
+      /* OS_DEADLINE_IMMEDIATE (RM0468 §36.3.7): never block in DeInit+Init
+       * and never clear latched SEIS; reset/unlock handle deterministically
+       * so implicit HAL_RNG_STATE_BUSY never leaks across calls (RNG-P2-3).
+       */
+      __HAL_RNG_RESET_HANDLE_STATE(&st->hrng);
+      __HAL_UNLOCK(&st->hrng);
+      return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
+    }
+
+  return stm32h7_rng_recover(st, deadline, diag, recover_budget);
+}
+
+/* LL-only single-word TRNG extraction shared by runtime generation and
+ * boot-time silicon CRNGT probe. Polls CEIS/CECS/SEIS/SECS/DRDY against
+ * deadline (no block or SEIS clear if immediate), reads DR, re-checks fault
+ * flags (H1), and zeroizes volatile locals on every exit.
+ */
+static os_result rng_read_word_ll(stm32h7_rng_state *st,
+                                  os_deadline deadline,
+                                  uint32_t *out_word)
+{
+  const RNG_TypeDef *inst = st->hrng.Instance;
+  os_deadline stall_dl = OS_DEADLINE_MS(STM32H7_RNG_STALL_TIMEOUT_MS);
+  volatile uint32_t raw = 0u;
+  os_rng_error_detail fault;
+
+  for (;;)
+    {
+      fault = rng_check_fault_ll(inst);
+      if (fault != OS_RNG_ERR_NONE)
+        {
+          return rng_err(OS_IO_ERROR, fault);
+        }
+
+      if (rng_deadline_finite_expired(deadline))
+        {
+          return rng_res(OS_TIMEOUT);
+        }
+
+      if (LL_RNG_IsActiveFlag_DRDY(inst) != 0u)
+        {
+          break;
+        }
+
+      if (deadline.monotonic_ns == 0u)
+        {
+          return rng_res(OS_BUSY);
+        }
+
+      if (os_typed_deadline_expired(stall_dl))
+        {
+          return rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT);
+        }
+    }
+
+  raw = LL_RNG_ReadRandData32(inst);
+
+  /* H1: post-read double check of CEIS/CECS and SEIS/SECS (crucial on H743) */
+  fault = rng_check_fault_ll(inst);
+  if (fault != OS_RNG_ERR_NONE)
+    {
+      stm32h7_rng_zeroize_u32(&raw);
+      return rng_err(OS_IO_ERROR, fault);
+    }
+
+  *out_word = raw;
+  stm32h7_rng_zeroize_u32(&raw);
+  return OS_RESULT_OK;
 }
 
 static os_result stm32h7_rng_session_open(os_rng_backend *backend)
@@ -210,9 +322,10 @@ static os_result stm32h7_rng_session_open(os_rng_backend *backend)
     }
 
   stm32h7_rng_zeroize_u32(&st->prev_word);
-  st->has_prev_word = false;
-  st->repeat_run    = 0u;
-  st->clock_enabled = true;
+  st->has_prev_word  = false;
+  st->repeat_run     = 0u;
+  st->needs_recovery = false;
+  st->clock_enabled  = true;
   return OS_RESULT_OK;
 }
 
@@ -232,8 +345,9 @@ static void stm32h7_rng_session_close(os_rng_backend *backend)
   /* H8: wipe cached entropy from .bss */
   stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
   stm32h7_rng_zeroize_u32(&st->prev_word);
-  st->has_prev_word = false;
-  st->repeat_run    = 0u;
+  st->has_prev_word  = false;
+  st->repeat_run     = 0u;
+  st->needs_recovery = false;
 }
 
 static os_result stm32h7_rng_generate(os_rng_backend *backend,
@@ -244,8 +358,7 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
 {
   stm32h7_rng_state *st;
   size_t off = 0u;
-  uint32_t stall_retries = 0u;
-  uint32_t recover_budget = 0u;
+  uint32_t recover_budget = 0u; /* Strictly per-slice (RNG-P2-1) */
 
   if (backend == NULL || buf == NULL || len == 0u)
     {
@@ -260,207 +373,44 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
 
   while (off < len)
     {
-      uint32_t word = 0u;
-      HAL_StatusTypeDef hal_rc;
+      volatile uint32_t word = 0u;
+      uint32_t clean_word;
+      os_rng_error_detail fault;
+      os_result rc;
       size_t take;
 
-      /* 1. Fault-first: clock error (CEIS/CECS) NEVER masked as OS_BUSY */
-      if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET ||
-          __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET)
+      /* 1. Fault-first check (clock > seed > pending needs_recovery) */
+      fault = rng_check_fault_ll(st->hrng.Instance);
+      if (fault == OS_RNG_ERR_NONE && st->needs_recovery)
         {
-          if (diag != NULL)
-            {
-              diag->clock_errors++;
-            }
-          return rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
+          fault = OS_RNG_ERR_SEED_ERROR;
+        }
+      if (fault != OS_RNG_ERR_NONE)
+        {
+          OS_TRY(rng_handle_fault(st, fault, deadline, diag, &recover_budget));
+          continue;
         }
 
-      /* 2. Fault-first: seed/health error (SEIS/SECS) */
-      if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET ||
-          __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET)
+      /* 2. LL-only DRDY poll + DR read + post-read fault check */
+      clean_word = 0u;
+      rc = rng_read_word_ll(st, deadline, &clean_word);
+      if (rc.code != OS_OK)
         {
-          if (diag != NULL)
+          stm32h7_rng_zeroize_u32(&clean_word);
+          fault = os_rng_result_detail(rc);
+          if (rc.code == OS_IO_ERROR &&
+              (fault == OS_RNG_ERR_CLOCK_ERROR ||
+               fault == OS_RNG_ERR_SEED_ERROR))
             {
-              diag->seed_errors++;
-            }
-
-          if (deadline.monotonic_ns == 0u)
-            {
-              /* OS_DEADLINE_IMMEDIATE: NEVER block in DeInit+Init, and NEVER
-               * clear SEIS or fall through to read unconditioned RNG->DR.
-               */
-              return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-            }
-          else
-            {
-              os_result rec = stm32h7_rng_recover(st,
-                                                  deadline,
-                                                  diag,
-                                                  &recover_budget);
-              if (rec.code != OS_OK)
-                {
-                  return rec;
-                }
+              OS_TRY(rng_handle_fault(st, fault, deadline, diag,
+                                      &recover_budget));
               continue;
             }
+          return rc;
         }
 
-      /* 3. Non-blocking DRDY check (IMMEDIATE) / finite deadline check */
-      if (deadline.monotonic_ns == 0u)
-        {
-          if (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_DRDY) == RESET)
-            {
-              return rng_res(OS_BUSY);
-            }
-        }
-      else if (stm32h7_rng_finite_expired(deadline))
-        {
-          return rng_res(OS_TIMEOUT);
-        }
-
-      /* 4. Official HAL word extraction */
-      hal_rc = HAL_RNG_GenerateRandomNumber(&st->hrng, &word);
-      if (hal_rc != HAL_OK)
-        {
-          uint32_t hal_err = HAL_RNG_GetError(&st->hrng);
-          bool live_clk =
-              (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET) ||
-              (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET);
-          bool live_seed =
-              (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET) ||
-              (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET);
-
-          stm32h7_rng_zeroize_u32(&word);
-          stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
-          __HAL_UNLOCK(&st->hrng);
-
-          /* Check live CEI/CECS FIRST */
-          if (live_clk || (hal_err & HAL_RNG_ERROR_CLOCK) != 0u)
-            {
-              if (diag != NULL)
-                {
-                  diag->clock_errors++;
-                }
-              return rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
-            }
-
-          /* Check live SEI/SECS & H7 HAL_RNG_ERROR_SEED / RECOVERSEED */
-          if (live_seed || (hal_err & STM32H7_RNG_SEED_ERR_MASK) != 0u)
-            {
-              if (diag != NULL)
-                {
-                  diag->seed_errors++;
-                }
-
-              if (deadline.monotonic_ns == 0u)
-                {
-                  return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-                }
-
-              {
-                os_result rec = stm32h7_rng_recover(st,
-                                                    deadline,
-                                                    diag,
-                                                    &recover_budget);
-                if (rec.code != OS_OK)
-                  {
-                    return rec;
-                  }
-                continue;
-              }
-            }
-
-          /* Live HAL_RNG_GenerateRandomNumber returns HAL_ERROR (never
-           * HAL_TIMEOUT) with hrng->ErrorCode == HAL_RNG_ERROR_TIMEOUT.
-           * Route both into finite-deadline check + 5x2 ms stall watchdog.
-           */
-          if (hal_rc == HAL_TIMEOUT ||
-              (hal_err & HAL_RNG_ERROR_TIMEOUT) != 0u)
-            {
-              if (stm32h7_rng_finite_expired(deadline))
-                {
-                  return rng_res(OS_TIMEOUT);
-                }
-
-              if (deadline.monotonic_ns == 0u)
-                {
-                  return rng_res(OS_BUSY);
-                }
-
-              stall_retries++;
-              if (stall_retries >= STM32H7_RNG_MAX_STALL_RETRIES)
-                {
-                  return rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT);
-                }
-              continue;
-            }
-
-          /* Recover handle if a prior IMMEDIATE seed error left State=BUSY */
-          if ((hal_err & HAL_RNG_ERROR_BUSY) != 0u)
-            {
-              if (deadline.monotonic_ns == 0u)
-                {
-                  return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-                }
-              {
-                os_result rec = stm32h7_rng_recover(st,
-                                                    deadline,
-                                                    diag,
-                                                    &recover_budget);
-                if (rec.code != OS_OK)
-                  {
-                    return rec;
-                  }
-                continue;
-              }
-            }
-
-          return rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT);
-        }
-
-      /* H1: post-read double check of CEIS/CECS and SEIS/SECS (crucial on H743) */
-      if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET ||
-          __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET)
-        {
-          stm32h7_rng_zeroize_u32(&word);
-          stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
-          if (diag != NULL)
-            {
-              diag->clock_errors++;
-            }
-          return rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
-        }
-
-      if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET ||
-          __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET)
-        {
-          stm32h7_rng_zeroize_u32(&word);
-          stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
-          if (diag != NULL)
-            {
-              diag->seed_errors++;
-            }
-
-          if (deadline.monotonic_ns == 0u)
-            {
-              /* Keep SEIS latched until conditioning recovery runs on a
-               * non-immediate call or session reopen.
-               */
-              return rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
-            }
-
-          {
-            os_result rec = stm32h7_rng_recover(st,
-                                                deadline,
-                                                diag,
-                                                &recover_budget);
-            if (rec.code != OS_OK)
-              {
-                return rec;
-              }
-            continue;
-          }
-        }
+      word = clean_word;
+      stm32h7_rng_zeroize_u32(&clean_word);
 
       /* NIST SP800-90B RCT stuck-output guard (C = 3 identical 32-bit words) */
       if (st->has_prev_word && word == st->prev_word)
@@ -471,8 +421,9 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
               stm32h7_rng_zeroize_u32(&word);
               stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
               stm32h7_rng_zeroize_u32(&st->prev_word);
-              st->has_prev_word = false;
-              st->repeat_run    = 0u;
+              st->has_prev_word  = false;
+              st->repeat_run     = 0u;
+              st->needs_recovery = true;
               return rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT);
             }
         }
@@ -483,16 +434,17 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
           st->repeat_run    = 0u;
         }
 
-      take = (len - off >= sizeof(word)) ? sizeof(word) : (len - off);
-      memcpy(buf + off, &word, take);
+      clean_word = word;
+      take = (len - off >= sizeof(clean_word)) ? sizeof(clean_word)
+                                               : (len - off);
+      memcpy(buf + off, &clean_word, take);
 
-      /* H8: immediately zeroize local word and HAL .bss cache */
+      /* H8: immediately zeroize local entropy words and HAL .bss cache */
       stm32h7_rng_zeroize_u32(&word);
+      stm32h7_rng_zeroize_u32(&clean_word);
       stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
 
       off += take;
-      stall_retries = 0u;
-      recover_budget = 0u;
     }
 
   return OS_RESULT_OK;
@@ -527,41 +479,14 @@ static os_result stm32h7_rng_probe_silicon(stm32h7_rng_state *st)
   if (rc.code == OS_OK)
     {
       uint32_t *words[2] = { &w0, &w1 };
+      os_deadline probe_dl = OS_DEADLINE_MS(20u);
       uint32_t i;
 
       for (i = 0u; i < 2u; i++)
         {
-          HAL_StatusTypeDef hal_rc =
-              HAL_RNG_GenerateRandomNumber(&st->hrng, words[i]);
-          if (hal_rc != HAL_OK)
+          rc = rng_read_word_ll(st, probe_dl, words[i]);
+          if (rc.code != OS_OK)
             {
-              bool clk_fault =
-                  (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET) ||
-                  (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET) ||
-                  ((HAL_RNG_GetError(&st->hrng) & HAL_RNG_ERROR_CLOCK) != 0u);
-              bool seed_fault =
-                  (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET) ||
-                  (__HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET) ||
-                  ((HAL_RNG_GetError(&st->hrng) & STM32H7_RNG_SEED_ERR_MASK) != 0u);
-              rc = clk_fault
-                     ? rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR)
-                     : (seed_fault
-                          ? rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR)
-                          : rng_err(OS_IO_ERROR, OS_RNG_ERR_HW_FAULT));
-              break;
-            }
-
-          if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_CEI) != RESET ||
-              __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_CECS) != RESET)
-            {
-              rc = rng_err(OS_IO_ERROR, OS_RNG_ERR_CLOCK_ERROR);
-              break;
-            }
-
-          if (__HAL_RNG_GET_IT(&st->hrng, RNG_IT_SEI) != RESET ||
-              __HAL_RNG_GET_FLAG(&st->hrng, RNG_FLAG_SECS) != RESET)
-            {
-              rc = rng_err(OS_IO_ERROR, OS_RNG_ERR_SEED_ERROR);
               break;
             }
         }
@@ -615,7 +540,6 @@ static os_result stm32h7_rng_probe(
   st = (stm32h7_rng_state *)(uintptr_t)dev->drv_priv;
   memset(st, 0, sizeof(*st));
   st->dev           = dev;
-  st->cfg           = cfg;
   /* Must assign Instance before any HAL_RNG_* call */
   st->hrng.Instance = cfg->instance;
 

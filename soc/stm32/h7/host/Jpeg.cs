@@ -6,8 +6,8 @@ namespace ST.STM32.STM32H7.Host;
 
 public sealed record Jpeg : JpegNodeBase
 {
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
     public const byte DefaultNvicPriority = 11;
 
     // lcm(384, 256, 192, 64, 32) = 768 B; max <= 64,512 B (84 * 768 < 65,536 B MDMA BNDT ceiling).
@@ -176,9 +176,27 @@ public sealed record Jpeg : JpegNodeBase
         }
     }
 
+    internal static void ValidateAlsoSupportClock(
+        Stm32H7FirmwareClockContext fwClock,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        if (fwClock.Plan.LineProfile is not { HasJpeg: true })
+        {
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Firmware.AlsoSupport includes STM32H7_JPEG, which is not supported on SoC line '{fwClock.Plan.LineProfile?.LineName ?? "unknown"}'.");
+        }
+    }
+
     public override void Validate(ValidationContext ctx)
     {
         base.Validate(ctx);
+
+        if (!Part.LineProfile.HasJpeg)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"JPEG '{Name}' is not supported on '{Part.Part}' ({Part.LineProfile.LineName}).");
+        }
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
@@ -226,11 +244,7 @@ public sealed record Jpeg : JpegNodeBase
             ctx.Claim(new ResourceKey("mdma-channel", $"MDMA.CH{effOut.Number}"), Source, Name, "OSCFG_RESOURCE_CONFLICT");
         }
 
-        if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"JPEG '{Name}' NvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"JPEG '{Name}' NvicPriority", NvicPriority);
 
         uint align = EffectiveStorageAlign;
         if (McuBufBytes < MinMcuBufBytes || McuBufBytes > MaxMcuBufBytes ||

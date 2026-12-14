@@ -24,6 +24,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
+#include <arch/chip/stm32h7_clock.h>
 #include <arch/chip/stm32h7_fdcan.h>
 #include <arch/chip/stm32h7_irq.h>
 #include <arch/chip/stm32h7_variant.h>
@@ -34,10 +35,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "stm32h7_bus_irq_map.h"
 #include "stm32h7_res_helpers.h"
 #include <stm32h7_cmsis.h>
+#include <stm32h7_dwt_wait.h>
 
-#define STM32H7_MAX_FDCAN_PORTS      3u
 #define STM32H7_FDCAN_MAX_RAM_WORDS  2559u /* 2560 - 1 guard (ST HAL L6161) */
 #define STM32H7_FDCAN_MAX_STD_FILT   128u
 #define STM32H7_FDCAN_MAX_EXT_FILT   64u
@@ -64,6 +66,14 @@
 #define FDCAN_RXE_R1_DLC_S   16u
 #define FDCAN_RXE_R1_TS_M    UINT32_C(0x0000FFFF)
 
+#define STM32H7_FDCAN_POLL_MASK \
+  (FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST | \
+   FDCAN_FLAG_TX_COMPLETE           | \
+   FDCAN_FLAG_TX_FIFO_EMPTY         | \
+   FDCAN_FLAG_ERROR_WARNING         | \
+   FDCAN_FLAG_ERROR_PASSIVE         | \
+   FDCAN_FLAG_BUS_OFF)
+
 #define STM32H7_FDCAN_IT0_MASK \
   (FDCAN_IT_RX_FIFO0_NEW_MESSAGE  | \
    FDCAN_IT_RX_FIFO0_MESSAGE_LOST | \
@@ -84,10 +94,9 @@ typedef struct stm32h7_fdcan_port
   const os_device_desc                     *dev;
   const struct stm32h7_fdcan_driver_config *hw_cfg;
   const os_can_family_config_t             *fam_cfg;
-  os_can_dev                               *family_dev;
   FDCAN_HandleTypeDef                       hal;
   spinlock_t                                lock;
-  mutex_t                                   poll_lock;
+  mutex_t                                   poll_lock; /* Initialized iff Poll */
 
   os_can_mode                               active_mode;
   os_can_global_filter                      global_filter;
@@ -96,11 +105,12 @@ typedef struct stm32h7_fdcan_port
   uint32_t                                  rx_elmt_words;
   uint32_t                                  abort_gen;
   os_can_frame                              isr_rx_frame;
+  uint8_t                                   latched_lec;
+  uint8_t                                   latched_dlec;
   bool                                      filters_saved;
   bool                                      opened;
   bool                                      started;
   bool                                      irq_attached;
-  bool                                      poll_lock_init;
   bool                                      in_use;
 } stm32h7_fdcan_port;
 
@@ -109,10 +119,17 @@ _Static_assert(sizeof(stm32h7_fdcan_port) <= sizeof(stm32h7_fdcan_priv_storage),
 _Static_assert(_Alignof(stm32h7_fdcan_port) <= _Alignof(stm32h7_fdcan_priv_storage),
                "stm32h7_fdcan_priv_storage alignment insufficient");
 
+static spinlock_t g_fdcan_list_lock = SP_UNLOCKED;
 static stm32h7_fdcan_port *g_fdcan_port_head = NULL;
+
+static inline os_can_dev *fdcan_owner(const stm32h7_fdcan_port *port)
+{
+  return __atomic_load_n(&port->backend.owner, __ATOMIC_ACQUIRE);
+}
 
 static void fdcan_unlink_port(stm32h7_fdcan_port *port)
 {
+  irqstate_t flags = spin_lock_irqsave(&g_fdcan_list_lock);
   stm32h7_fdcan_port **pp = &g_fdcan_port_head;
 
   while (*pp != NULL)
@@ -121,27 +138,25 @@ static void fdcan_unlink_port(stm32h7_fdcan_port *port)
         {
           *pp = port->next;
           port->next = NULL;
-          return;
+          break;
         }
-
       pp = &(*pp)->next;
     }
+
+  port->in_use = false;
+  spin_unlock_irqrestore(&g_fdcan_list_lock, flags);
 }
 
 static FDCAN_GlobalTypeDef *expected_fdcan_instance(uint32_t instance_number)
 {
   switch (instance_number)
     {
-      case 1u:
-        return FDCAN1;
-      case 2u:
-        return FDCAN2;
+      case 1u: return FDCAN1;
+      case 2u: return FDCAN2;
 #ifdef FDCAN3
-      case 3u:
-        return FDCAN3;
+      case 3u: return FDCAN3;
 #endif
-      default:
-        return NULL;
+      default: return NULL;
     }
 }
 
@@ -161,25 +176,6 @@ static uint32_t expected_elmt_size_code(uint8_t bytes)
     }
 }
 
-static bool fdcan_quiesce_started(stm32h7_fdcan_port *port)
-{
-  irqstate_t flags;
-  bool was_started;
-
-  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
-    {
-      os_device_irq_disable(port->dev);
-    }
-
-  flags = spin_lock_irqsave(&port->lock);
-  was_started = port->started;
-  port->started = false;
-  port->tx_in_flight_mask = 0u;
-  spin_unlock_irqrestore(&port->lock, flags);
-
-  return was_started;
-}
-
 static uint32_t map_elmt_words(uint8_t payload_bytes)
 {
   return 2u + ((uint32_t)payload_bytes / 4u);
@@ -189,15 +185,11 @@ static uint32_t map_hal_mode(os_can_mode mode)
 {
   switch (mode)
     {
-      case OS_CAN_MODE_LISTEN_ONLY:
-        return FDCAN_MODE_BUS_MONITORING;
-      case OS_CAN_MODE_INTERNAL_LOOPBACK:
-        return FDCAN_MODE_INTERNAL_LOOPBACK;
-      case OS_CAN_MODE_EXTERNAL_LOOPBACK:
-        return FDCAN_MODE_EXTERNAL_LOOPBACK;
+      case OS_CAN_MODE_LISTEN_ONLY:       return FDCAN_MODE_BUS_MONITORING;
+      case OS_CAN_MODE_INTERNAL_LOOPBACK: return FDCAN_MODE_INTERNAL_LOOPBACK;
+      case OS_CAN_MODE_EXTERNAL_LOOPBACK: return FDCAN_MODE_EXTERNAL_LOOPBACK;
       case OS_CAN_MODE_NORMAL:
-      default:
-        return FDCAN_MODE_NORMAL;
+      default:                            return FDCAN_MODE_NORMAL;
     }
 }
 
@@ -212,8 +204,7 @@ static os_can_lec map_hal_lec(uint32_t hal_lec)
       case FDCAN_PROTOCOL_ERROR_BIT0:  return OS_CAN_LEC_BIT0;
       case FDCAN_PROTOCOL_ERROR_CRC:   return OS_CAN_LEC_CRC;
       case FDCAN_PROTOCOL_ERROR_NONE:
-      default:
-        return OS_CAN_LEC_NONE;
+      default:                         return OS_CAN_LEC_NONE;
     }
 }
 
@@ -226,23 +217,219 @@ static uint32_t popcount32(uint32_t v)
       v &= (v - 1u);
       c++;
     }
-
   return c;
+}
+
+static uint32_t fdcan_read_psr_locked(stm32h7_fdcan_port *port)
+{
+  uint32_t psr = port->hal.Instance->PSR;
+  uint8_t lec  = (uint8_t)((psr & FDCAN_PSR_LEC) >> FDCAN_PSR_LEC_Pos);
+  uint8_t dlec = (uint8_t)((psr & FDCAN_PSR_DLEC) >> FDCAN_PSR_DLEC_Pos);
+
+  if (lec != (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE)
+    {
+      port->latched_lec = lec;
+    }
+  if (dlec != (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE)
+    {
+      port->latched_dlec = dlec;
+    }
+
+  return psr;
+}
+
+static bool fdcan_abort_pending_tx_locked(stm32h7_fdcan_port *port,
+                                          uint32_t *out_aborted)
+{
+  FDCAN_GlobalTypeDef *inst = port->hal.Instance;
+  uint32_t hw_pending = 0u;
+  uint32_t pending;
+  bool drained = true;
+
+  if (inst != NULL)
+    {
+      hw_pending = inst->TXBRP & port->tx_all_mask;
+    }
+
+  pending = hw_pending | port->tx_in_flight_mask;
+
+  if (hw_pending != 0u)
+    {
+      stm32h7_dwt_wait_t wait;
+
+      (void)HAL_FDCAN_AbortTxRequest(&port->hal, hw_pending);
+      stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
+                             250u, 4096u);
+      while ((inst->TXBRP & hw_pending) != 0u &&
+             !stm32h7_dwt_wait_expired(&wait))
+        {
+          __NOP();
+        }
+      drained = ((inst->TXBRP & hw_pending) == 0u);
+    }
+
+  if (out_aborted != NULL)
+    {
+      if (inst != NULL)
+        {
+          *out_aborted = popcount32(drained ? (pending & inst->TXBCF)
+                                            : (pending & ~inst->TXBTO));
+        }
+      else
+        {
+          *out_aborted = 0u;
+        }
+    }
+
+  port->tx_in_flight_mask = 0u;
+  return pending != 0u;
+}
+
+static bool fdcan_quiesce_started(stm32h7_fdcan_port *port)
+{
+  irqstate_t flags;
+  bool was_started;
+
+  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+    {
+      os_device_irq_disable(port->dev);
+    }
+
+  flags = spin_lock_irqsave(&port->lock);
+  was_started = port->started;
+  port->started = false;
+  spin_unlock_irqrestore(&port->lock, flags);
+  return was_started;
+}
+
+/* Shared controller stop path: mask NVIC, clear started, deactivate IT0,
+ * abort pending TX buffers, and verify HAL_FDCAN_Stop() succeeds.
+ */
+static os_result fdcan_stop_hw_for_reconfig(stm32h7_fdcan_port *port,
+                                            bool *out_was_started)
+{
+  bool was_started = fdcan_quiesce_started(port);
+  irqstate_t flags;
+  bool had_pending;
+  os_result rc = OS_RESULT_OK;
+
+  if (out_was_started != NULL)
+    {
+      *out_was_started = was_started;
+    }
+
+  (void)HAL_FDCAN_DeactivateNotification(&port->hal, STM32H7_FDCAN_IT0_MASK);
+
+  flags = spin_lock_irqsave(&port->lock);
+  had_pending = fdcan_abort_pending_tx_locked(port, NULL);
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  if (was_started || port->hal.State == HAL_FDCAN_STATE_BUSY)
+    {
+      if (HAL_FDCAN_Stop(&port->hal) != HAL_OK)
+        {
+          rc = CAN_HW_RES(OS_IO_ERROR);
+        }
+    }
+
+  if (had_pending)
+    {
+      os_can_dev *owner = fdcan_owner(port);
+      if (owner != NULL)
+        {
+          os_can_backend_notify_tx_space(owner, 0u);
+        }
+    }
+
+  return rc;
+}
+
+static os_result fdcan_arm_and_start_hw(stm32h7_fdcan_port *port)
+{
+  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+    {
+      if (HAL_FDCAN_ActivateNotification(&port->hal,
+                                         STM32H7_FDCAN_IT0_MASK,
+                                         port->tx_all_mask) != HAL_OK)
+        {
+          return CAN_HW_RES(OS_IO_ERROR);
+        }
+    }
+
+  if (HAL_FDCAN_Start(&port->hal) != HAL_OK)
+    {
+      if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+        {
+          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
+                                                 STM32H7_FDCAN_IT0_MASK);
+        }
+      return CAN_HW_RES(OS_IO_ERROR);
+    }
+
+  return OS_RESULT_OK;
+}
+
+static void fdcan_disarm_and_stop_hw(stm32h7_fdcan_port *port)
+{
+  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+    {
+      (void)HAL_FDCAN_DeactivateNotification(&port->hal,
+                                             STM32H7_FDCAN_IT0_MASK);
+    }
+  (void)HAL_FDCAN_Stop(&port->hal);
+}
+
+static void fdcan_rollback_started_after_irq_fail(stm32h7_fdcan_port *port)
+{
+  irqstate_t flags;
+  bool had_pending;
+
+  (void)fdcan_quiesce_started(port);
+  flags = spin_lock_irqsave(&port->lock);
+  had_pending = fdcan_abort_pending_tx_locked(port, NULL);
+  spin_unlock_irqrestore(&port->lock, flags);
+  fdcan_disarm_and_stop_hw(port);
+
+  if (had_pending)
+    {
+      os_can_dev *owner = fdcan_owner(port);
+      if (owner != NULL)
+        {
+          os_can_backend_notify_tx_space(owner, 0u);
+        }
+    }
+}
+
+static os_result fdcan_publish_started_and_unmask(stm32h7_fdcan_port *port)
+{
+  irqstate_t flags = spin_lock_irqsave(&port->lock);
+  port->started = true;
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+    {
+      os_result rc = os_device_irq_enable(port->dev);
+      if (rc.code != OS_OK)
+        {
+          fdcan_rollback_started_after_irq_fail(port);
+          return rc;
+        }
+    }
+
+  return OS_RESULT_OK;
 }
 
 static os_result fdcan_apply_global_filter(stm32h7_fdcan_port *port,
                                            const os_can_global_filter *policy)
 {
-  uint32_t non_std =
-      policy->non_matching_std == OS_CAN_NON_MATCH_ACCEPT ?
-          FDCAN_ACCEPT_IN_RX_FIFO0 : FDCAN_REJECT;
-  uint32_t non_ext =
-      policy->non_matching_ext == OS_CAN_NON_MATCH_ACCEPT ?
-          FDCAN_ACCEPT_IN_RX_FIFO0 : FDCAN_REJECT;
-  uint32_t rem_std =
-      policy->reject_remote_std ? FDCAN_REJECT_REMOTE : FDCAN_FILTER_REMOTE;
-  uint32_t rem_ext =
-      policy->reject_remote_ext ? FDCAN_REJECT_REMOTE : FDCAN_FILTER_REMOTE;
+  uint32_t non_std = policy->non_matching_std == OS_CAN_NON_MATCH_ACCEPT ?
+                     FDCAN_ACCEPT_IN_RX_FIFO0 : FDCAN_REJECT;
+  uint32_t non_ext = policy->non_matching_ext == OS_CAN_NON_MATCH_ACCEPT ?
+                     FDCAN_ACCEPT_IN_RX_FIFO0 : FDCAN_REJECT;
+  uint32_t rem_std = policy->reject_remote_std ?
+                     FDCAN_REJECT_REMOTE : FDCAN_FILTER_REMOTE;
+  uint32_t rem_ext = policy->reject_remote_ext ?
+                     FDCAN_REJECT_REMOTE : FDCAN_FILTER_REMOTE;
 
   if (HAL_FDCAN_ConfigGlobalFilter(&port->hal,
                                    non_std, non_ext,
@@ -255,68 +442,80 @@ static os_result fdcan_apply_global_filter(stm32h7_fdcan_port *port,
   return OS_RESULT_OK;
 }
 
+static void fdcan_copy_filter_bank(uintptr_t hw_sa,
+                                   uint32_t *shadow,
+                                   uint32_t words,
+                                   bool to_shadow)
+{
+  volatile uint32_t *ram;
+  uint32_t i;
+
+  if (words == 0u || shadow == NULL || hw_sa == 0u)
+    {
+      return;
+    }
+
+  ram = (volatile uint32_t *)hw_sa;
+  for (i = 0u; i < words; i++)
+    {
+      if (to_shadow)
+        {
+          shadow[i] = ram[i];
+        }
+      else
+        {
+          ram[i] = shadow[i];
+        }
+    }
+}
+
 static void fdcan_snapshot_filter_ram(stm32h7_fdcan_port *port)
 {
   const struct stm32h7_fdcan_driver_config *cfg = port->hw_cfg;
-  const volatile uint32_t *src;
-  uint32_t i;
 
-  if (cfg->std_filters > 0u &&
-      cfg->std_filter_shadow != NULL &&
-      port->hal.msgRam.StandardFilterSA != 0u)
-    {
-      src = (const volatile uint32_t *)(uintptr_t)port->hal.msgRam.StandardFilterSA;
-      for (i = 0u; i < cfg->std_filters; i++)
-        {
-          cfg->std_filter_shadow[i] = src[i];
-        }
-    }
-
-  if (cfg->ext_filters > 0u &&
-      cfg->ext_filter_shadow != NULL &&
-      port->hal.msgRam.ExtendedFilterSA != 0u)
-    {
-      src = (const volatile uint32_t *)(uintptr_t)port->hal.msgRam.ExtendedFilterSA;
-      for (i = 0u; i < (uint32_t)cfg->ext_filters * 2u; i++)
-        {
-          cfg->ext_filter_shadow[i] = src[i];
-        }
-    }
-
+  fdcan_copy_filter_bank(port->hal.msgRam.StandardFilterSA,
+                         cfg->std_filter_shadow,
+                         (uint32_t)cfg->std_filters, true);
+  fdcan_copy_filter_bank(port->hal.msgRam.ExtendedFilterSA,
+                         cfg->ext_filter_shadow,
+                         (uint32_t)cfg->ext_filters * 2u, true);
   port->filters_saved = true;
 }
 
 static void fdcan_restore_filter_ram(stm32h7_fdcan_port *port)
 {
   const struct stm32h7_fdcan_driver_config *cfg = port->hw_cfg;
-  volatile uint32_t *dst;
-  uint32_t i;
 
   if (!port->filters_saved)
     {
       return;
     }
 
-  if (cfg->std_filters > 0u &&
-      cfg->std_filter_shadow != NULL &&
-      port->hal.msgRam.StandardFilterSA != 0u)
-    {
-      dst = (volatile uint32_t *)(uintptr_t)port->hal.msgRam.StandardFilterSA;
-      for (i = 0u; i < cfg->std_filters; i++)
-        {
-          dst[i] = cfg->std_filter_shadow[i];
-        }
-    }
+  fdcan_copy_filter_bank(port->hal.msgRam.StandardFilterSA,
+                         cfg->std_filter_shadow,
+                         (uint32_t)cfg->std_filters, false);
+  fdcan_copy_filter_bank(port->hal.msgRam.ExtendedFilterSA,
+                         cfg->ext_filter_shadow,
+                         (uint32_t)cfg->ext_filters * 2u, false);
+}
 
-  if (cfg->ext_filters > 0u &&
-      cfg->ext_filter_shadow != NULL &&
-      port->hal.msgRam.ExtendedFilterSA != 0u)
+static void fdcan_disable_filter_range(FDCAN_HandleTypeDef *hal,
+                                       uint32_t id_type,
+                                       uint32_t from_idx,
+                                       uint32_t total)
+{
+  uint32_t idx;
+
+  for (idx = from_idx; idx < total; idx++)
     {
-      dst = (volatile uint32_t *)(uintptr_t)port->hal.msgRam.ExtendedFilterSA;
-      for (i = 0u; i < (uint32_t)cfg->ext_filters * 2u; i++)
-        {
-          dst[i] = cfg->ext_filter_shadow[i];
-        }
+      FDCAN_FilterTypeDef dis;
+
+      memset(&dis, 0, sizeof(dis));
+      dis.IdType       = id_type;
+      dis.FilterIndex  = idx;
+      dis.FilterType   = FDCAN_FILTER_MASK;
+      dis.FilterConfig = FDCAN_FILTER_DISABLE;
+      (void)HAL_FDCAN_ConfigFilter(hal, &dis);
     }
 }
 
@@ -328,7 +527,6 @@ static os_result fdcan_configure_hw(stm32h7_fdcan_port *port, os_can_mode mode)
   const struct stm32h7_fdcan_driver_config *cfg = port->hw_cfg;
   FDCAN_HandleTypeDef *h = &port->hal;
 
-  /* Rule #5: zero-init HAL handle before HAL_FDCAN_Init() */
   memset(h, 0, sizeof(*h));
   h->Instance                  = cfg->instance;
   h->Init.FrameFormat          = cfg->frame_format;
@@ -364,39 +562,28 @@ static os_result fdcan_configure_hw(stm32h7_fdcan_port *port, os_can_mode mode)
       return CAN_HW_RES(OS_IO_ERROR);
     }
 
-  /* Rule #5: HAL_FDCAN_Init() only SET_BITs TXBC.TFQM (L540) and never clears
-   * a sticky TFQM bit left from a prior queue-mode configuration. Clear while
-   * CCCR.INIT == 1 and CCCR.CCE == 1.
+  /* Errata/ST HAL workaround (stm32h7xx_hal_fdcan.c L540): HAL_FDCAN_Init()
+   * only SET_BITs TXBC.TFQM and never clears a sticky TFQM bit from a prior
+   * queue-mode config. Clear directly while CCCR.INIT==1 && CCCR.CCE==1.
    */
   if (cfg->tx_fifo_queue_mode == FDCAN_TX_FIFO_OPERATION)
     {
       CLEAR_BIT(h->Instance->TXBC, FDCAN_TXBC_TFQM);
     }
 
-  /* Rule #3: force BLOCKING mode to avoid ST HAL L2982 OVERWRITE OOB bug */
+  /* Force BLOCKING mode to avoid ST HAL L2982 OVERWRITE OOB bug */
   if (HAL_FDCAN_ConfigRxFifoOverwrite(h, FDCAN_RX_FIFO0,
                                       FDCAN_RX_FIFO_BLOCKING) != HAL_OK)
     {
       return CAN_HW_RES(OS_IO_ERROR);
     }
 
-  /* Rule #8: explicit ISO 11898-1 FD frame format mode */
-  if (cfg->iso_mode)
+  if ((cfg->iso_mode ? HAL_FDCAN_EnableISOMode(h) :
+                       HAL_FDCAN_DisableISOMode(h)) != HAL_OK)
     {
-      if (HAL_FDCAN_EnableISOMode(h) != HAL_OK)
-        {
-          return CAN_HW_RES(OS_IO_ERROR);
-        }
-    }
-  else
-    {
-      if (HAL_FDCAN_DisableISOMode(h) != HAL_OK)
-        {
-          return CAN_HW_RES(OS_IO_ERROR);
-        }
+      return CAN_HW_RES(OS_IO_ERROR);
     }
 
-  /* Rule #7: enable Transmitter Delay Compensation for >= 2 Mbps BRS links */
   if (cfg->tdc_enable)
     {
       if (HAL_FDCAN_ConfigTxDelayCompensation(h, cfg->tdc_offset,
@@ -411,27 +598,36 @@ static os_result fdcan_configure_hw(stm32h7_fdcan_port *port, os_can_mode mode)
       (void)HAL_FDCAN_DisableTxDelayCompensation(h);
     }
 
-  /* Enable internal 16-bit SOF timestamp counter */
   (void)HAL_FDCAN_ConfigTimestampCounter(h, FDCAN_TIMESTAMP_PRESC_1);
   (void)HAL_FDCAN_EnableTimestampCounter(h, FDCAN_TIMESTAMP_INTERNAL);
 
-  /* Rule #8: route all active interrupts to single IT0 line (ILS = 0) */
   if (HAL_FDCAN_ConfigInterruptLines(h, STM32H7_FDCAN_IT0_MASK,
                                      FDCAN_INTERRUPT_LINE0) != HAL_OK)
     {
       return CAN_HW_RES(OS_IO_ERROR);
     }
 
-  /* Clear stale interrupt flags before arming */
-  h->Instance->IR = FDCAN_IR_MASK;
-  port->tx_in_flight_mask = 0u;
-  port->active_mode = mode;
+  if (cfg->transport_mode == OS_TRANSPORT_POLL)
+    {
+      h->Instance->TXBTIE = port->tx_all_mask;
+      h->Instance->ILE    = 0u;
+    }
+
+  __HAL_FDCAN_CLEAR_FLAG(h, FDCAN_IR_MASK);
+  {
+    irqstate_t flags = spin_lock_irqsave(&port->lock);
+    port->tx_in_flight_mask = 0u;
+    port->active_mode       = mode;
+    port->latched_lec       = (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE;
+    port->latched_dlec      = (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE;
+    spin_unlock_irqrestore(&port->lock, flags);
+  }
 
   return fdcan_apply_global_filter(port, &port->global_filter);
 }
 
-/* Rule #4: Safe clamped read of one RxFIFO0 element directly from Message RAM.
- * Avoids ST HAL HAL_FDCAN_GetRxMessage() L3093 Classic CAN DLC > 8 OOB read.
+/* Errata/ST HAL workaround (stm32h7xx_hal_fdcan.c L3093): read RxFIFO0 element
+ * directly from Message RAM so Classic CAN DLC > 8 is safely clamped to 8 B.
  */
 static bool fdcan_pop_rx_fifo0_locked(stm32h7_fdcan_port *port,
                                       os_can_frame *out_frame)
@@ -444,10 +640,7 @@ static bool fdcan_pop_rx_fifo0_locked(stm32h7_fdcan_port *port,
   uint32_t w0;
   uint32_t w1;
   bool is_ext;
-  bool is_rtr;
   bool is_fd;
-  bool is_brs;
-  bool is_esi;
   uint8_t dlc;
   uint8_t len;
   uint8_t copy_len;
@@ -471,14 +664,9 @@ static bool fdcan_pop_rx_fifo0_locked(stm32h7_fdcan_port *port,
   w1 = elem[1];
 
   is_ext = (w0 & FDCAN_RXE_R0_XTD) != 0u;
-  is_rtr = (w0 & FDCAN_RXE_R0_RTR) != 0u;
-  is_esi = (w0 & FDCAN_RXE_R0_ESI) != 0u;
   is_fd  = (w1 & FDCAN_RXE_R1_FDF) != 0u;
-  is_brs = (w1 & FDCAN_RXE_R1_BRS) != 0u;
   dlc    = (uint8_t)((w1 & FDCAN_RXE_R1_DLC_M) >> FDCAN_RXE_R1_DLC_S);
-
-  /* Clamp Classic CAN DLC > 8 to 8 bytes and never exceed configured slot size */
-  len = os_can_dlc_to_len(dlc, is_fd);
+  len    = os_can_dlc_to_len(dlc, is_fd);
   copy_len = len <= port->hw_cfg->max_payload_bytes ?
              len : port->hw_cfg->max_payload_bytes;
 
@@ -490,19 +678,19 @@ static bool fdcan_pop_rx_fifo0_locked(stm32h7_fdcan_port *port,
     {
       out_frame->flags |= OS_CAN_FRAME_EXT;
     }
-  if (is_rtr && !is_fd)
+  if (!is_fd && (w0 & FDCAN_RXE_R0_RTR) != 0u)
     {
       out_frame->flags |= OS_CAN_FRAME_RTR;
     }
   if (is_fd)
     {
       out_frame->flags |= OS_CAN_FRAME_FD;
-      if (is_brs)
+      if ((w1 & FDCAN_RXE_R1_BRS) != 0u)
         {
           out_frame->flags |= OS_CAN_FRAME_BRS;
         }
     }
-  if (is_esi)
+  if ((w0 & FDCAN_RXE_R0_ESI) != 0u)
     {
       out_frame->flags |= OS_CAN_FRAME_ESI;
     }
@@ -532,7 +720,6 @@ static bool fdcan_pop_rx_fifo0_locked(stm32h7_fdcan_port *port,
              (size_t)(OS_CAN_MAX_DATA_LEN - copy_len));
     }
 
-  /* Acknowledge Rx FIFO 0 get index */
   inst->RXF0A = get_idx;
   return true;
 }
@@ -551,7 +738,6 @@ static uint32_t fdcan_drain_rx_fifo0(stm32h7_fdcan_port *port)
         {
           got = fdcan_pop_rx_fifo0_locked(port, &port->isr_rx_frame);
         }
-
       spin_unlock_irqrestore(&port->lock, flags);
 
       if (!got)
@@ -559,22 +745,98 @@ static uint32_t fdcan_drain_rx_fifo0(stm32h7_fdcan_port *port)
           break;
         }
 
-      os_can_backend_notify_rx(port->family_dev, &port->isr_rx_frame);
+      {
+        os_can_dev *owner = fdcan_owner(port);
+        if (owner != NULL)
+          {
+            os_can_backend_notify_rx(owner, &port->isr_rx_frame);
+          }
+      }
       drained++;
     }
 
   return drained;
 }
 
+typedef struct fdcan_ir_outcome
+{
+  uint32_t active;
+  uint32_t tx_completed;
+  uint32_t events;
+  bool     notify_tx;
+} fdcan_ir_outcome;
+
+static void fdcan_process_ir_locked(stm32h7_fdcan_port *port,
+                                    uint32_t mask,
+                                    bool filter_by_ie,
+                                    fdcan_ir_outcome *out)
+{
+  FDCAN_HandleTypeDef *h = &port->hal;
+  FDCAN_GlobalTypeDef *inst = h->Instance;
+  uint32_t active = __HAL_FDCAN_GET_FLAG(h, mask);
+
+  out->active       = 0u;
+  out->tx_completed = 0u;
+  out->events       = 0u;
+  out->notify_tx    = false;
+
+  if (filter_by_ie)
+    {
+      active &= __HAL_FDCAN_GET_IT_SOURCE(h, mask);
+    }
+
+  if (active == 0u)
+    {
+      return;
+    }
+
+  __HAL_FDCAN_CLEAR_FLAG(h, active);
+  out->active = active;
+
+  if ((active & FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST) != 0u)
+    {
+      out->events |= OS_CAN_EV_RX_OVERRUN;
+    }
+
+  if ((active & (FDCAN_FLAG_TX_COMPLETE | FDCAN_FLAG_TX_FIFO_EMPTY)) != 0u)
+    {
+      uint32_t done_mask = port->tx_in_flight_mask &
+                           (inst->TXBTO | (~inst->TXBRP & port->tx_all_mask));
+      port->tx_in_flight_mask &= ~done_mask;
+      /* Report exact tracked completions (0u wakes waiters without phantom count) */
+      out->tx_completed = popcount32(done_mask);
+      out->notify_tx    = true;
+    }
+
+  if ((active & (FDCAN_FLAG_ERROR_WARNING |
+                 FDCAN_FLAG_ERROR_PASSIVE |
+                 FDCAN_FLAG_BUS_OFF)) != 0u)
+    {
+      uint32_t psr = fdcan_read_psr_locked(port);
+      if ((active & FDCAN_FLAG_ERROR_WARNING) != 0u &&
+          (psr & FDCAN_PSR_EW) != 0u)
+        {
+          out->events |= OS_CAN_EV_ERROR_WARNING;
+        }
+      if ((active & FDCAN_FLAG_ERROR_PASSIVE) != 0u &&
+          (psr & FDCAN_PSR_EP) != 0u)
+        {
+          out->events |= OS_CAN_EV_ERROR_PASSIVE;
+        }
+      if ((active & FDCAN_FLAG_BUS_OFF) != 0u &&
+          (psr & FDCAN_PSR_BO) != 0u)
+        {
+          out->events |= OS_CAN_EV_BUS_OFF;
+        }
+    }
+}
+
 static void fdcan_it0_isr(os_irq_listener *listener)
 {
   stm32h7_fdcan_port *port =
       OS_CONTAINER_OF(listener, stm32h7_fdcan_port, it0_irq_listener);
-  FDCAN_GlobalTypeDef *inst;
-  uint32_t ir;
-  uint32_t active;
-  uint32_t tx_completed = 0u;
-  uint32_t events = 0u;
+  os_can_dev *owner;
+  fdcan_ir_outcome out;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&port->lock);
@@ -583,128 +845,66 @@ static void fdcan_it0_isr(os_irq_listener *listener)
       spin_unlock_irqrestore(&port->lock, flags);
       return;
     }
+  fdcan_process_ir_locked(port, STM32H7_FDCAN_IT0_MASK, true, &out);
+  spin_unlock_irqrestore(&port->lock, flags);
 
-  inst = port->hal.Instance;
-  ir = inst->IR;
-  active = ir & inst->IE;
-  if (active == 0u)
+  if (out.active == 0u)
     {
-      spin_unlock_irqrestore(&port->lock, flags);
       return;
     }
 
-  /* Write-1-to-clear active interrupt flags */
-  inst->IR = active;
-
-  if ((active & FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST) != 0u)
-    {
-      events |= OS_CAN_EV_RX_OVERRUN;
-    }
-
-  if ((active & (FDCAN_FLAG_TX_COMPLETE | FDCAN_FLAG_TX_FIFO_EMPTY)) != 0u)
-    {
-      uint32_t done_mask = port->tx_in_flight_mask &
-                           (inst->TXBTO | (~inst->TXBRP & port->tx_all_mask));
-      port->tx_in_flight_mask &= ~done_mask;
-      tx_completed = popcount32(done_mask);
-      if (tx_completed == 0u && (active & FDCAN_FLAG_TX_COMPLETE) != 0u)
-        {
-          tx_completed = 1u;
-        }
-    }
-
-  if ((active & (FDCAN_FLAG_ERROR_WARNING |
-                 FDCAN_FLAG_ERROR_PASSIVE |
-                 FDCAN_FLAG_BUS_OFF)) != 0u)
-    {
-      uint32_t psr = inst->PSR;
-      if ((active & FDCAN_FLAG_ERROR_WARNING) != 0u &&
-          (psr & FDCAN_PSR_EW) != 0u)
-        {
-          events |= OS_CAN_EV_ERROR_WARNING;
-        }
-      if ((active & FDCAN_FLAG_ERROR_PASSIVE) != 0u &&
-          (psr & FDCAN_PSR_EP) != 0u)
-        {
-          events |= OS_CAN_EV_ERROR_PASSIVE;
-        }
-      if ((active & FDCAN_FLAG_BUS_OFF) != 0u &&
-          (psr & FDCAN_PSR_BO) != 0u)
-        {
-          events |= OS_CAN_EV_BUS_OFF;
-        }
-    }
-
-  spin_unlock_irqrestore(&port->lock, flags);
-
-  /* Drain hardware RxFIFO0 outside port->lock so notify_rx never nests locks */
-  if ((active & FDCAN_FLAG_RX_FIFO0_NEW_MESSAGE) != 0u)
+  if ((out.active & FDCAN_FLAG_RX_FIFO0_NEW_MESSAGE) != 0u)
     {
       (void)fdcan_drain_rx_fifo0(port);
     }
 
-  if (tx_completed > 0u || (active & FDCAN_FLAG_TX_FIFO_EMPTY) != 0u)
+  owner = fdcan_owner(port);
+  if (out.notify_tx && owner != NULL)
     {
-      os_can_backend_notify_tx_space(port->family_dev, tx_completed);
+      os_can_backend_notify_tx_space(owner, out.tx_completed);
     }
 
-  if (events != 0u)
+  if (out.events != 0u && owner != NULL)
     {
-      os_can_backend_notify_event(port->family_dev, events);
+      os_can_backend_notify_event(owner, out.events);
     }
 }
 
-static os_result fdcan_open(os_can_backend *hw,
-                            os_can_frame **out_rx_ring,
-                            uint32_t *out_rx_ring_frames)
+static os_result fdcan_open(os_can_backend *hw)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
   os_result rc;
-  os_can_mode initial_mode;
-
-  if (out_rx_ring == NULL || out_rx_ring_frames == NULL)
-    {
-      return CAN_HW_RES(OS_INVALID_ARGUMENT);
-    }
+  irqstate_t flags;
 
   if (port->opened)
     {
       return CAN_HW_RES(OS_BUSY);
     }
 
-  /* Rule #1: refcounted clock enable only, NEVER assert FDCANRST */
   rc = os_device_clock_enable(port->dev);
   if (rc.code != OS_OK)
     {
       return rc;
     }
 
-  /* Default to accept-all into RxFIFO0 so freshly opened buses work out-of-box */
   port->global_filter.non_matching_std  = OS_CAN_NON_MATCH_ACCEPT;
   port->global_filter.non_matching_ext  = OS_CAN_NON_MATCH_ACCEPT;
   port->global_filter.reject_remote_std = false;
   port->global_filter.reject_remote_ext = false;
   port->filters_saved = false;
 
-  initial_mode = port->fam_cfg != NULL ?
-                 port->fam_cfg->initial_mode : OS_CAN_MODE_NORMAL;
-
-  rc = fdcan_configure_hw(port, initial_mode);
+  rc = fdcan_configure_hw(port, port->fam_cfg->initial_mode);
   if (rc.code != OS_OK)
     {
       os_device_clock_disable(port->dev);
       return rc;
     }
 
-  {
-    irqstate_t flags = spin_lock_irqsave(&port->lock);
-    port->opened = true;
-    port->started = false;
-    port->abort_gen = 0u;
-    spin_unlock_irqrestore(&port->lock, flags);
-  }
-  *out_rx_ring = port->hw_cfg->rx_ring_buf;
-  *out_rx_ring_frames = port->hw_cfg->rx_ring_frames;
+  flags = spin_lock_irqsave(&port->lock);
+  port->opened = true;
+  port->started = false;
+  port->abort_gen = 0u;
+  spin_unlock_irqrestore(&port->lock, flags);
   return OS_RESULT_OK;
 }
 
@@ -727,49 +927,13 @@ static os_result fdcan_start(os_can_backend *hw)
     }
   spin_unlock_irqrestore(&port->lock, flags);
 
-  /* P1-3 strict launch sequence: ActivateNotification -> HAL_FDCAN_Start
-   * -> publish started=true under lock -> unmask NVIC last so any latched
-   * first-frame RF0N fires immediately into an armed ISR.
-   */
-  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+  rc = fdcan_arm_and_start_hw(port);
+  if (rc.code != OS_OK)
     {
-      if (HAL_FDCAN_ActivateNotification(&port->hal,
-                                         STM32H7_FDCAN_IT0_MASK,
-                                         port->tx_all_mask) != HAL_OK)
-        {
-          return CAN_HW_RES(OS_IO_ERROR);
-        }
+      return rc;
     }
 
-  if (HAL_FDCAN_Start(&port->hal) != HAL_OK)
-    {
-      if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
-        {
-          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
-                                                 STM32H7_FDCAN_IT0_MASK);
-        }
-
-      return CAN_HW_RES(OS_IO_ERROR);
-    }
-
-  flags = spin_lock_irqsave(&port->lock);
-  port->started = true;
-  spin_unlock_irqrestore(&port->lock, flags);
-
-  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
-    {
-      rc = os_device_irq_enable(port->dev);
-      if (rc.code != OS_OK)
-        {
-          (void)fdcan_quiesce_started(port);
-          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
-                                                 STM32H7_FDCAN_IT0_MASK);
-          (void)HAL_FDCAN_Stop(&port->hal);
-          return rc;
-        }
-    }
-
-  return OS_RESULT_OK;
+  return fdcan_publish_started_and_unmask(port);
 }
 
 static os_result fdcan_close(os_can_backend *hw, os_deadline deadline)
@@ -788,16 +952,8 @@ static os_result fdcan_close(os_can_backend *hw, os_deadline deadline)
   port->abort_gen++;
   spin_unlock_irqrestore(&port->lock, flags);
 
-  (void)fdcan_quiesce_started(port);
+  (void)fdcan_stop_hw_for_reconfig(port, NULL);
 
-  (void)HAL_FDCAN_DeactivateNotification(&port->hal, STM32H7_FDCAN_IT0_MASK);
-  (void)HAL_FDCAN_AbortTxRequest(&port->hal, port->tx_all_mask);
-  if (port->hal.State == HAL_FDCAN_STATE_BUSY)
-    {
-      (void)HAL_FDCAN_Stop(&port->hal);
-    }
-
-  /* Rule #1: release refcounted clock gate only; keep probed slot for reopen */
   os_device_clock_disable(port->dev);
   flags = spin_lock_irqsave(&port->lock);
   port->opened = false;
@@ -829,12 +985,8 @@ static os_result fdcan_tx_try_enqueue(os_can_backend *hw,
   is_fd  = (frame->flags & OS_CAN_FRAME_FD)  != 0u;
   is_brs = (frame->flags & OS_CAN_FRAME_BRS) != 0u;
 
-  if (is_fd && port->hw_cfg->frame_format == FDCAN_FRAME_CLASSIC)
-    {
-      return CAN_HW_ERR(OS_UNSUPPORTED, OS_CAN_ERR_FD_UNSUPPORTED);
-    }
-
-  if (is_brs && (!is_fd || port->hw_cfg->frame_format != FDCAN_FRAME_FD_BRS))
+  if ((is_fd && port->hw_cfg->frame_format == FDCAN_FRAME_CLASSIC) ||
+      (is_brs && (!is_fd || port->hw_cfg->frame_format != FDCAN_FRAME_FD_BRS)))
     {
       return CAN_HW_ERR(OS_UNSUPPORTED, OS_CAN_ERR_FD_UNSUPPORTED);
     }
@@ -855,7 +1007,6 @@ static os_result fdcan_tx_try_enqueue(os_can_backend *hw,
   hdr.BitRateSwitch       = (is_fd && is_brs) ? FDCAN_BRS_ON : FDCAN_BRS_OFF;
   hdr.FDFormat            = is_fd ? FDCAN_FD_CAN : FDCAN_CLASSIC_CAN;
   hdr.TxEventFifoControl  = FDCAN_NO_TX_EVENTS;
-  hdr.MessageMarker       = 0u;
 
   flags = spin_lock_irqsave(&port->lock);
   if (!port->started)
@@ -863,19 +1014,16 @@ static os_result fdcan_tx_try_enqueue(os_can_backend *hw,
       spin_unlock_irqrestore(&port->lock, flags);
       return CAN_HW_RES(OS_UNAVAILABLE);
     }
-
   if (port->active_mode == OS_CAN_MODE_LISTEN_ONLY)
     {
       spin_unlock_irqrestore(&port->lock, flags);
       return CAN_HW_ERR(OS_PERMISSION_DENIED, OS_CAN_ERR_LISTEN_ONLY);
     }
-
-  if ((port->hal.Instance->PSR & FDCAN_PSR_BO) != 0u)
+  if ((fdcan_read_psr_locked(port) & FDCAN_PSR_BO) != 0u)
     {
       spin_unlock_irqrestore(&port->lock, flags);
       return CAN_HW_ERR(OS_IO_ERROR, OS_CAN_ERR_BUS_OFF);
     }
-
   if (HAL_FDCAN_GetTxFifoFreeLevel(&port->hal) == 0u)
     {
       spin_unlock_irqrestore(&port->lock, flags);
@@ -917,33 +1065,28 @@ static os_result fdcan_tx_abort_all(os_can_backend *hw, uint32_t *out_aborted)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
   irqstate_t flags;
-  uint32_t pending;
   uint32_t aborted = 0u;
+  bool had_pending = false;
 
   flags = spin_lock_irqsave(&port->lock);
   port->abort_gen++;
-  if (!port->started)
+  if (port->started)
     {
-      spin_unlock_irqrestore(&port->lock, flags);
-      if (out_aborted != NULL)
-        {
-          *out_aborted = 0u;
-        }
-      return OS_RESULT_OK;
+      had_pending = fdcan_abort_pending_tx_locked(port, &aborted);
     }
-
-  pending = port->hal.Instance->TXBRP & port->tx_all_mask;
-  if (pending != 0u)
-    {
-      aborted = popcount32(pending);
-      (void)HAL_FDCAN_AbortTxRequest(&port->hal, pending);
-    }
-  port->tx_in_flight_mask = 0u;
   spin_unlock_irqrestore(&port->lock, flags);
 
   if (out_aborted != NULL)
     {
       *out_aborted = aborted;
+    }
+  if (had_pending)
+    {
+      os_can_dev *owner = fdcan_owner(port);
+      if (owner != NULL)
+        {
+          os_can_backend_notify_tx_space(owner, 0u);
+        }
     }
   return OS_RESULT_OK;
 }
@@ -951,13 +1094,11 @@ static os_result fdcan_tx_abort_all(os_can_backend *hw, uint32_t *out_aborted)
 static os_result fdcan_poll_rx(os_can_backend *hw)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
+  os_can_dev *owner;
+  fdcan_ir_outcome out;
   irqstate_t flags;
-  uint32_t events = 0u;
-  uint32_t tx_completed = 0u;
-  bool notify_tx = false;
   int lret;
 
-  /* P0-1 & P1-5: serialize multi-thread Poll callers over isr_rx_frame */
   do
     {
       lret = nxmutex_lock(&port->poll_lock);
@@ -975,140 +1116,46 @@ static os_result fdcan_poll_rx(os_can_backend *hw)
       nxmutex_unlock(&port->poll_lock);
       return OS_RESULT_OK;
     }
-
-  {
-    FDCAN_GlobalTypeDef *inst = port->hal.Instance;
-    uint32_t ir = inst->IR;
-    uint32_t handled = ir & (FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST |
-                             FDCAN_FLAG_TX_COMPLETE |
-                             FDCAN_FLAG_TX_FIFO_EMPTY |
-                             FDCAN_FLAG_ERROR_WARNING |
-                             FDCAN_FLAG_ERROR_PASSIVE |
-                             FDCAN_FLAG_BUS_OFF);
-    if (handled != 0u)
-      {
-        inst->IR = handled;
-
-        if ((handled & FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST) != 0u)
-          {
-            events |= OS_CAN_EV_RX_OVERRUN;
-          }
-
-        if ((handled & (FDCAN_FLAG_TX_COMPLETE | FDCAN_FLAG_TX_FIFO_EMPTY)) != 0u)
-          {
-            uint32_t done = port->tx_in_flight_mask &
-                            (inst->TXBTO | (~inst->TXBRP & port->tx_all_mask));
-            port->tx_in_flight_mask &= ~done;
-            tx_completed = popcount32(done);
-            if (tx_completed == 0u && (handled & FDCAN_FLAG_TX_COMPLETE) != 0u)
-              {
-                tx_completed = 1u;
-              }
-            notify_tx = true;
-          }
-
-        if ((handled & (FDCAN_FLAG_ERROR_WARNING |
-                        FDCAN_FLAG_ERROR_PASSIVE |
-                        FDCAN_FLAG_BUS_OFF)) != 0u)
-          {
-            uint32_t psr = inst->PSR;
-            if ((handled & FDCAN_FLAG_ERROR_WARNING) != 0u &&
-                (psr & FDCAN_PSR_EW) != 0u)
-              {
-                events |= OS_CAN_EV_ERROR_WARNING;
-              }
-            if ((handled & FDCAN_FLAG_ERROR_PASSIVE) != 0u &&
-                (psr & FDCAN_PSR_EP) != 0u)
-              {
-                events |= OS_CAN_EV_ERROR_PASSIVE;
-              }
-            if ((handled & FDCAN_FLAG_BUS_OFF) != 0u &&
-                (psr & FDCAN_PSR_BO) != 0u)
-              {
-                events |= OS_CAN_EV_BUS_OFF;
-              }
-          }
-      }
-  }
+  fdcan_process_ir_locked(port, STM32H7_FDCAN_POLL_MASK, false, &out);
   spin_unlock_irqrestore(&port->lock, flags);
 
   (void)fdcan_drain_rx_fifo0(port);
-
   nxmutex_unlock(&port->poll_lock);
 
-  if (notify_tx)
+  owner = fdcan_owner(port);
+  if (out.notify_tx && owner != NULL)
     {
-      os_can_backend_notify_tx_space(port->family_dev, tx_completed);
+      os_can_backend_notify_tx_space(owner, out.tx_completed);
     }
 
-  if (events != 0u)
+  if (out.events != 0u && owner != NULL)
     {
-      os_can_backend_notify_event(port->family_dev, events);
+      os_can_backend_notify_event(owner, out.events);
     }
 
   return OS_RESULT_OK;
 }
 
-static os_result fdcan_set_filters(os_can_backend *hw,
-                                   const os_can_filter *filters,
-                                   uint32_t count,
-                                   const os_can_global_filter *global_policy)
+static os_result fdcan_program_filters(stm32h7_fdcan_port *port,
+                                       const os_can_filter *filters,
+                                       uint32_t count,
+                                       const os_can_global_filter *global_policy)
 {
-  stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
   const struct stm32h7_fdcan_driver_config *cfg = port->hw_cfg;
   uint32_t std_idx = 0u;
   uint32_t ext_idx = 0u;
   uint32_t i;
-  bool was_started;
-  os_result rc = OS_RESULT_OK;
-
-  if (!port->opened)
-    {
-      return CAN_HW_RES(OS_UNAVAILABLE);
-    }
-
-  if (count > 0u && filters == NULL)
-    {
-      return CAN_HW_RES(OS_INVALID_ARGUMENT);
-    }
-
-  /* Pre-validate counts before pausing hardware */
-  for (i = 0u; i < count; i++)
-    {
-      if (filters[i].id_type == OS_CAN_ID_STD)
-        {
-          std_idx++;
-        }
-      else if (filters[i].id_type == OS_CAN_ID_EXT)
-        {
-          ext_idx++;
-        }
-      else
-        {
-          return CAN_HW_RES(OS_INVALID_ARGUMENT);
-        }
-    }
-
-  if (std_idx > cfg->std_filters || ext_idx > cfg->ext_filters)
-    {
-      return CAN_HW_ERR(OS_NO_MEMORY, OS_CAN_ERR_FILTER_CAPACITY);
-    }
-
-  was_started = fdcan_quiesce_started(port);
-  if (was_started)
-    {
-      (void)HAL_FDCAN_DeactivateNotification(&port->hal, STM32H7_FDCAN_IT0_MASK);
-      (void)HAL_FDCAN_Stop(&port->hal);
-    }
 
   if (global_policy != NULL)
     {
-      rc = fdcan_apply_global_filter(port, global_policy);
+      os_result g_rc = fdcan_apply_global_filter(port, global_policy);
+      if (g_rc.code != OS_OK)
+        {
+          return g_rc;
+        }
     }
 
-  std_idx = 0u;
-  ext_idx = 0u;
-  for (i = 0u; rc.code == OS_OK && i < count; i++)
+  for (i = 0u; i < count; i++)
     {
       FDCAN_FilterTypeDef f;
 
@@ -1124,20 +1171,9 @@ static os_result fdcan_set_filters(os_can_backend *hw,
           f.FilterIndex = ext_idx++;
         }
 
-      switch (filters[i].kind)
-        {
-          case OS_CAN_FILTER_RANGE:
-            f.FilterType = FDCAN_FILTER_RANGE;
-            break;
-          case OS_CAN_FILTER_DUAL:
-            f.FilterType = FDCAN_FILTER_DUAL;
-            break;
-          case OS_CAN_FILTER_MASK:
-          default:
-            f.FilterType = FDCAN_FILTER_MASK;
-            break;
-        }
-
+      f.FilterType   = filters[i].kind == OS_CAN_FILTER_RANGE ? FDCAN_FILTER_RANGE :
+                       filters[i].kind == OS_CAN_FILTER_DUAL  ? FDCAN_FILTER_DUAL  :
+                                                                FDCAN_FILTER_MASK;
       f.FilterConfig = filters[i].action == OS_CAN_FILTER_REJECT ?
                        FDCAN_FILTER_REJECT : FDCAN_FILTER_TO_RXFIFO0;
       f.FilterID1    = filters[i].id1;
@@ -1145,35 +1181,78 @@ static os_result fdcan_set_filters(os_can_backend *hw,
 
       if (HAL_FDCAN_ConfigFilter(&port->hal, &f) != HAL_OK)
         {
-          rc = CAN_HW_RES(OS_IO_ERROR);
-          break;
+          return CAN_HW_RES(OS_IO_ERROR);
         }
     }
 
-  /* Explicitly disable all remaining unused filter slots to prevent ghost hits */
-  for (; rc.code == OS_OK && std_idx < cfg->std_filters; std_idx++)
-    {
-      FDCAN_FilterTypeDef dis;
+  fdcan_disable_filter_range(&port->hal, FDCAN_STANDARD_ID,
+                             std_idx, cfg->std_filters);
+  fdcan_disable_filter_range(&port->hal, FDCAN_EXTENDED_ID,
+                             ext_idx, cfg->ext_filters);
+  return OS_RESULT_OK;
+}
 
-      memset(&dis, 0, sizeof(dis));
-      dis.IdType       = FDCAN_STANDARD_ID;
-      dis.FilterIndex  = std_idx;
-      dis.FilterType   = FDCAN_FILTER_MASK;
-      dis.FilterConfig = FDCAN_FILTER_DISABLE;
-      (void)HAL_FDCAN_ConfigFilter(&port->hal, &dis);
+static os_result fdcan_set_filters(os_can_backend *hw,
+                                   const os_can_filter *filters,
+                                   uint32_t count,
+                                   const os_can_global_filter *global_policy)
+{
+  stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
+  const struct stm32h7_fdcan_driver_config *cfg = port->hw_cfg;
+  uint32_t std_cnt = 0u;
+  uint32_t ext_cnt = 0u;
+  uint32_t i;
+  bool was_started = false;
+  os_result rc;
+
+  if (!port->opened)
+    {
+      return CAN_HW_RES(OS_UNAVAILABLE);
     }
 
-  for (; rc.code == OS_OK && ext_idx < cfg->ext_filters; ext_idx++)
+  if (count > 0u && filters == NULL)
     {
-      FDCAN_FilterTypeDef dis;
-
-      memset(&dis, 0, sizeof(dis));
-      dis.IdType       = FDCAN_EXTENDED_ID;
-      dis.FilterIndex  = ext_idx;
-      dis.FilterType   = FDCAN_FILTER_MASK;
-      dis.FilterConfig = FDCAN_FILTER_DISABLE;
-      (void)HAL_FDCAN_ConfigFilter(&port->hal, &dis);
+      return CAN_HW_RES(OS_INVALID_ARGUMENT);
     }
+
+  for (i = 0u; i < count; i++)
+    {
+      if (filters[i].id_type == OS_CAN_ID_STD)
+        {
+          std_cnt++;
+        }
+      else if (filters[i].id_type == OS_CAN_ID_EXT)
+        {
+          ext_cnt++;
+        }
+      else
+        {
+          return CAN_HW_RES(OS_INVALID_ARGUMENT);
+        }
+    }
+
+  if (std_cnt > cfg->std_filters || ext_cnt > cfg->ext_filters)
+    {
+      return CAN_HW_ERR(OS_NO_MEMORY, OS_CAN_ERR_FILTER_CAPACITY);
+    }
+
+  rc = fdcan_stop_hw_for_reconfig(port, &was_started);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  {
+    os_can_global_filter prev_global = port->global_filter;
+
+    fdcan_snapshot_filter_ram(port);
+    rc = fdcan_program_filters(port, filters, count, global_policy);
+    if (rc.code != OS_OK)
+      {
+        fdcan_restore_filter_ram(port);
+        (void)fdcan_apply_global_filter(port, &prev_global);
+      }
+  }
 
   if (was_started)
     {
@@ -1187,10 +1266,25 @@ static os_result fdcan_set_filters(os_can_backend *hw,
   return rc;
 }
 
+static void fdcan_rollback_mode(stm32h7_fdcan_port *port,
+                                os_can_mode prev_mode,
+                                bool restart)
+{
+  if (fdcan_configure_hw(port, prev_mode).code == OS_OK)
+    {
+      fdcan_restore_filter_ram(port);
+      if (restart)
+        {
+          (void)fdcan_start(&port->backend);
+        }
+    }
+}
+
 static os_result fdcan_set_mode(os_can_backend *hw, os_can_mode mode)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
-  bool was_started;
+  os_can_mode prev_mode;
+  bool was_started = false;
   os_result rc;
 
   if (!port->opened)
@@ -1203,26 +1297,24 @@ static os_result fdcan_set_mode(os_can_backend *hw, os_can_mode mode)
       return CAN_HW_RES(OS_INVALID_ARGUMENT);
     }
 
-  if (port->active_mode == mode)
+  prev_mode = port->active_mode;
+  if (prev_mode == mode)
     {
       return OS_RESULT_OK;
     }
 
-  /* P0-2: quiesce IRQ + lock-protected started=false before HAL Stop/memset/Init */
-  was_started = fdcan_quiesce_started(port);
-  if (was_started)
+  rc = fdcan_stop_hw_for_reconfig(port, &was_started);
+  if (rc.code != OS_OK)
     {
-      (void)HAL_FDCAN_DeactivateNotification(&port->hal, STM32H7_FDCAN_IT0_MASK);
-      (void)HAL_FDCAN_AbortTxRequest(&port->hal, port->tx_all_mask);
-      (void)HAL_FDCAN_Stop(&port->hal);
+      return rc;
     }
 
-  /* Preserve programmed hardware filters across HAL_FDCAN_Init() RAM flush */
   fdcan_snapshot_filter_ram(port);
 
   rc = fdcan_configure_hw(port, mode);
   if (rc.code != OS_OK)
     {
+      fdcan_rollback_mode(port, prev_mode, was_started);
       return rc;
     }
 
@@ -1231,20 +1323,72 @@ static os_result fdcan_set_mode(os_can_backend *hw, os_can_mode mode)
   if (was_started)
     {
       rc = fdcan_start(hw);
+      if (rc.code != OS_OK)
+        {
+          fdcan_rollback_mode(port, prev_mode, true);
+        }
     }
 
   return rc;
 }
 
-/* Rule #6 & P1-4: Explicit Bus-Off recovery sequence with timeout parking
- * and HAL_FDCAN_Stop() failure recovery (zero FDCANRST).
- */
-static os_result fdcan_recover_bus_off(os_can_backend *hw, os_deadline deadline)
+static os_result fdcan_wait_bus_off_exit(stm32h7_fdcan_port *port,
+                                         uint32_t start_abort_gen,
+                                         os_deadline deadline,
+                                         const volatile bool *abort_flag)
+{
+  FDCAN_GlobalTypeDef *inst = port->hw_cfg->instance;
+
+  for (; ; )
+    {
+      uint32_t sleep_us = 200u;
+      irqstate_t flags = spin_lock_irqsave(&port->lock);
+      bool still_bus_off = ((inst->CCCR & FDCAN_CCCR_INIT) != 0u) ||
+                           ((fdcan_read_psr_locked(port) & FDCAN_PSR_BO) != 0u);
+      bool aborted = !port->opened || (port->abort_gen != start_abort_gen) ||
+                     (abort_flag != NULL &&
+                      __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE));
+      spin_unlock_irqrestore(&port->lock, flags);
+
+      if (!still_bus_off)
+        {
+          return OS_RESULT_OK;
+        }
+
+      if (aborted || os_typed_deadline_expired(deadline))
+        {
+          return aborted ? CAN_HW_RES(OS_CANCELLED)
+                         : CAN_HW_ERR(OS_TIMEOUT, OS_CAN_ERR_BUS_OFF);
+        }
+
+      if (deadline.monotonic_ns != UINT64_MAX)
+        {
+          uint64_t now_ns = os_typed_now_ns();
+          uint64_t rem_us;
+          if (now_ns >= deadline.monotonic_ns)
+            {
+              continue;
+            }
+          rem_us = (deadline.monotonic_ns - now_ns + UINT64_C(999)) /
+                   UINT64_C(1000);
+          if (rem_us < (uint64_t)sleep_us)
+            {
+              sleep_us = (uint32_t)rem_us;
+            }
+        }
+
+      os_typed_sleep_us(sleep_us);
+    }
+}
+
+static os_result fdcan_recover_bus_off(os_can_backend *hw,
+                                       os_deadline deadline,
+                                       const volatile bool *abort_flag)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
-  FDCAN_GlobalTypeDef *inst = port->hw_cfg->instance;
-  HAL_StatusTypeDef stop_st = HAL_OK;
   uint32_t start_abort_gen;
+  os_result stop_rc;
+  os_result rc;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&port->lock);
@@ -1256,106 +1400,38 @@ static os_result fdcan_recover_bus_off(os_can_backend *hw, os_deadline deadline)
   start_abort_gen = port->abort_gen;
   spin_unlock_irqrestore(&port->lock, flags);
 
-  (void)fdcan_quiesce_started(port);
-
-  (void)HAL_FDCAN_DeactivateNotification(&port->hal, STM32H7_FDCAN_IT0_MASK);
-  (void)HAL_FDCAN_AbortTxRequest(&port->hal, port->tx_all_mask);
-  if (port->hal.State == HAL_FDCAN_STATE_BUSY)
+  stop_rc = fdcan_stop_hw_for_reconfig(port, NULL);
+  if (stop_rc.code != OS_OK || port->hal.State != HAL_FDCAN_STATE_READY)
     {
-      stop_st = HAL_FDCAN_Stop(&port->hal);
-    }
-
-  /* P1-4: rebuild HAL to READY if Stop() failed or state diverged */
-  if (stop_st != HAL_OK || port->hal.State != HAL_FDCAN_STATE_READY)
-    {
-      os_result reinit_rc;
-
       fdcan_snapshot_filter_ram(port);
-      reinit_rc = fdcan_configure_hw(port, port->active_mode);
-      if (reinit_rc.code != OS_OK)
+      rc = fdcan_configure_hw(port, port->active_mode);
+      if (rc.code != OS_OK)
         {
-          return reinit_rc;
+          return rc;
         }
       fdcan_restore_filter_ram(port);
     }
 
-  inst->IR = FDCAN_IR_MASK;
+  __HAL_FDCAN_CLEAR_FLAG(&port->hal, FDCAN_IR_MASK);
 
-  /* P1-3: arm notifications before HAL_FDCAN_Start(), unmask NVIC only after recovery */
-  if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
+  rc = fdcan_arm_and_start_hw(port);
+  if (rc.code != OS_OK)
     {
-      if (HAL_FDCAN_ActivateNotification(&port->hal,
-                                         STM32H7_FDCAN_IT0_MASK,
-                                         port->tx_all_mask) != HAL_OK)
-        {
-          return CAN_HW_RES(OS_IO_ERROR);
-        }
+      return rc;
     }
 
-  if (HAL_FDCAN_Start(&port->hal) != HAL_OK)
+  rc = fdcan_wait_bus_off_exit(port, start_abort_gen, deadline, abort_flag);
+  if (rc.code != OS_OK)
     {
-      if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
-        {
-          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
-                                                 STM32H7_FDCAN_IT0_MASK);
-        }
-      return CAN_HW_RES(OS_IO_ERROR);
-    }
-
-  /* Wait for Bosch M_CAN 128 x 11 recessive bits recovery (INIT==0 && BO==0) */
-  while (((inst->CCCR & FDCAN_CCCR_INIT) != 0u) ||
-         ((inst->PSR & FDCAN_PSR_BO) != 0u))
-    {
-      bool aborted;
-      uint32_t sleep_us = 200u;
-
-      flags = spin_lock_irqsave(&port->lock);
-      aborted = !port->opened || (port->abort_gen != start_abort_gen);
-      spin_unlock_irqrestore(&port->lock, flags);
-
-      if (aborted || os_typed_deadline_expired(deadline))
-        {
-          /* P1-4: park controller back in INIT=1 on cancel/timeout so it never self-recovers */
-          if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
-            {
-              (void)HAL_FDCAN_DeactivateNotification(&port->hal,
-                                                     STM32H7_FDCAN_IT0_MASK);
-            }
-          (void)HAL_FDCAN_Stop(&port->hal);
-          return aborted ? CAN_HW_RES(OS_CANCELLED)
-                         : CAN_HW_ERR(OS_TIMEOUT, OS_CAN_ERR_BUS_OFF);
-        }
-
-      if (deadline.monotonic_ns != UINT64_MAX)
-        {
-          uint64_t now_ns = os_typed_now_ns();
-          if (now_ns >= deadline.monotonic_ns)
-            {
-              continue;
-            }
-          {
-            uint64_t rem_us = (deadline.monotonic_ns - now_ns + UINT64_C(999)) /
-                              UINT64_C(1000);
-            if (rem_us < (uint64_t)sleep_us)
-              {
-                sleep_us = (uint32_t)rem_us;
-              }
-          }
-        }
-
-      os_typed_sleep_us(sleep_us);
+      fdcan_disarm_and_stop_hw(port);
+      return rc;
     }
 
   flags = spin_lock_irqsave(&port->lock);
   if (!port->opened || port->abort_gen != start_abort_gen)
     {
       spin_unlock_irqrestore(&port->lock, flags);
-      if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
-        {
-          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
-                                                 STM32H7_FDCAN_IT0_MASK);
-        }
-      (void)HAL_FDCAN_Stop(&port->hal);
+      fdcan_disarm_and_stop_hw(port);
       return CAN_HW_RES(OS_CANCELLED);
     }
   port->started = true;
@@ -1363,14 +1439,11 @@ static os_result fdcan_recover_bus_off(os_can_backend *hw, os_deadline deadline)
 
   if (port->hw_cfg->transport_mode == OS_TRANSPORT_IRQ)
     {
-      os_result irq_rc = os_device_irq_enable(port->dev);
-      if (irq_rc.code != OS_OK)
+      rc = os_device_irq_enable(port->dev);
+      if (rc.code != OS_OK)
         {
-          (void)fdcan_quiesce_started(port);
-          (void)HAL_FDCAN_DeactivateNotification(&port->hal,
-                                                 STM32H7_FDCAN_IT0_MASK);
-          (void)HAL_FDCAN_Stop(&port->hal);
-          return irq_rc;
+          fdcan_rollback_started_after_irq_fail(port);
+          return rc;
         }
     }
 
@@ -1380,8 +1453,10 @@ static os_result fdcan_recover_bus_off(os_can_backend *hw, os_deadline deadline)
 static os_result fdcan_get_hw_state(os_can_backend *hw, os_can_hw_state *out)
 {
   stm32h7_fdcan_port *port = OS_CONTAINER_OF(hw, stm32h7_fdcan_port, backend);
-  FDCAN_ProtocolStatusTypeDef psr;
   FDCAN_ErrorCountersTypeDef ecr;
+  uint32_t psr;
+  uint8_t lec;
+  uint8_t dlec;
   os_can_mode mode_snapshot;
   irqstate_t flags;
 
@@ -1391,49 +1466,37 @@ static os_result fdcan_get_hw_state(os_can_backend *hw, os_can_hw_state *out)
     }
 
   memset(out, 0, sizeof(*out));
-  memset(&psr, 0, sizeof(psr));
   memset(&ecr, 0, sizeof(ecr));
 
-  /* P0-2: guard port->hal MMIO reads under port->lock + port->started */
   flags = spin_lock_irqsave(&port->lock);
   if (!port->started)
     {
       out->bus_state = OS_CAN_STATE_STOPPED;
       out->mode      = port->opened ? port->active_mode :
-                       (port->fam_cfg != NULL ?
-                        port->fam_cfg->initial_mode : OS_CAN_MODE_NORMAL);
+                       port->fam_cfg->initial_mode;
       spin_unlock_irqrestore(&port->lock, flags);
       return OS_RESULT_OK;
     }
 
-  (void)HAL_FDCAN_GetProtocolStatus(&port->hal, &psr);
+  psr                = fdcan_read_psr_locked(port);
+  lec                = port->latched_lec;
+  dlec               = port->latched_dlec;
+  port->latched_lec  = (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE;
+  port->latched_dlec = (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE;
   (void)HAL_FDCAN_GetErrorCounters(&port->hal, &ecr);
   mode_snapshot = port->active_mode;
   spin_unlock_irqrestore(&port->lock, flags);
 
-  if (psr.BusOff != 0u)
-    {
-      out->bus_state = OS_CAN_STATE_BUS_OFF;
-    }
-  else if (psr.ErrorPassive != 0u)
-    {
-      out->bus_state = OS_CAN_STATE_ERROR_PASSIVE;
-    }
-  else if (psr.Warning != 0u)
-    {
-      out->bus_state = OS_CAN_STATE_ERROR_WARNING;
-    }
-  else
-    {
-      out->bus_state = OS_CAN_STATE_ERROR_ACTIVE;
-    }
-
+  out->bus_state       = (psr & FDCAN_PSR_BO) != 0u ? OS_CAN_STATE_BUS_OFF :
+                         (psr & FDCAN_PSR_EP) != 0u ? OS_CAN_STATE_ERROR_PASSIVE :
+                         (psr & FDCAN_PSR_EW) != 0u ? OS_CAN_STATE_ERROR_WARNING :
+                                                      OS_CAN_STATE_ERROR_ACTIVE;
   out->mode            = mode_snapshot;
   out->tec             = (uint8_t)ecr.TxErrorCnt;
   out->rec             = (uint8_t)ecr.RxErrorCnt;
-  out->last_error_code = map_hal_lec(psr.LastErrorCode);
-  out->data_last_error = map_hal_lec(psr.DataLastErrorCode);
-  out->tdc_value       = (uint8_t)(psr.TDCvalue & 0x7Fu);
+  out->last_error_code = map_hal_lec((uint32_t)lec);
+  out->data_last_error = map_hal_lec((uint32_t)dlec);
+  out->tdc_value       = (uint8_t)((psr & FDCAN_PSR_TDCV) >> FDCAN_PSR_TDCV_Pos);
   return OS_RESULT_OK;
 }
 
@@ -1446,30 +1509,22 @@ static os_result fdcan_shutdown(os_can_backend *hw)
       (void)fdcan_close(hw, OS_DEADLINE_IMMEDIATE);
     }
 
-  /* P1-1: pin release is owned by boot.c; detach IRQ & destroy mutex here */
   if (port->irq_attached)
     {
-      const struct stm32h7_irq_config *irq_cfg = stm32h7_find_irq_config(port->dev, 0u);
-      if (irq_cfg != NULL)
-        {
-          stm32h7_irq_detach(irq_cfg->irqn);
-        }
+      (void)os_device_irq_detach(port->dev, 0u);
       port->irq_attached = false;
     }
 
-  if (port->poll_lock_init)
+  if (port->backend.ops != NULL && port->backend.ops->poll_rx != NULL)
     {
       nxmutex_destroy(&port->poll_lock);
-      port->poll_lock_init = false;
     }
 
   port->filters_saved = false;
   fdcan_unlink_port(port);
-  port->in_use = false;
   return OS_RESULT_OK;
 }
 
-/* P0-1: separate IRQ (poll_rx=NULL) and Poll ops tables */
 static const os_can_backend_ops g_stm32h7_fdcan_ops_irq =
 {
   .open            = fdcan_open,
@@ -1502,33 +1557,17 @@ static const os_can_backend_ops g_stm32h7_fdcan_ops_poll =
   .shutdown        = fdcan_shutdown
 };
 
-static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
-                                     const struct stm32h7_fdcan_driver_config *cfg)
+static os_result fdcan_validate_hw_config(
+    const struct stm32h7_fdcan_driver_config *cfg,
+    uint32_t *out_elem_words)
 {
-  stm32h7_fdcan_port *port;
-  stm32h7_fdcan_port **pp;
+  FDCAN_GlobalTypeDef *expected_inst =
+      expected_fdcan_instance(cfg->instance_number);
   uint32_t exp_elmt;
   uint32_t elem_words;
   uint32_t computed_words;
-  uint32_t start_w;
-  uint32_t end_w;
-  os_result rc;
 
-  if (dev == NULL || cfg == NULL || cfg->instance == NULL ||
-      cfg->rx_ring_buf == NULL || cfg->rx_ring_frames < 2u ||
-      cfg->instance_number < 1u ||
-      cfg->instance_number > STM32H7_MAX_FDCAN_PORTS)
-    {
-      return CAN_HW_RES(OS_INVALID_ARGUMENT);
-    }
-
-  if (dev->drv_priv == 0u)
-    {
-      return CAN_HW_RES(OS_UNAVAILABLE);
-    }
-
-  /* P1-2 Gate 6: untrusted DTB strict instance, enum, timing & RAM validation */
-  if (cfg->instance != expected_fdcan_instance(cfg->instance_number))
+  if (expected_inst == NULL || cfg->instance != expected_inst)
     {
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
@@ -1545,15 +1584,11 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
 
-  if (cfg->frame_format != FDCAN_FRAME_CLASSIC &&
-      cfg->frame_format != FDCAN_FRAME_FD_NO_BRS &&
-      cfg->frame_format != FDCAN_FRAME_FD_BRS)
-    {
-      return CAN_HW_RES(OS_CONFIG_CONFLICT);
-    }
-
-  if (cfg->tx_fifo_queue_mode != FDCAN_TX_FIFO_OPERATION &&
-      cfg->tx_fifo_queue_mode != FDCAN_TX_QUEUE_OPERATION)
+  if ((cfg->frame_format != FDCAN_FRAME_CLASSIC &&
+       cfg->frame_format != FDCAN_FRAME_FD_NO_BRS &&
+       cfg->frame_format != FDCAN_FRAME_FD_BRS) ||
+      (cfg->tx_fifo_queue_mode != FDCAN_TX_FIFO_OPERATION &&
+       cfg->tx_fifo_queue_mode != FDCAN_TX_QUEUE_OPERATION))
     {
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
@@ -1561,7 +1596,8 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
   if (cfg->nominal_prescaler < 1u || cfg->nominal_prescaler > 512u ||
       cfg->nominal_tseg1 < 1u || cfg->nominal_tseg1 > 256u ||
       cfg->nominal_tseg2 < 1u || cfg->nominal_tseg2 > 128u ||
-      cfg->nominal_sjw < 1u || cfg->nominal_sjw > 128u)
+      cfg->nominal_sjw < 1u || cfg->nominal_sjw > 128u ||
+      cfg->tdc_offset > 127u || cfg->tdc_filter > 127u)
     {
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
@@ -1571,11 +1607,6 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
        cfg->data_tseg1 < 1u || cfg->data_tseg1 > 32u ||
        cfg->data_tseg2 < 1u || cfg->data_tseg2 > 16u ||
        cfg->data_sjw < 1u || cfg->data_sjw > 16u))
-    {
-      return CAN_HW_RES(OS_CONFIG_CONFLICT);
-    }
-
-  if (cfg->tdc_offset > 127u || cfg->tdc_filter > 127u)
     {
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
@@ -1596,9 +1627,8 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
 
-  /* Rule #2 & P1-2: overflow-free Message RAM ceiling (<= 2559W) & overlap check */
   elem_words = map_elmt_words(cfg->max_payload_bytes);
-  computed_words = (uint32_t)cfg->std_filters * 1u +
+  computed_words = (uint32_t)cfg->std_filters +
                    (uint32_t)cfg->ext_filters * 2u +
                    (uint32_t)cfg->hw_rx_fifo0_depth * elem_words +
                    (uint32_t)cfg->hw_tx_fifo_depth * elem_words;
@@ -1611,20 +1641,69 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
 
-  start_w = (uint32_t)cfg->msg_ram_offset;
-  end_w = start_w + (uint32_t)cfg->msg_ram_words;
+  *out_elem_words = elem_words;
+  return OS_RESULT_OK;
+}
 
-  port = (stm32h7_fdcan_port *)dev->drv_priv;
+static os_result fdcan_validate_family_config(
+    const os_device_desc *dev,
+    const struct stm32h7_fdcan_driver_config *cfg,
+    const os_can_family_config_t *fam_cfg)
+{
+  uint32_t expected_fmt;
+
+  if (dev->family != OS_FAMILY_CAN || fam_cfg == NULL ||
+      fam_cfg->initial_mode > OS_CAN_MODE_EXTERNAL_LOOPBACK ||
+      (!fam_cfg->fd_enabled && fam_cfg->brs_enabled))
+    {
+      return CAN_HW_RES(OS_CONFIG_CONFLICT);
+    }
+
+  expected_fmt = !fam_cfg->fd_enabled ? FDCAN_FRAME_CLASSIC :
+                 fam_cfg->brs_enabled ? FDCAN_FRAME_FD_BRS  :
+                                        FDCAN_FRAME_FD_NO_BRS;
+
+  if (cfg->frame_format != expected_fmt ||
+      fam_cfg->std_filter_capacity != cfg->std_filters ||
+      fam_cfg->ext_filter_capacity != cfg->ext_filters ||
+      fam_cfg->max_payload_bytes != cfg->max_payload_bytes)
+    {
+      return CAN_HW_RES(OS_CONFIG_CONFLICT);
+    }
+
+  if (cfg->transport_mode == OS_TRANSPORT_IRQ)
+    {
+      IRQn_Type expected_irqn;
+      if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
+                                        &expected_irqn, NULL) ||
+          !stm32h7_probe_check_irq(dev, 0u, expected_irqn))
+        {
+          return CAN_HW_RES(OS_CONFIG_CONFLICT);
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result fdcan_check_ram_overlap_locked(
+    stm32h7_fdcan_port *port,
+    const struct stm32h7_fdcan_driver_config *cfg)
+{
+  uint32_t start_w = (uint32_t)cfg->msg_ram_offset;
+  uint32_t end_w = start_w + (uint32_t)cfg->msg_ram_words;
+  stm32h7_fdcan_port **pp = &g_fdcan_port_head;
+
   if (port->in_use)
     {
       return CAN_HW_RES(OS_ALREADY_EXISTS);
     }
 
-  /* Prune stale/reset nodes and check duplicate instance & RAM overlap */
-  pp = &g_fdcan_port_head;
   while (*pp != NULL)
     {
       stm32h7_fdcan_port *other = *pp;
+      uint32_t other_start;
+      uint32_t other_end;
+
       if (!other->in_use || other == port || other->hw_cfg == NULL)
         {
           *pp = other->next;
@@ -1636,17 +1715,67 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
           return CAN_HW_RES(OS_ALREADY_EXISTS);
         }
 
-      {
-        uint32_t other_start = (uint32_t)other->hw_cfg->msg_ram_offset;
-        uint32_t other_end = other_start +
-                             (uint32_t)other->hw_cfg->msg_ram_words;
-        if (start_w < other_end && other_start < end_w)
-          {
-            return CAN_HW_RES(OS_CONFIG_CONFLICT);
-          }
-      }
+      other_start = (uint32_t)other->hw_cfg->msg_ram_offset;
+      other_end = other_start + (uint32_t)other->hw_cfg->msg_ram_words;
+      if (start_w < other_end && other_start < end_w)
+        {
+          return CAN_HW_RES(OS_CONFIG_CONFLICT);
+        }
 
       pp = &other->next;
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result fdcan_check_ram_overlap(
+    stm32h7_fdcan_port *port,
+    const struct stm32h7_fdcan_driver_config *cfg)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_fdcan_list_lock);
+  os_result rc = fdcan_check_ram_overlap_locked(port, cfg);
+  spin_unlock_irqrestore(&g_fdcan_list_lock, flags);
+  return rc;
+}
+
+static os_result stm32h7_fdcan_probe(
+    const os_device_desc *dev,
+    const struct stm32h7_fdcan_driver_config *cfg)
+{
+  const os_can_family_config_t *fam_cfg;
+  stm32h7_fdcan_port *port;
+  uint32_t elem_words = 0u;
+  bool is_poll;
+  os_result rc;
+
+  if (dev == NULL || cfg == NULL || cfg->instance == NULL)
+    {
+      return CAN_HW_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (dev->drv_priv == 0u)
+    {
+      return CAN_HW_RES(OS_UNAVAILABLE);
+    }
+
+  rc = fdcan_validate_hw_config(cfg, &elem_words);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  fam_cfg = (const os_can_family_config_t *)(uintptr_t)dev->family_config;
+  rc = fdcan_validate_family_config(dev, cfg, fam_cfg);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  port = (stm32h7_fdcan_port *)dev->drv_priv;
+  rc = fdcan_check_ram_overlap(port, cfg);
+  if (rc.code != OS_OK)
+    {
+      return rc;
     }
 
   if (stm32h7_fdcan_clock_hz() == 0u)
@@ -1654,74 +1783,73 @@ static os_result stm32h7_fdcan_probe(const os_device_desc *dev,
       return CAN_HW_RES(OS_UNAVAILABLE);
     }
 
-  if (port->poll_lock_init)
-    {
-      nxmutex_destroy(&port->poll_lock);
-      port->poll_lock_init = false;
-    }
-
+  is_poll = (cfg->transport_mode == OS_TRANSPORT_POLL);
   memset(port, 0, sizeof(*port));
-  port->backend.ops             = cfg->transport_mode == OS_TRANSPORT_POLL ?
-                                  &g_stm32h7_fdcan_ops_poll :
-                                  &g_stm32h7_fdcan_ops_irq;
+  port->backend.ops             = is_poll ? &g_stm32h7_fdcan_ops_poll
+                                          : &g_stm32h7_fdcan_ops_irq;
   port->it0_irq_listener.on_irq = fdcan_it0_isr;
   port->dev                     = dev;
   port->hw_cfg                  = cfg;
-  port->fam_cfg                 = (const os_can_family_config_t *)dev->family_config;
-  port->lock                    = SP_UNLOCKED;
+  port->fam_cfg                 = fam_cfg;
+  spin_lock_init(&port->lock);
+  port->latched_lec             = (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE;
+  port->latched_dlec            = (uint8_t)FDCAN_PROTOCOL_ERROR_NO_CHANGE;
   port->rx_elmt_words           = elem_words;
   port->tx_all_mask             = cfg->hw_tx_fifo_depth >= 32u ?
                                   UINT32_C(0xFFFFFFFF) :
                                   ((UINT32_C(1) << cfg->hw_tx_fifo_depth) - 1u);
-  nxmutex_init(&port->poll_lock);
-  port->poll_lock_init          = true;
+  if (is_poll)
+    {
+      nxmutex_init(&port->poll_lock);
+    }
 
   if (cfg->std_filters > 0u)
     {
       memset(cfg->std_filter_shadow, 0,
              (size_t)cfg->std_filters * sizeof(uint32_t));
     }
-
   if (cfg->ext_filters > 0u)
     {
       memset(cfg->ext_filter_shadow, 0,
              (size_t)cfg->ext_filters * 2u * sizeof(uint32_t));
     }
 
-  /* P1-1: pin_apply is owned by boot.c (session-parked CAN family) */
-  if (cfg->transport_mode == OS_TRANSPORT_IRQ)
+  if (!is_poll)
     {
       rc = os_device_irq_attach(dev, 0u, &port->it0_irq_listener);
       if (rc.code != OS_OK)
         {
-          nxmutex_destroy(&port->poll_lock);
-          memset(port, 0, sizeof(*port));
-          return rc;
+          goto fail;
         }
       port->irq_attached = true;
     }
 
-  port->family_dev = os_can_backend_register(dev, &port->backend);
-  if (port->family_dev == NULL)
+  rc = os_can_register_device(dev, &port->backend);
+  if (rc.code != OS_OK)
     {
-      /* P1-1: detach IRQ & destroy mutex on registration failure */
-      if (port->irq_attached)
-        {
-          const struct stm32h7_irq_config *irq_cfg = stm32h7_find_irq_config(dev, 0u);
-          if (irq_cfg != NULL)
-            {
-              stm32h7_irq_detach(irq_cfg->irqn);
-            }
-        }
-      nxmutex_destroy(&port->poll_lock);
-      memset(port, 0, sizeof(*port));
-      return CAN_HW_RES(OS_NO_MEMORY);
+      goto fail;
     }
 
-  port->in_use = true;
-  port->next = g_fdcan_port_head;
-  g_fdcan_port_head = port;
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_fdcan_list_lock);
+    port->in_use = true;
+    port->next = g_fdcan_port_head;
+    g_fdcan_port_head = port;
+    spin_unlock_irqrestore(&g_fdcan_list_lock, flags);
+  }
   return OS_RESULT_OK;
+
+fail:
+  if (port->irq_attached)
+    {
+      (void)os_device_irq_detach(dev, 0u);
+    }
+  if (is_poll)
+    {
+      nxmutex_destroy(&port->poll_lock);
+    }
+  memset(port, 0, sizeof(*port));
+  return rc;
 }
 
 OS_DRIVER_WITH_PRIV(stm32h7_fdcan_driver,

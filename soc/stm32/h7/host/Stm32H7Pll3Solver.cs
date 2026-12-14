@@ -237,9 +237,14 @@ public static class Stm32H7Pll3Solver
                     $"{c.Label}[{c.PclkMinHz / 1e6:F2}..{c.PclkMaxHz / 1e6:F2} MHz, typ {c.PclkTypHz / 1e6:F2} MHz]")));
             if (requireUniformPll3R && constraints.Count > 1)
             {
-                string usbTag = requireUsb48MHz ? " while PLL3Q is locked for USB 48 MHz" : string.Empty;
+                string lockTag = requireUsb48MHz
+                    ? " while PLL3Q is locked for USB 48 MHz"
+                    : " while PLL3 is shared with non-LTDC peripherals";
+                string advice = requireUsb48MHz
+                    ? "Use UsbSource=Hsi48 or UsbSource=Pll1Q, or panels sharing a single PLL3R."
+                    : "Move shared peripherals off PLL3, or use panels sharing a single PLL3R.";
                 error = string.Create(CultureInfo.InvariantCulture,
-                    $"No shared STM32H7 PLL3 VCO3 with a single uniform PLL3R divider satisfies all LTDC panels{usbTag} (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT): {panelSummary}. Use UsbSource=Hsi48 or UsbSource=Pll1Q, or panels sharing a single PLL3R.");
+                    $"No shared STM32H7 PLL3 VCO3 with a single uniform PLL3R divider satisfies all LTDC panels{lockTag} (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT): {panelSummary}. {advice}");
             }
             else
             {
@@ -353,6 +358,9 @@ public static class Stm32H7Pll3Solver
 
         if (requireUniformPll3R && constraints.Count > 1)
         {
+            string lockReason = requireUsb48MHz
+                ? "while PLL3Q is locked for USB 48 MHz"
+                : "while PLL3 is shared with non-LTDC peripherals";
             if (manualR != 0u)
             {
                 ulong actual64 = vco / manualR;
@@ -362,7 +370,7 @@ public static class Stm32H7Pll3Solver
                     if (actual64 < c.PclkMinHz || actual64 > c.PclkMaxHz)
                     {
                         error = string.Create(CultureInfo.InvariantCulture,
-                            $"Manual PLL3R={manualR} ({actual64} Hz) cannot satisfy '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz while PLL3Q is locked for USB 48 MHz (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT).");
+                            $"Manual PLL3R={manualR} ({actual64} Hz) cannot satisfy '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz {lockReason} (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT).");
                         return false;
                     }
                     uint actualHz = (uint)actual64;
@@ -377,7 +385,7 @@ public static class Stm32H7Pll3Solver
                     string.Create(CultureInfo.InvariantCulture,
                         $"{c.Label}[{c.PclkMinHz / 1e6:F2}..{c.PclkMaxHz / 1e6:F2} MHz]")));
                 error = string.Create(CultureInfo.InvariantCulture,
-                    $"Manual PLL3 VCO3 ({vco} Hz) has no single uniform PLL3R in 1..128 satisfying all LTDC panels while PLL3Q is locked for USB 48 MHz (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT): {panelSummary}.");
+                    $"Manual PLL3 VCO3 ({vco} Hz) has no single uniform PLL3R in 1..128 satisfying all LTDC panels {lockReason} (reprogramming PLL3R at runtime would trigger OS_CONFIG_CONFLICT): {panelSummary}.");
                 return false;
             }
         }

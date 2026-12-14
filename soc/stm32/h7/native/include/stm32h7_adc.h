@@ -34,16 +34,12 @@ struct stm32h7_adc_driver_config
   bool         is_adc3_v90;     /* true for ADC3 on STM32H723/H73x */
 };
 
-typedef struct stm32h7_adc_driver_config stm32h7_adc_driver_config_t;
-
 struct stm32h7_adc_ch_driver_config
 {
   const os_device_desc         *parent_adc;
   const stm32h7_adc_hw_channel *channels;
   uint32_t                      channel_count;
 };
-
-typedef struct stm32h7_adc_ch_driver_config stm32h7_adc_ch_driver_config_t;
 
 struct stm32h7_adc_stream_driver_config
 {
@@ -60,9 +56,6 @@ struct stm32h7_adc_stream_driver_config
   uint8_t                       resolution_bits;
   bool                          is_adc3_v90;
 };
-
-typedef struct stm32h7_adc_stream_driver_config
-  stm32h7_adc_stream_driver_config_t;
 
 typedef struct stm32h7_adc_priv_storage
 {

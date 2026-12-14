@@ -48,7 +48,7 @@ public sealed record QspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     public const uint MinFlashSizeBytes = 1u * 1024u * 1024u;
     public const uint MaxFlashSizeBytes = 128u * 1024u * 1024u; // Caps ES0392 FSIZE+1 <= 256 MiB MM window
     public const uint Max24BitPerChipBytes = 16u * 1024u * 1024u;
-    public const uint MaxPageBytes = 512u;                    // Covers Dual-Flash 2 x 256 B pages
+    public const uint MaxPageBytes = XspiFlashValidation.MaxPageBytes; // Covers Dual-Flash 2 x 256 B pages
     public const uint MinDivider = 1u;
     public const uint MaxDivider = 256u;
     public const byte MinCsHighTimeCycles = 2;
@@ -293,17 +293,13 @@ public sealed record QspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
                 yield break;
 
             MemoryAccess access = AllowXipExecute ? MemoryAccess.ReadExecute : MemoryAccess.Read;
-            ulong masters =
-                (1UL << (int)PartSelection.MdmaMasterId) |
-                (1UL << (int)PartSelection.Dma2dMasterId) |
-                (1UL << (int)PartSelection.LtdcMasterId);
 
             yield return new MemoryWindow(
                 Name: EffectiveWindowName,
                 CpuBase: Instance.XipBase,
                 DmaBase: Instance.XipBase,
                 Size: total,
-                MasterMask: masters,
+                MasterMask: XspiFlashValidation.XipMasterMask,
                 Access: access,
                 CachePolicy: CachePolicy.WriteThrough,
                 CacheLineBytes: Part.CacheLineBytes);
@@ -502,11 +498,7 @@ public sealed record QspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
                 $"QUADSPI flash '{Name}' supports Poll or Irq transport modes (got {Transport}).");
         }
 
-        if (NvicPriority is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"QUADSPI flash '{Name}' nvicPriority ({NvicPriority}) must be within kernel-allowed range 8..15.");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"QUADSPI flash '{Name}' nvicPriority", NvicPriority);
 
         // Wiring presence check
         if (Wiring is null)
@@ -525,107 +517,21 @@ public sealed record QspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         {
             bool isDual = IsDualFlash;
             ulong minLogicalBytes = isDual ? MinFlashSizeBytes * 2UL : MinFlashSizeBytes;
-            ulong totalBytes = EffectiveTotalBytesU64;
-            ulong eraseBytes = EffectiveEraseSizeU64;
-            ulong blockBytes = EffectiveBlockEraseSizeU64;
-            ulong pageBytes = EffectivePageSizeU64;
-
-            if (!BitOperations.IsPow2(totalBytes) ||
-                totalBytes < minLogicalBytes ||
-                totalBytes > MaxFlashSizeBytes)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"QUADSPI flash '{Name}' effective TotalBytes ({totalBytes}) must be a power of two within [{minLogicalBytes}, {MaxFlashSizeBytes}] (ES0392 FSIZE+1 <= 256 MiB).");
-            }
-
-            if (Profile.EraseSize < 4096u || !BitOperations.IsPow2(eraseBytes) ||
-                (totalBytes > 0UL && totalBytes % eraseBytes != 0UL))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"QUADSPI flash '{Name}' effective EraseSize ({eraseBytes}) must be a power of two (per-chip >= 4096) dividing TotalBytes.");
-            }
-
-            if (Profile.PageSize == 0u || !BitOperations.IsPow2(pageBytes) ||
-                pageBytes > MaxPageBytes ||
-                (eraseBytes > 0UL && pageBytes > eraseBytes))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"QUADSPI flash '{Name}' effective PageSize ({pageBytes}) must be a power of two <= {MaxPageBytes} and <= EraseSize.");
-            }
-
-            if (Profile.BlockEraseSize != 0u)
-            {
-                if (!BitOperations.IsPow2(blockBytes) ||
-                    blockBytes < eraseBytes ||
-                    (totalBytes > 0UL && totalBytes % blockBytes != 0UL))
-                {
-                    ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                        $"QUADSPI flash '{Name}' effective BlockEraseSize ({blockBytes}) must be 0 or a power of two >= EraseSize dividing TotalBytes.");
-                }
-
-                if (Profile.BlockEraseCmd == 0u)
-                {
-                    ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                        $"QUADSPI flash '{Name}' profile.BlockEraseCmd must be non-zero when BlockEraseSize ({Profile.BlockEraseSize}) is non-zero.");
-                }
-            }
-
-            if (Profile.ExpectedJedecId == 0u || (Profile.ExpectedJedecId & 0xFF000000u) != 0u)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"QUADSPI flash '{Name}' profile.ExpectedJedecId (0x{Profile.ExpectedJedecId:X8}) must be a non-zero 24-bit JEDEC ID.");
-            }
-
-            if (Profile.QuadReadCmd is not (0x6C or 0xEC or 0x6B or 0xEB))
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"QUADSPI flash '{Name}' profile.QuadReadCmd (0x{Profile.QuadReadCmd:X2}) must be 0x6C/0xEC (4-Byte) or 0x6B/0xEB (3-Byte).");
-            }
-            else
-            {
-                if (EffectiveAddressSizeBits == 24 && Profile.TotalBytes > Max24BitPerChipBytes)
-                {
-                    ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                        $"QUADSPI flash '{Name}' uses 24-bit read opcode 0x{Profile.QuadReadCmd:X2} but per-chip capacity ({Profile.TotalBytes} B) exceeds 16 MiB.");
-                }
-
-                if (Profile.QuadReadCmd is 0xEC or 0xEB)
-                {
-                    if (Profile.QuadReadDummy is < 2 or > 31)
-                    {
-                        ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                            $"QUADSPI flash '{Name}' 1-4-4 read opcode 0x{Profile.QuadReadCmd:X2} requires QuadReadDummy within 2..31 (got {Profile.QuadReadDummy}).");
-                    }
-                }
-                else if (Profile.QuadReadDummy > 31)
-                {
-                    ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                        $"QUADSPI flash '{Name}' profile.QuadReadDummy ({Profile.QuadReadDummy}) must be within 0..31.");
-                }
-            }
-
-            if (Profile.QuadProgCmd == 0u || Profile.SectorEraseCmd == 0u)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"QUADSPI flash '{Name}' profile.QuadProgCmd and SectorEraseCmd must be non-zero.");
-            }
-
-            if (Profile.MaxHz == 0u)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"QUADSPI flash '{Name}' profile.MaxHz must be greater than 0.");
-            }
-
-            if (MaxHz == 0u)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"QUADSPI flash '{Name}' maxHz must be greater than 0.");
-            }
-            else if (Profile.MaxHz > 0u && MaxHz > Profile.MaxHz)
-            {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",
-                    $"QUADSPI flash '{Name}' requested maxHz ({MaxHz} Hz) exceeds profile '{Profile.Name}' ceiling ({Profile.MaxHz} Hz).");
-            }
+            XspiFlashValidation.ValidateProfile(
+                ctx: ctx,
+                source: Source,
+                controllerLabel: "QUADSPI",
+                nodeName: Name,
+                profile: Profile,
+                requestedMaxHz: MaxHz,
+                totalBytes: EffectiveTotalBytesU64,
+                minLogicalBytes: minLogicalBytes,
+                maxLogicalBytes: MaxFlashSizeBytes,
+                eraseBytes: EffectiveEraseSizeU64,
+                blockBytes: EffectiveBlockEraseSizeU64,
+                pageBytes: EffectivePageSizeU64,
+                allow3ByteOpcodes: true,
+                max24BitPerChipBytes: Max24BitPerChipBytes);
         }
 
         // Clock & divider validation

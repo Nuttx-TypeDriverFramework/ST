@@ -9,6 +9,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
+#include <arch/chip/stm32h7_clock.h>
 #ifdef CONFIG_OS_DMA
 #  include <arch/chip/stm32h7_dma.h>
 #endif
@@ -16,21 +17,40 @@
 #include <arch/chip/stm32h7_i2c.h>
 #include <arch/chip/stm32h7_irq.h>
 #include <arch/chip/stm32h7_rcc.h>
+#include <arch/chip/stm32h7_syscfg.h>
 #include <arch/chip/stm32h7_variant.h>
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <stm32h7_cmsis.h>
+#include <stm32h7_dwt_wait.h>
 #include <stm32h7xx_ll_i2c.h>
 
+#include "stm32h7_bus_irq_map.h"
+#ifdef CONFIG_OS_DMA
+#  include "stm32h7_dma_stop_latch.h"
+#endif
 #include "stm32h7_res_helpers.h"
 
-#define STM32H7_MAX_I2C_PORTS    5u
 #define STM32H7_I2C_MAX_NBYTES   255u
 #define STM32H7_I2C_MAX_DMA_LEN  65535u
+#define I2C_STOP_RX_BIT          UINT8_C(0x01)
+#define I2C_STOP_TX_BIT          UINT8_C(0x02)
 #define I2C_HW_RES(c)            ((os_result){ (c), OS_DOMAIN_I2C, 0u, 0u })
 #define I2C_HW_ERR(c, d)         ((os_result){ (c), OS_DOMAIN_I2C, 0u, (uint32_t)(d) })
+
+typedef enum i2c_step_phase
+{
+  I2C_PHASE_IDLE           = 0u,
+  I2C_PHASE_POLL           = 1u,
+  I2C_PHASE_IRQ            = 2u,
+  I2C_PHASE_DMA_BOTH       = 3u, /* Awaiting both DMA TC and I2C wire event */
+  I2C_PHASE_DMA_WAIT_WIRE  = 4u, /* DMA TC done; awaiting STOPF / TCR / TC */
+  I2C_PHASE_DMA_WAIT_DMA   = 5u, /* Wire event done; awaiting DMA TC */
+  I2C_PHASE_DMA_STOPPING   = 6u, /* Unified DMA drain state (abort/error/NACK) */
+  I2C_PHASE_NACK_WAIT_STOP = 7u  /* NACKF handled; awaiting auto-STOPF */
+} i2c_step_phase;
 
 typedef struct stm32h7_i2c_port
 {
@@ -42,12 +62,11 @@ typedef struct stm32h7_i2c_port
   stm32h7_dma_listener                    tx_dma_listener;
   os_dma_token                            rx_dma_tok;
   os_dma_token                            tx_dma_tok;
-  bool                                    dma_done;
-  bool                                    i2c_hw_done;
+  os_result                               stop_status;
+  stm32h7_dma_stop_latch_t                stop_latch;
 #endif
   const os_device_desc                   *dev;
   const struct stm32h7_i2c_driver_config *hw_cfg;
-  os_i2c_bus                             *family_bus;
   stm32h7_pin_spec                        scl_pin;
   stm32h7_pin_spec                        sda_pin;
   I2C_HandleTypeDef                       hal;
@@ -60,12 +79,11 @@ typedef struct stm32h7_i2c_port
   uint32_t                                xfer_idx;
   uint32_t                                hw_programmed;
   os_result                               nack_result;
-  bool                                    nack_pending;
-  bool                                    dma_stopping;
-  bool                                    active_is_dma;
-  bool                                    xfer_active;
+  i2c_step_phase                          phase;
   bool                                    hw_initialized;
-  bool                                    in_use;
+#ifdef CONFIG_OS_DMA
+  bool                                    stop_wait_nack_stop;
+#endif
 } stm32h7_i2c_port;
 
 _Static_assert(sizeof(stm32h7_i2c_port) <= sizeof(stm32h7_i2c_priv_storage),
@@ -73,36 +91,53 @@ _Static_assert(sizeof(stm32h7_i2c_port) <= sizeof(stm32h7_i2c_priv_storage),
 _Static_assert(_Alignof(stm32h7_i2c_port) <= _Alignof(stm32h7_i2c_priv_storage),
                "stm32h7_i2c_priv_storage alignment insufficient");
 
-static void wait_tcr_cleared(I2C_TypeDef *i2cx)
+static inline os_i2c_bus *i2c_owner(const stm32h7_i2c_port *port)
 {
-  uint32_t guard = 2048u;
+  return __atomic_load_n(&port->backend.owner, __ATOMIC_ACQUIRE);
+}
 
-  while (LL_I2C_IsActiveFlag_TCR(i2cx) && --guard > 0u)
+#ifdef CONFIG_OS_DMA
+static bool i2c_phase_is_dma(i2c_step_phase phase)
+{
+  return phase == I2C_PHASE_DMA_BOTH ||
+         phase == I2C_PHASE_DMA_WAIT_WIRE ||
+         phase == I2C_PHASE_DMA_WAIT_DMA;
+}
+#endif
+
+static I2C_TypeDef *expected_i2c_instance(uint32_t instance_number)
+{
+  switch (instance_number)
     {
-      __NOP();
+      case 1u: return I2C1;
+      case 2u: return I2C2;
+      case 3u: return I2C3;
+      case 4u: return I2C4;
+#ifdef I2C5
+      case 5u: return I2C5;
+#endif
+      default: return NULL;
     }
 }
 
-static void wait_tc_cleared(I2C_TypeDef *i2cx)
+static void wait_isr_flag_cleared(const I2C_TypeDef *i2cx, bool is_tcr)
 {
-  uint32_t guard = 2048u;
+  stm32h7_dwt_wait_t wait;
 
-  while (LL_I2C_IsActiveFlag_TC(i2cx) && --guard > 0u)
+  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(), 100u, 2048u);
+  while ((is_tcr ? LL_I2C_IsActiveFlag_TCR(i2cx) :
+                   LL_I2C_IsActiveFlag_TC(i2cx)) != 0u)
     {
-      __NOP();
+      if (stm32h7_dwt_wait_expired(&wait))
+        {
+          break;
+        }
     }
 }
 
-static void wait_cr2_flag_cleared(I2C_TypeDef *i2cx, uint32_t step_flags)
+static void wait_cr2_flag_cleared(const I2C_TypeDef *i2cx, uint32_t step_flags)
 {
-  if ((step_flags & OS_I2C_STEP_START) == 0u)
-    {
-      wait_tcr_cleared(i2cx);
-    }
-  else
-    {
-      wait_tc_cleared(i2cx);
-    }
+  wait_isr_flag_cleared(i2cx, (step_flags & OS_I2C_STEP_START) == 0u);
 }
 
 static bool step_needs_tc_irq(const os_i2c_step_desc *step)
@@ -145,158 +180,28 @@ static void clear_all_i2c_flags(I2C_TypeDef *i2cx)
   flush_txdr(i2cx);
 }
 
-static void drain_irq_rx_locked(stm32h7_i2c_port *port, I2C_TypeDef *i2cx)
+static void i2c_drain_rxne(I2C_TypeDef *i2cx,
+                           uint8_t *rx_buf,
+                           uint32_t total_len,
+                           uint32_t *io_idx)
 {
-  while (!port->active_is_dma &&
-         !port->nack_pending &&
-         port->step.dir == OS_I2C_DIR_READ &&
-         LL_I2C_IsActiveFlag_RXNE(i2cx) &&
-         port->xfer_idx < port->step.len)
+  while (*io_idx < total_len && LL_I2C_IsActiveFlag_RXNE(i2cx))
     {
       uint8_t b = LL_I2C_ReceiveData8(i2cx);
-      if (port->rx_buf != NULL)
+      if (rx_buf != NULL)
         {
-          port->rx_buf[port->xfer_idx] = b;
+          rx_buf[*io_idx] = b;
         }
-      port->xfer_idx++;
+      (*io_idx)++;
     }
 }
 
-static uint32_t compute_fmp_mask(const stm32h7_i2c_port *port)
+static void drain_irq_rx_locked(stm32h7_i2c_port *port, I2C_TypeDef *i2cx)
 {
-  const struct stm32h7_i2c_driver_config *cfg = port->hw_cfg;
-  uint32_t mask = 0u;
-
-  switch (cfg->instance_number)
+  if (port->phase == I2C_PHASE_IRQ && port->step.dir == OS_I2C_DIR_READ)
     {
-      case 1u:
-        mask |= I2C_FASTMODEPLUS_I2C1;
-        break;
-      case 2u:
-        mask |= I2C_FASTMODEPLUS_I2C2;
-        break;
-      case 3u:
-        mask |= I2C_FASTMODEPLUS_I2C3;
-        break;
-      case 4u:
-        mask |= I2C_FASTMODEPLUS_I2C4;
-        break;
-#if defined(I2C5) && defined(SYSCFG_PMCR_I2C5_FMP)
-      case 5u:
-        mask |= I2C_FASTMODEPLUS_I2C5;
-        break;
-#endif
-      default:
-        break;
+      i2c_drain_rxne(i2cx, port->rx_buf, port->step.len, &port->xfer_idx);
     }
-
-  /* PB6..PB9 carry individual SYSCFG_PMCR_I2C_PBx_FMP bits */
-  const stm32h7_pin_spec pins[2] = { port->scl_pin, port->sda_pin };
-  uint32_t i;
-
-  for (i = 0u; i < 2u; i++)
-    {
-      if (stm32h7_pin_port(pins[i]) == 1u)
-        {
-          switch (stm32h7_pin_line(pins[i]))
-            {
-              case 6u: mask |= I2C_FASTMODEPLUS_PB6; break;
-              case 7u: mask |= I2C_FASTMODEPLUS_PB7; break;
-              case 8u: mask |= I2C_FASTMODEPLUS_PB8; break;
-              case 9u: mask |= I2C_FASTMODEPLUS_PB9; break;
-              default: break;
-            }
-        }
-    }
-
-  return mask;
-}
-
-static os_result init_i2c_controller(stm32h7_i2c_port *port, bool acquire_dma)
-{
-  const struct stm32h7_i2c_driver_config *cfg = port->hw_cfg;
-  const os_i2c_family_config_t *fam_cfg =
-      (const os_i2c_family_config_t *)(uintptr_t)port->dev->family_config;
-  uint32_t fmp_mask;
-
-  memset(&port->hal, 0, sizeof(port->hal));
-  port->hal.Instance              = cfg->instance;
-  port->hal.Init.Timing           = cfg->timingr;
-  port->hal.Init.OwnAddress1      = 0u;
-  port->hal.Init.AddressingMode   = I2C_ADDRESSINGMODE_7BIT;
-  port->hal.Init.DualAddressMode  = I2C_DUALADDRESS_DISABLE;
-  port->hal.Init.OwnAddress2      = 0u;
-  port->hal.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
-  port->hal.Init.GeneralCallMode  = I2C_GENERALCALL_DISABLE;
-  port->hal.Init.NoStretchMode    = I2C_NOSTRETCH_DISABLE;
-
-  if (HAL_I2C_Init(&port->hal) != HAL_OK)
-    {
-      return I2C_HW_RES(OS_IO_ERROR);
-    }
-
-  if (HAL_I2CEx_ConfigAnalogFilter(
-          &port->hal,
-          cfg->analog_filter ? I2C_ANALOGFILTER_ENABLE :
-                               I2C_ANALOGFILTER_DISABLE) != HAL_OK)
-    {
-      return I2C_HW_RES(OS_IO_ERROR);
-    }
-
-  if (HAL_I2CEx_ConfigDigitalFilter(&port->hal, cfg->dnf) != HAL_OK)
-    {
-      return I2C_HW_RES(OS_IO_ERROR);
-    }
-
-  fmp_mask = compute_fmp_mask(port);
-  if (fmp_mask != 0u)
-    {
-      stm32h7_syscfg_i2c_fast_mode_plus(fmp_mask, cfg->fm_plus);
-    }
-
-  disable_all_i2c_irqs(cfg->instance);
-  LL_I2C_DisableDMAReq_TX(cfg->instance);
-  LL_I2C_DisableDMAReq_RX(cfg->instance);
-  clear_all_i2c_flags(cfg->instance);
-
-#ifdef CONFIG_OS_DMA
-  if (acquire_dma &&
-      fam_cfg != NULL &&
-      fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA &&
-      fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
-    {
-      os_result res = os_device_dma_token(port->dev, 0u, &port->rx_dma_tok);
-      if (res.code != OS_OK)
-        {
-          return res;
-        }
-      res = os_device_dma_token(port->dev, 1u, &port->tx_dma_tok);
-      if (res.code != OS_OK)
-        {
-          return res;
-        }
-    }
-#else
-  (void)acquire_dma;
-  (void)fam_cfg;
-#endif
-
-  port->hw_initialized = true;
-  return OS_RESULT_OK;
-}
-
-static os_result ensure_hw_ready(stm32h7_i2c_port *port)
-{
-  if (port->hw_initialized)
-    {
-      if (!LL_I2C_IsEnabled(port->hw_cfg->instance))
-        {
-          LL_I2C_Enable(port->hw_cfg->instance);
-        }
-      return OS_RESULT_OK;
-    }
-
-  return init_i2c_controller(port, true);
 }
 
 static uint32_t choose_chunk_end_mode(uint32_t programmed_after,
@@ -329,7 +234,254 @@ static uint32_t choose_start_request(const os_i2c_step_desc *step)
          LL_I2C_GENERATE_START_WRITE;
 }
 
-static os_i2c_error_detail classify_nack_detail(I2C_TypeDef *i2cx,
+static uint32_t i2c_launch_step_cr2(I2C_TypeDef *i2cx,
+                                    const os_i2c_step_desc *step)
+{
+  uint32_t first_chunk = step->len > STM32H7_I2C_MAX_NBYTES ?
+                         STM32H7_I2C_MAX_NBYTES : step->len;
+  uint32_t end_mode = choose_chunk_end_mode(first_chunk, step->len,
+                                            step->step_flags);
+  uint32_t req = choose_start_request(step);
+
+  LL_I2C_HandleTransfer(i2cx,
+                        (uint32_t)step->addr << 1u,
+                        LL_I2C_ADDRSLAVE_7BIT,
+                        first_chunk,
+                        end_mode,
+                        req);
+  wait_cr2_flag_cleared(i2cx, step->step_flags);
+  return first_chunk;
+}
+
+static uint32_t i2c_reload_next_chunk(I2C_TypeDef *i2cx,
+                                      const os_i2c_step_desc *step,
+                                      uint32_t *io_programmed)
+{
+  uint32_t rem = step->len - *io_programmed;
+  uint32_t chunk = rem > STM32H7_I2C_MAX_NBYTES ? STM32H7_I2C_MAX_NBYTES : rem;
+  uint32_t next_prog = *io_programmed + chunk;
+  uint32_t end_mode = choose_chunk_end_mode(next_prog, step->len,
+                                            step->step_flags);
+
+  *io_programmed = next_prog;
+  LL_I2C_HandleTransfer(i2cx,
+                        (uint32_t)step->addr << 1u,
+                        LL_I2C_ADDRSLAVE_7BIT,
+                        chunk,
+                        end_mode,
+                        LL_I2C_GENERATE_NOSTARTSTOP);
+  wait_isr_flag_cleared(i2cx, true);
+  return end_mode;
+}
+
+static void i2c_enable_common_irqs(I2C_TypeDef *i2cx,
+                                   const os_i2c_step_desc *step)
+{
+  LL_I2C_EnableIT_ERR(i2cx);
+  LL_I2C_EnableIT_NACK(i2cx);
+  LL_I2C_EnableIT_STOP(i2cx);
+  if (step_needs_tc_irq(step))
+    {
+      LL_I2C_EnableIT_TC(i2cx);
+    }
+}
+
+static uint32_t compute_fmp_mask(const stm32h7_i2c_port *port)
+{
+  const struct stm32h7_i2c_driver_config *cfg = port->hw_cfg;
+  const stm32h7_pin_spec pins[2] = { port->scl_pin, port->sda_pin };
+  uint32_t mask = 0u;
+  uint32_t i;
+
+  switch (cfg->instance_number)
+    {
+      case 1u: mask |= I2C_FASTMODEPLUS_I2C1; break;
+      case 2u: mask |= I2C_FASTMODEPLUS_I2C2; break;
+      case 3u: mask |= I2C_FASTMODEPLUS_I2C3; break;
+      case 4u: mask |= I2C_FASTMODEPLUS_I2C4; break;
+#if defined(I2C5) && defined(SYSCFG_PMCR_I2C5_FMP)
+      case 5u: mask |= I2C_FASTMODEPLUS_I2C5; break;
+#endif
+      default: break;
+    }
+
+  /* PB6..PB9 carry individual SYSCFG_PMCR_I2C_PBx_FMP bits */
+  for (i = 0u; i < 2u; i++)
+    {
+      if (stm32h7_pin_port(pins[i]) == 1u)
+        {
+          switch (stm32h7_pin_line(pins[i]))
+            {
+              case 6u: mask |= I2C_FASTMODEPLUS_PB6; break;
+              case 7u: mask |= I2C_FASTMODEPLUS_PB7; break;
+              case 8u: mask |= I2C_FASTMODEPLUS_PB8; break;
+              case 9u: mask |= I2C_FASTMODEPLUS_PB9; break;
+              default: break;
+            }
+        }
+    }
+
+  return mask;
+}
+
+static os_result init_i2c_controller(stm32h7_i2c_port *port, bool acquire_dma)
+{
+  const struct stm32h7_i2c_driver_config *cfg = port->hw_cfg;
+  const os_i2c_family_config_t *fam_cfg =
+      (port->dev != NULL) ?
+      (const os_i2c_family_config_t *)(uintptr_t)port->dev->family_config :
+      NULL;
+  irqstate_t flags;
+#ifdef CONFIG_OS_DMA
+  bool want_dma = false;
+  os_dma_token rx_tok;
+  os_dma_token tx_tok;
+  os_result tok_rc = OS_RESULT_OK;
+#endif
+
+  memset(&port->hal, 0, sizeof(port->hal));
+  port->hal.Instance              = cfg->instance;
+  port->hal.Init.Timing           = cfg->timingr;
+  port->hal.Init.OwnAddress1      = 0u;
+  port->hal.Init.AddressingMode   = I2C_ADDRESSINGMODE_7BIT;
+  port->hal.Init.DualAddressMode  = I2C_DUALADDRESS_DISABLE;
+  port->hal.Init.OwnAddress2      = 0u;
+  port->hal.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  port->hal.Init.GeneralCallMode  = I2C_GENERALCALL_DISABLE;
+  port->hal.Init.NoStretchMode    = I2C_NOSTRETCH_DISABLE;
+
+  if (HAL_I2C_Init(&port->hal) != HAL_OK ||
+      HAL_I2CEx_ConfigAnalogFilter(
+          &port->hal,
+          cfg->analog_filter ? I2C_ANALOGFILTER_ENABLE :
+                               I2C_ANALOGFILTER_DISABLE) != HAL_OK ||
+      HAL_I2CEx_ConfigDigitalFilter(&port->hal, cfg->dnf) != HAL_OK)
+    {
+      return I2C_HW_RES(OS_IO_ERROR);
+    }
+
+  disable_all_i2c_irqs(cfg->instance);
+  LL_I2C_DisableDMAReq_TX(cfg->instance);
+  LL_I2C_DisableDMAReq_RX(cfg->instance);
+  clear_all_i2c_flags(cfg->instance);
+
+#ifdef CONFIG_OS_DMA
+  memset(&rx_tok, 0, sizeof(rx_tok));
+  memset(&tx_tok, 0, sizeof(tx_tok));
+  if (acquire_dma &&
+      fam_cfg != NULL &&
+      fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA &&
+      fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
+    {
+      want_dma = true;
+      tok_rc = stm32h7_acquire_duplex_dma(port->dev, &rx_tok, &tx_tok);
+    }
+#else
+  (void)acquire_dma;
+  (void)fam_cfg;
+#endif
+
+  flags = spin_lock_irqsave(&port->lock);
+#ifdef CONFIG_OS_DMA
+  {
+    os_status_code dma_st = stm32h7_dma_pair_status(&port->rx_dma_tok,
+                                                    &port->tx_dma_tok);
+    if (dma_st != OS_OK)
+      {
+        spin_unlock_irqrestore(&port->lock, flags);
+        return I2C_HW_RES(dma_st);
+      }
+
+    if (want_dma)
+      {
+        if (tok_rc.code != OS_OK)
+          {
+            spin_unlock_irqrestore(&port->lock, flags);
+            return tok_rc;
+          }
+
+        port->rx_dma_tok = rx_tok;
+        port->tx_dma_tok = tx_tok;
+        dma_st = stm32h7_dma_pair_status(&port->rx_dma_tok, &port->tx_dma_tok);
+        if (dma_st != OS_OK)
+          {
+            spin_unlock_irqrestore(&port->lock, flags);
+            return I2C_HW_RES(dma_st);
+          }
+      }
+  }
+#endif
+  port->hw_initialized = true;
+  spin_unlock_irqrestore(&port->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result i2c_step_enter_locked(stm32h7_i2c_port *port,
+                                       irqstate_t *out_flags)
+{
+  I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&port->lock);
+  if (port->phase != I2C_PHASE_IDLE)
+    {
+      spin_unlock_irqrestore(&port->lock, flags);
+      return I2C_HW_RES(OS_BUSY);
+    }
+
+#ifdef CONFIG_OS_DMA
+  {
+    os_status_code dma_st = stm32h7_dma_pair_status(&port->rx_dma_tok,
+                                                    &port->tx_dma_tok);
+    if (dma_st != OS_OK)
+      {
+        spin_unlock_irqrestore(&port->lock, flags);
+        return I2C_HW_RES(dma_st);
+      }
+  }
+#endif
+
+  if (!port->hw_initialized)
+    {
+      os_result init_res;
+
+      spin_unlock_irqrestore(&port->lock, flags);
+      init_res = init_i2c_controller(port, true);
+      if (init_res.code != OS_OK)
+        {
+          return init_res;
+        }
+
+      flags = spin_lock_irqsave(&port->lock);
+      if (port->phase != I2C_PHASE_IDLE)
+        {
+          spin_unlock_irqrestore(&port->lock, flags);
+          return I2C_HW_RES(OS_BUSY);
+        }
+
+#ifdef CONFIG_OS_DMA
+      {
+        os_status_code dma_st = stm32h7_dma_pair_status(&port->rx_dma_tok,
+                                                        &port->tx_dma_tok);
+        if (dma_st != OS_OK)
+          {
+            spin_unlock_irqrestore(&port->lock, flags);
+            return I2C_HW_RES(dma_st);
+          }
+      }
+#endif
+    }
+
+  if (!LL_I2C_IsEnabled(i2cx))
+    {
+      LL_I2C_Enable(i2cx);
+    }
+
+  *out_flags = flags;
+  return OS_RESULT_OK;
+}
+
+static os_i2c_error_detail classify_nack_detail(uint32_t isr_snap,
                                                 const os_i2c_step_desc *step,
                                                 uint32_t bytes_fed)
 {
@@ -343,11 +495,10 @@ static os_i2c_error_detail classify_nack_detail(I2C_TypeDef *i2cx,
       return OS_I2C_ERR_NACK_ADDR;
     }
 
-  /* WRITE with START: if no byte was pushed or byte 0 is still sitting
-   * un-shifted inside TXDR (TXE == 0), the NACK occurred during SLA+W.
+  /* WRITE with START: if no byte was pushed or byte 0 is still un-shifted
+   * inside TXDR (TXE == 0), the NACK occurred during SLA+W.
    */
-  if (bytes_fed == 0u ||
-      (bytes_fed == 1u && !LL_I2C_IsActiveFlag_TXE(i2cx)))
+  if (bytes_fed == 0u || (bytes_fed == 1u && (isr_snap & I2C_ISR_TXE) == 0u))
     {
       return OS_I2C_ERR_NACK_ADDR;
     }
@@ -355,19 +506,20 @@ static os_i2c_error_detail classify_nack_detail(I2C_TypeDef *i2cx,
   return OS_I2C_ERR_NACK_DATA;
 }
 
-static os_i2c_error_detail read_and_clear_hw_error(I2C_TypeDef *i2cx)
+static os_i2c_error_detail decode_and_clear_hw_error(I2C_TypeDef *i2cx,
+                                                     uint32_t isr_snap)
 {
-  if (LL_I2C_IsActiveFlag_ARLO(i2cx))
+  if ((isr_snap & I2C_ISR_ARLO) != 0u)
     {
       LL_I2C_ClearFlag_ARLO(i2cx);
       return OS_I2C_ERR_ARBITRATION_LOST;
     }
-  if (LL_I2C_IsActiveFlag_BERR(i2cx))
+  if ((isr_snap & I2C_ISR_BERR) != 0u)
     {
       LL_I2C_ClearFlag_BERR(i2cx);
       return OS_I2C_ERR_BUS_ERROR;
     }
-  if (LL_I2C_IsActiveFlag_OVR(i2cx))
+  if ((isr_snap & I2C_ISR_OVR) != 0u)
     {
       LL_I2C_ClearFlag_OVR(i2cx);
       return OS_I2C_ERR_OVERRUN;
@@ -376,39 +528,197 @@ static os_i2c_error_detail read_and_clear_hw_error(I2C_TypeDef *i2cx)
   return OS_I2C_ERR_NONE;
 }
 
+static void finish_async_locked(stm32h7_i2c_port *port, I2C_TypeDef *i2cx)
+{
+  disable_all_i2c_irqs(i2cx);
 #ifdef CONFIG_OS_DMA
-static void stop_i2c_dma_unlocked(stm32h7_i2c_port *port,
-                                  os_i2c_msg_dir dir,
+  if (i2c_phase_is_dma(port->phase))
+    {
+      LL_I2C_DisableDMAReq_TX(i2cx);
+      LL_I2C_DisableDMAReq_RX(i2cx);
+    }
+#endif
+  port->phase = I2C_PHASE_IDLE;
+}
+
+static void i2c_finish_stopping_idle_locked(stm32h7_i2c_port *port)
+{
+  I2C_TypeDef *i2cx = port->hw_cfg->instance;
+
+  disable_all_i2c_irqs(i2cx);
+  LL_I2C_DisableDMAReq_TX(i2cx);
+  LL_I2C_DisableDMAReq_RX(i2cx);
+  port->phase = I2C_PHASE_IDLE;
+  clear_all_i2c_flags(i2cx);
+
+  /* RM0433 / RM0468: clearing PE=0 for >= 3 APB cycles resets I2C state machine */
+  LL_I2C_Disable(i2cx);
+  (void)LL_I2C_IsEnabled(i2cx);
+  (void)LL_I2C_IsEnabled(i2cx);
+  (void)LL_I2C_IsEnabled(i2cx);
+  if (port->hw_initialized)
+    {
+      LL_I2C_Enable(i2cx);
+    }
+}
+
+static bool i2c_finish_nack_after_dma_locked(stm32h7_i2c_port *port,
+                                             os_i2c_bus **out_bus,
+                                             os_result *out_res)
+{
+  I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  uint32_t post_isr;
+  bool notify = false;
+
+  *out_bus = NULL;
+  *out_res = port->nack_result;
+
+  flush_txdr(i2cx);
+  LL_I2C_ClearFlag_NACK(i2cx);
+
+  post_isr = READ_REG(i2cx->ISR);
+  if ((post_isr & I2C_ISR_STOPF) != 0u ||
+      decode_and_clear_hw_error(i2cx, post_isr) != OS_I2C_ERR_NONE)
+    {
+      LL_I2C_ClearFlag_STOP(i2cx);
+      finish_async_locked(port, i2cx);
+      clear_all_i2c_flags(i2cx);
+      *out_bus = i2c_owner(port);
+      notify   = true;
+    }
+  else
+    {
+      LL_I2C_DisableIT_TX(i2cx);
+      LL_I2C_DisableIT_RX(i2cx);
+      LL_I2C_DisableIT_TC(i2cx);
+      LL_I2C_DisableIT_NACK(i2cx);
+      port->phase = I2C_PHASE_NACK_WAIT_STOP;
+      LL_I2C_EnableIT_STOP(i2cx);
+      LL_I2C_EnableIT_ERR(i2cx);
+    }
+
+  return notify;
+}
+
+#ifdef CONFIG_OS_DMA
+static void stop_i2c_dma_unlocked(os_i2c_msg_dir dir,
+                                  const os_dma_token *rx_snap,
+                                  const os_dma_token *tx_snap,
                                   uint32_t len)
 {
   if (dir == OS_I2C_DIR_WRITE)
     {
-      (void)stm32h7_dma_stop_sync(&port->tx_dma_tok, len);
+      (void)stm32h7_dma_stop_sync(tx_snap, len);
     }
   else
     {
-      (void)stm32h7_dma_stop_sync(&port->rx_dma_tok, len);
+      (void)stm32h7_dma_stop_sync(rx_snap, len);
     }
 }
+
+static void i2c_dma_stop_begin_locked(stm32h7_i2c_port *port,
+                                      bool notify,
+                                      os_result status,
+                                      bool wait_nack_stop,
+                                      os_i2c_msg_dir *out_dir,
+                                      uint32_t *out_len,
+                                      os_dma_token *out_rx_snap,
+                                      os_dma_token *out_tx_snap)
+{
+  I2C_TypeDef *i2cx = port->hw_cfg->instance;
+
+  disable_all_i2c_irqs(i2cx);
+  LL_I2C_DisableDMAReq_TX(i2cx);
+  LL_I2C_DisableDMAReq_RX(i2cx);
+  *out_dir                  = port->step.dir;
+  *out_len                  = port->step.len;
+  *out_rx_snap              = port->rx_dma_tok;
+  *out_tx_snap              = port->tx_dma_tok;
+  port->stop_status         = status;
+  port->stop_wait_nack_stop = wait_nack_stop;
+  stm32h7_dma_stop_latch_begin(&port->stop_latch, notify);
+  port->phase               = I2C_PHASE_DMA_STOPPING;
+}
+
+static void i2c_dma_stop_run_unlocked(stm32h7_i2c_port *port,
+                                      os_i2c_msg_dir dir,
+                                      uint32_t len,
+                                      const os_dma_token *rx_snap,
+                                      const os_dma_token *tx_snap)
+{
+  const os_dma_token *active_snap =
+      (dir == OS_I2C_DIR_WRITE) ? tx_snap : rx_snap;
+  uint8_t active_bit =
+      (dir == OS_I2C_DIR_WRITE) ? I2C_STOP_TX_BIT : I2C_STOP_RX_BIT;
+  os_i2c_bus *bus = NULL;
+  os_result done_res = OS_RESULT_OK;
+  bool do_notify = false;
+  irqstate_t flags;
+
+  stop_i2c_dma_unlocked(dir, rx_snap, tx_snap, len);
+
+  flags = spin_lock_irqsave(&port->lock);
+  if (port->phase == I2C_PHASE_DMA_STOPPING)
+    {
+      if (stm32h7_dma_is_drain_pending(active_snap))
+        {
+          stm32h7_dma_stop_latch_arm(&port->stop_latch, active_bit);
+        }
+
+      if (!stm32h7_dma_stop_latch_is_armed(&port->stop_latch))
+        {
+          bool want_notify = port->stop_latch.notify;
+
+          if (port->stop_wait_nack_stop)
+            {
+              port->stop_wait_nack_stop = false;
+              do_notify = i2c_finish_nack_after_dma_locked(
+                              port, &bus, &done_res) && want_notify;
+            }
+          else
+            {
+              done_res  = port->stop_status;
+              bus       = want_notify ? i2c_owner(port) : NULL;
+              do_notify = want_notify;
+              i2c_finish_stopping_idle_locked(port);
+            }
+        }
+    }
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  if (do_notify && bus != NULL)
+    {
+      os_i2c_backend_step_done(bus, done_res);
+    }
+}
+#endif /* CONFIG_OS_DMA */
+
+/* Shared DMA/IRQ wire-completion rendezvous for STOPF, final TCR, and TC. */
+static bool i2c_complete_hw_wire_locked(stm32h7_i2c_port *port,
+                                        I2C_TypeDef *i2cx,
+                                        bool is_stop)
+{
+#ifdef CONFIG_OS_DMA
+  if (port->phase == I2C_PHASE_DMA_WAIT_DMA)
+    {
+      return false;
+    }
+  if (port->phase == I2C_PHASE_DMA_BOTH)
+    {
+      if (is_stop)
+        {
+          LL_I2C_DisableIT_STOP(i2cx);
+        }
+      LL_I2C_DisableIT_TC(i2cx);
+      port->phase = I2C_PHASE_DMA_WAIT_DMA;
+      return false;
+    }
+#else
+  (void)is_stop;
 #endif
 
-static void finish_async_locked(stm32h7_i2c_port *port,
-                                I2C_TypeDef *i2cx)
-{
-  disable_all_i2c_irqs(i2cx);
-#ifdef CONFIG_OS_DMA
-  if (port->active_is_dma)
-    {
-      LL_I2C_DisableDMAReq_TX(i2cx);
-      LL_I2C_DisableDMAReq_RX(i2cx);
-      port->dma_done = false;
-      port->i2c_hw_done = false;
-    }
-#endif
-  port->xfer_active = false;
-  port->active_is_dma = false;
-  port->nack_pending = false;
-  port->dma_stopping = false;
+  finish_async_locked(port, i2cx);
+  return true;
 }
 
 #ifdef CONFIG_OS_DMA
@@ -417,12 +727,55 @@ static void handle_i2c_dma_event(stm32h7_i2c_port *port,
                                  uint32_t events)
 {
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
-  os_result finish_status = OS_RESULT_OK;
+  os_i2c_bus *bus = NULL;
   bool notify = false;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&port->lock);
-  if (!port->xfer_active || !port->active_is_dma || port->nack_pending)
+  if (stm32h7_dma_is_event_stale(is_rx ? &port->rx_dma_tok
+                                       : &port->tx_dma_tok))
+    {
+      spin_unlock_irqrestore(&port->lock, flags);
+      return;
+    }
+
+  if (port->phase == I2C_PHASE_DMA_STOPPING)
+    {
+      uint8_t bit = is_rx ? I2C_STOP_RX_BIT : I2C_STOP_TX_BIT;
+      if ((events & (STM32H7_DMA_EV_ERROR | STM32H7_DMA_EV_TC)) != 0u &&
+          stm32h7_dma_stop_latch_complete_bit(&port->stop_latch, bit))
+        {
+          bool want_notify = port->stop_latch.notify;
+          os_result done_res = OS_RESULT_OK;
+
+          if (port->stop_wait_nack_stop)
+            {
+              port->stop_wait_nack_stop = false;
+              notify = i2c_finish_nack_after_dma_locked(
+                           port, &bus, &done_res) && want_notify;
+            }
+          else
+            {
+              done_res = port->stop_status;
+              bus      = want_notify ? i2c_owner(port) : NULL;
+              notify   = want_notify;
+              i2c_finish_stopping_idle_locked(port);
+            }
+
+          spin_unlock_irqrestore(&port->lock, flags);
+          if (notify && bus != NULL)
+            {
+              os_i2c_backend_step_done(bus, done_res);
+            }
+          return;
+        }
+
+      spin_unlock_irqrestore(&port->lock, flags);
+      return;
+    }
+
+  if (port->phase != I2C_PHASE_DMA_BOTH &&
+      port->phase != I2C_PHASE_DMA_WAIT_DMA)
     {
       spin_unlock_irqrestore(&port->lock, flags);
       return;
@@ -437,21 +790,17 @@ static void handle_i2c_dma_event(stm32h7_i2c_port *port,
 
   if ((events & STM32H7_DMA_EV_ERROR) != 0u)
     {
-      os_i2c_msg_dir dma_dir = port->step.dir;
-      uint32_t dma_len = port->step.len;
+      os_i2c_msg_dir dma_dir;
+      uint32_t dma_len;
+      os_dma_token rx_snap;
+      os_dma_token tx_snap;
 
-      finish_async_locked(port, i2cx);
-      clear_all_i2c_flags(i2cx);
-      finish_status = I2C_HW_ERR(OS_IO_ERROR, OS_I2C_ERR_DMA);
-      notify = true;
+      i2c_dma_stop_begin_locked(port, true,
+                                I2C_HW_ERR(OS_IO_ERROR, OS_I2C_ERR_DMA),
+                                false, &dma_dir, &dma_len,
+                                &rx_snap, &tx_snap);
       spin_unlock_irqrestore(&port->lock, flags);
-
-      stop_i2c_dma_unlocked(port, dma_dir, dma_len);
-
-      if (notify && port->family_bus != NULL)
-        {
-          os_i2c_backend_step_done(port->family_bus, finish_status);
-        }
+      i2c_dma_stop_run_unlocked(port, dma_dir, dma_len, &rx_snap, &tx_snap);
       return;
     }
 
@@ -461,7 +810,6 @@ static void handle_i2c_dma_event(stm32h7_i2c_port *port,
       return;
     }
 
-  port->dma_done = true;
   if (is_rx)
     {
       LL_I2C_DisableDMAReq_RX(i2cx);
@@ -471,20 +819,21 @@ static void handle_i2c_dma_event(stm32h7_i2c_port *port,
       LL_I2C_DisableDMAReq_TX(i2cx);
     }
 
-  /* Strict termination contract: complete only when BOTH DMA TC and the
-   * I2C wire event (STOPF / TC / final TCR) have been observed.
-   */
-  if (port->i2c_hw_done)
+  if (port->phase == I2C_PHASE_DMA_WAIT_DMA)
     {
       finish_async_locked(port, i2cx);
-      finish_status = OS_RESULT_OK;
+      bus    = i2c_owner(port);
       notify = true;
+    }
+  else
+    {
+      port->phase = I2C_PHASE_DMA_WAIT_WIRE;
     }
   spin_unlock_irqrestore(&port->lock, flags);
 
-  if (notify && port->family_bus != NULL)
+  if (notify && bus != NULL)
     {
-      os_i2c_backend_step_done(port->family_bus, finish_status);
+      os_i2c_backend_step_done(bus, OS_RESULT_OK);
     }
 }
 
@@ -503,154 +852,60 @@ static void on_i2c_tx_dma_event(stm32h7_dma_listener *self, uint32_t events)
 }
 #endif /* CONFIG_OS_DMA */
 
-static void stm32h7_i2c_ev_isr(os_irq_listener *self)
+static void i2c_ev_handle_nack(stm32h7_i2c_port *port,
+                               uint32_t isr_snap,
+                               irqstate_t flags)
 {
-  stm32h7_i2c_port *port =
-      OS_CONTAINER_OF(self, stm32h7_i2c_port, ev_irq_listener);
-  I2C_TypeDef *i2cx = port->hw_cfg->instance;
-  os_result finish_status = OS_RESULT_OK;
+  os_i2c_bus *bus = NULL;
+  uint32_t bytes_fed = port->xfer_idx;
+  os_result nack_res;
   bool notify = false;
-  irqstate_t flags;
-
-  flags = spin_lock_irqsave(&port->lock);
-  if (!port->xfer_active)
-    {
-      disable_all_i2c_irqs(i2cx);
-      clear_all_i2c_flags(i2cx);
-      spin_unlock_irqrestore(&port->lock, flags);
-      return;
-    }
-
-  /* 1. NACK handling (flush stale TXDR byte & wait for auto-STOPF) */
-  if (!port->nack_pending && LL_I2C_IsActiveFlag_NACK(i2cx))
-    {
-      uint32_t bytes_fed = port->xfer_idx;
-      os_i2c_error_detail detail;
 #ifdef CONFIG_OS_DMA
-      bool stop_dma = port->active_is_dma;
-      os_i2c_msg_dir dma_dir = port->step.dir;
-      uint32_t dma_len = port->step.len;
+  bool stop_dma = i2c_phase_is_dma(port->phase);
 
-      if (stop_dma && dma_dir == OS_I2C_DIR_WRITE)
-        {
-          uint32_t ndtr = stm32h7_dma_get_ndtr(&port->tx_dma_tok);
-          bytes_fed = ndtr <= dma_len ? (dma_len - ndtr) : 0u;
-        }
+  if (stop_dma && port->step.dir == OS_I2C_DIR_WRITE)
+    {
+      uint32_t ndtr = stm32h7_dma_get_ndtr(&port->tx_dma_tok);
+      bytes_fed = ndtr <= port->step.len ? (port->step.len - ndtr) : 0u;
+    }
 #endif
 
-      detail = classify_nack_detail(i2cx, &port->step, bytes_fed);
-      port->nack_result = I2C_HW_ERR(OS_IO_ERROR, detail);
+  nack_res = I2C_HW_ERR(OS_IO_ERROR,
+                        classify_nack_detail(isr_snap, &port->step, bytes_fed));
+  port->nack_result = nack_res;
 
 #ifdef CONFIG_OS_DMA
-      if (stop_dma)
-        {
-          /* Mask I2C IRQs/DMA reqs and guard er_isr via dma_stopping so DMA
-           * drains synchronously outside the spinlock without blocking IRQs.
-           */
-          disable_all_i2c_irqs(i2cx);
-          LL_I2C_DisableDMAReq_TX(i2cx);
-          LL_I2C_DisableDMAReq_RX(i2cx);
-          port->active_is_dma = false;
-          port->dma_done = false;
-          port->i2c_hw_done = false;
-          port->nack_pending = true;
-          port->dma_stopping = true;
-          spin_unlock_irqrestore(&port->lock, flags);
+  if (stop_dma)
+    {
+      os_i2c_msg_dir dma_dir;
+      uint32_t dma_len;
+      os_dma_token rx_snap;
+      os_dma_token tx_snap;
 
-          stop_i2c_dma_unlocked(port, dma_dir, dma_len);
-
-          flags = spin_lock_irqsave(&port->lock);
-          port->dma_stopping = false;
-        }
+      i2c_dma_stop_begin_locked(port, true, nack_res, true,
+                                &dma_dir, &dma_len, &rx_snap, &tx_snap);
+      spin_unlock_irqrestore(&port->lock, flags);
+      i2c_dma_stop_run_unlocked(port, dma_dir, dma_len, &rx_snap, &tx_snap);
+      return;
+    }
 #endif
 
-      /* Two-step flush (TXIS then TXE) after DMA is quiesced, then clear NACKF */
-      flush_txdr(i2cx);
-      LL_I2C_ClearFlag_NACK(i2cx);
-
-      if (LL_I2C_IsActiveFlag_STOP(i2cx) ||
-          read_and_clear_hw_error(i2cx) != OS_I2C_ERR_NONE)
-        {
-          LL_I2C_ClearFlag_STOP(i2cx);
-          finish_async_locked(port, i2cx);
-          clear_all_i2c_flags(i2cx);
-          finish_status = port->nack_result;
-          notify = true;
-        }
-      else
-        {
-          /* Keep STOP + ERR enabled while hardware completes auto-STOP */
-          LL_I2C_DisableIT_TX(i2cx);
-          LL_I2C_DisableIT_RX(i2cx);
-          LL_I2C_DisableIT_TC(i2cx);
-          LL_I2C_DisableIT_NACK(i2cx);
-          port->nack_pending = true;
-          LL_I2C_EnableIT_STOP(i2cx);
-          LL_I2C_EnableIT_ERR(i2cx);
-        }
-
-      spin_unlock_irqrestore(&port->lock, flags);
-      if (notify && port->family_bus != NULL)
-        {
-          os_i2c_backend_step_done(port->family_bus, finish_status);
-        }
-      return;
-    }
-
-  /* 2. STOPF completion (normal AUTOEND or deferred NACK auto-STOP) */
-  if (LL_I2C_IsActiveFlag_STOP(i2cx))
+  notify = i2c_finish_nack_after_dma_locked(port, &bus, &nack_res);
+  spin_unlock_irqrestore(&port->lock, flags);
+  if (notify && bus != NULL)
     {
-      /* Drain any last RXNE byte in IRQ mode before completing */
-      drain_irq_rx_locked(port, i2cx);
-
-      LL_I2C_ClearFlag_STOP(i2cx);
-
-      if (port->nack_pending)
-        {
-          finish_status = port->nack_result;
-          finish_async_locked(port, i2cx);
-          notify = true;
-        }
-#ifdef CONFIG_OS_DMA
-      else if (port->active_is_dma)
-        {
-          port->i2c_hw_done = true;
-          LL_I2C_DisableIT_STOP(i2cx);
-          LL_I2C_DisableIT_TC(i2cx);
-          if (port->dma_done)
-            {
-              finish_async_locked(port, i2cx);
-              finish_status = OS_RESULT_OK;
-              notify = true;
-            }
-        }
-#endif
-      else
-        {
-          finish_async_locked(port, i2cx);
-          finish_status = OS_RESULT_OK;
-          notify = true;
-        }
-
-      spin_unlock_irqrestore(&port->lock, flags);
-      if (notify && port->family_bus != NULL)
-        {
-          os_i2c_backend_step_done(port->family_bus, finish_status);
-        }
-      return;
+      os_i2c_backend_step_done(bus, nack_res);
     }
+}
 
-  if (port->nack_pending)
-    {
-      spin_unlock_irqrestore(&port->lock, flags);
-      return;
-    }
-
-  /* 3. IRQ-mode byte transfer (TXIS / RXNE) */
-  if (!port->active_is_dma)
+static bool i2c_ev_handle_data_and_tc_locked(stm32h7_i2c_port *port,
+                                             I2C_TypeDef *i2cx,
+                                             uint32_t isr_snap)
+{
+  if (port->phase == I2C_PHASE_IRQ)
     {
       if (port->step.dir == OS_I2C_DIR_WRITE &&
-          LL_I2C_IsActiveFlag_TXIS(i2cx))
+          (isr_snap & I2C_ISR_TXIS) != 0u)
         {
           if (port->xfer_idx < port->step.len)
             {
@@ -665,7 +920,7 @@ static void stm32h7_i2c_ev_isr(os_irq_listener *self)
             }
         }
       else if (port->step.dir == OS_I2C_DIR_READ &&
-               LL_I2C_IsActiveFlag_RXNE(i2cx))
+               (isr_snap & I2C_ISR_RXNE) != 0u)
         {
           uint8_t b = LL_I2C_ReceiveData8(i2cx);
           if (port->xfer_idx < port->step.len)
@@ -679,91 +934,145 @@ static void stm32h7_i2c_ev_isr(os_irq_listener *self)
         }
     }
 
-  /* 4. 255-byte CR2.NBYTES reload relay (ISR.TCR) */
-  if (LL_I2C_IsActiveFlag_TCR(i2cx))
+  if ((isr_snap & I2C_ISR_TCR) != 0u)
     {
       if (port->hw_programmed < port->step.len)
         {
-          uint32_t rem = port->step.len - port->hw_programmed;
-          uint32_t chunk = rem > STM32H7_I2C_MAX_NBYTES ?
-                           STM32H7_I2C_MAX_NBYTES : rem;
-          uint32_t next_prog = port->hw_programmed + chunk;
-          uint32_t end_mode = choose_chunk_end_mode(next_prog,
-                                                    port->step.len,
-                                                    port->step.step_flags);
-
-          port->hw_programmed = next_prog;
-          LL_I2C_HandleTransfer(i2cx,
-                                (uint32_t)port->step.addr << 1u,
-                                LL_I2C_ADDRSLAVE_7BIT,
-                                chunk,
-                                end_mode,
-                                LL_I2C_GENERATE_NOSTARTSTOP);
-          wait_tcr_cleared(i2cx);
-          if (next_prog >= port->step.len && end_mode == LL_I2C_MODE_AUTOEND)
+          uint32_t end_mode = i2c_reload_next_chunk(i2cx, &port->step,
+                                                    &port->hw_programmed);
+          if (port->hw_programmed >= port->step.len &&
+              end_mode == LL_I2C_MODE_AUTOEND)
             {
               LL_I2C_DisableIT_TC(i2cx);
             }
+          return false;
         }
-      else if ((port->step.step_flags & OS_I2C_STEP_RELOAD) != 0u)
+      if ((port->step.step_flags & OS_I2C_STEP_RELOAD) != 0u)
         {
-          /* Step ended in RELOAD mode for seamless NO_START / next DMA chunk:
-           * drain any trailing RXNE byte, keep TCR asserted (SCL stretched low),
-           * and mask TCIE until next step reloads NBYTES.
-           */
           drain_irq_rx_locked(port, i2cx);
-#ifdef CONFIG_OS_DMA
-          if (port->active_is_dma)
-            {
-              port->i2c_hw_done = true;
-              LL_I2C_DisableIT_TC(i2cx);
-              if (port->dma_done)
-                {
-                  finish_async_locked(port, i2cx);
-                  finish_status = OS_RESULT_OK;
-                  notify = true;
-                }
-            }
-          else
-#endif
-            {
-              finish_async_locked(port, i2cx);
-              finish_status = OS_RESULT_OK;
-              notify = true;
-            }
+          return i2c_complete_hw_wire_locked(port, i2cx, false);
         }
+      return false;
     }
-  /* 5. SOFTEND completion (ISR.TC before Repeated-START) */
-  else if (((port->step.step_flags & (OS_I2C_STEP_STOP | OS_I2C_STEP_RELOAD)) == 0u) &&
-           LL_I2C_IsActiveFlag_TC(i2cx))
+
+  if (((port->step.step_flags & (OS_I2C_STEP_STOP | OS_I2C_STEP_RELOAD)) == 0u) &&
+      (isr_snap & I2C_ISR_TC) != 0u)
     {
       drain_irq_rx_locked(port, i2cx);
+      return i2c_complete_hw_wire_locked(port, i2cx, false);
+    }
+
+  return false;
+}
+
+static void i2c_abort_on_hw_error(stm32h7_i2c_port *port,
+                                  os_i2c_error_detail detail,
+                                  irqstate_t flags)
+{
+  I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  os_i2c_bus *bus;
+
 #ifdef CONFIG_OS_DMA
-      if (port->active_is_dma)
-        {
-          port->i2c_hw_done = true;
-          LL_I2C_DisableIT_TC(i2cx);
-          if (port->dma_done)
-            {
-              finish_async_locked(port, i2cx);
-              finish_status = OS_RESULT_OK;
-              notify = true;
-            }
-        }
-      else
+  if (i2c_phase_is_dma(port->phase))
+    {
+      os_i2c_msg_dir dma_dir;
+      uint32_t dma_len;
+      os_dma_token rx_snap;
+      os_dma_token tx_snap;
+
+      i2c_dma_stop_begin_locked(port, true,
+                                I2C_HW_ERR(OS_IO_ERROR, detail), false,
+                                &dma_dir, &dma_len, &rx_snap, &tx_snap);
+      spin_unlock_irqrestore(&port->lock, flags);
+      i2c_dma_stop_run_unlocked(port, dma_dir, dma_len, &rx_snap, &tx_snap);
+      return;
+    }
 #endif
+
+  bus = i2c_owner(port);
+  finish_async_locked(port, i2cx);
+  clear_all_i2c_flags(i2cx);
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  if (bus != NULL)
+    {
+      os_i2c_backend_step_done(bus, I2C_HW_ERR(OS_IO_ERROR, detail));
+    }
+}
+
+static void stm32h7_i2c_ev_isr(os_irq_listener *self)
+{
+  stm32h7_i2c_port *port =
+      OS_CONTAINER_OF(self, stm32h7_i2c_port, ev_irq_listener);
+  I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  os_i2c_bus *bus;
+  os_result finish_status = OS_RESULT_OK;
+  os_i2c_error_detail hw_err;
+  uint32_t isr_snap;
+  bool notify = false;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&port->lock);
+  if (port->phase == I2C_PHASE_POLL ||
+      port->phase == I2C_PHASE_DMA_STOPPING)
+    {
+      spin_unlock_irqrestore(&port->lock, flags);
+      return;
+    }
+
+  if (port->phase == I2C_PHASE_IDLE)
+    {
+      disable_all_i2c_irqs(i2cx);
+      clear_all_i2c_flags(i2cx);
+      spin_unlock_irqrestore(&port->lock, flags);
+      return;
+    }
+
+  /* Single atomic I2C->ISR snapshot (RM0468 §49.4.12): NACK / HW errors MUST
+   * be inspected from the exact same snapshot before STOPF / TCR / TC so a
+   * concurrent NACK + auto-STOP can never complete with OS_OK.
+   */
+  isr_snap = READ_REG(i2cx->ISR);
+  bus = i2c_owner(port);
+
+  hw_err = decode_and_clear_hw_error(i2cx, isr_snap);
+  if (hw_err != OS_I2C_ERR_NONE)
+    {
+      i2c_abort_on_hw_error(port, hw_err, flags);
+      return;
+    }
+
+  if (port->phase != I2C_PHASE_NACK_WAIT_STOP &&
+      (isr_snap & I2C_ISR_NACKF) != 0u)
+    {
+      i2c_ev_handle_nack(port, isr_snap, flags);
+      return;
+    }
+
+  if ((isr_snap & I2C_ISR_STOPF) != 0u)
+    {
+      drain_irq_rx_locked(port, i2cx);
+      LL_I2C_ClearFlag_STOP(i2cx);
+      if (port->phase == I2C_PHASE_NACK_WAIT_STOP)
         {
+          finish_status = port->nack_result;
           finish_async_locked(port, i2cx);
-          finish_status = OS_RESULT_OK;
           notify = true;
         }
+      else
+        {
+          notify = i2c_complete_hw_wire_locked(port, i2cx, true);
+        }
+    }
+  else if (port->phase != I2C_PHASE_NACK_WAIT_STOP)
+    {
+      notify = i2c_ev_handle_data_and_tc_locked(port, i2cx, isr_snap);
     }
 
   spin_unlock_irqrestore(&port->lock, flags);
-
-  if (notify && port->family_bus != NULL)
+  if (notify && bus != NULL)
     {
-      os_i2c_backend_step_done(port->family_bus, finish_status);
+      os_i2c_backend_step_done(bus, finish_status);
     }
 }
 
@@ -773,26 +1082,18 @@ static void stm32h7_i2c_er_isr(os_irq_listener *self)
       OS_CONTAINER_OF(self, stm32h7_i2c_port, er_irq_listener);
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
   os_i2c_error_detail detail;
-  os_result finish_status;
-  bool notify = false;
-#ifdef CONFIG_OS_DMA
-  bool was_dma = false;
-  os_i2c_msg_dir dma_dir = OS_I2C_DIR_WRITE;
-  uint32_t dma_len = 0u;
-#endif
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&port->lock);
-  if (port->dma_stopping)
+  if (port->phase == I2C_PHASE_POLL ||
+      port->phase == I2C_PHASE_DMA_STOPPING)
     {
-      /* NACK handler is draining DMA outside lock and will observe HW errors */
-      LL_I2C_DisableIT_ERR(i2cx);
       spin_unlock_irqrestore(&port->lock, flags);
       return;
     }
 
-  detail = read_and_clear_hw_error(i2cx);
-  if (!port->xfer_active)
+  detail = decode_and_clear_hw_error(i2cx, READ_REG(i2cx->ISR));
+  if (port->phase == I2C_PHASE_IDLE)
     {
       disable_all_i2c_irqs(i2cx);
       clear_all_i2c_flags(i2cx);
@@ -806,28 +1107,118 @@ static void stm32h7_i2c_er_isr(os_irq_listener *self)
       return;
     }
 
-#ifdef CONFIG_OS_DMA
-  was_dma = port->active_is_dma;
-  dma_dir = port->step.dir;
-  dma_len = port->step.len;
-#endif
-  finish_async_locked(port, i2cx);
-  clear_all_i2c_flags(i2cx);
-  finish_status = I2C_HW_ERR(OS_IO_ERROR, detail);
-  notify = true;
-  spin_unlock_irqrestore(&port->lock, flags);
+  i2c_abort_on_hw_error(port, detail, flags);
+}
 
-#ifdef CONFIG_OS_DMA
-  if (was_dma)
-    {
-      stop_i2c_dma_unlocked(port, dma_dir, dma_len);
-    }
-#endif
+static os_result i2c_poll_handle_nack(I2C_TypeDef *i2cx,
+                                      uint32_t isr_snap,
+                                      const os_i2c_step_desc *step,
+                                      uint32_t idx,
+                                      os_deadline deadline)
+{
+  os_i2c_error_detail detail = classify_nack_detail(isr_snap, step, idx);
+  stm32h7_dwt_wait_t wait;
 
-  if (notify && port->family_bus != NULL)
+  flush_txdr(i2cx);
+  LL_I2C_ClearFlag_NACK(i2cx);
+  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(), 2000u, 100000u);
+  while (!LL_I2C_IsActiveFlag_STOP(i2cx))
     {
-      os_i2c_backend_step_done(port->family_bus, finish_status);
+      if (os_typed_deadline_expired(deadline) || stm32h7_dwt_wait_expired(&wait))
+        {
+          break;
+        }
     }
+  LL_I2C_ClearFlag_STOP(i2cx);
+  return I2C_HW_ERR(OS_IO_ERROR, detail);
+}
+
+static bool i2c_poll_step_once(I2C_TypeDef *i2cx,
+                               const os_i2c_step_desc *step,
+                               const uint8_t *tx_buf,
+                               uint8_t *rx_buf,
+                               os_deadline deadline,
+                               uint32_t *io_idx,
+                               uint32_t *io_programmed,
+                               os_result *out_res)
+{
+  /* Single atomic I2C->ISR snapshot (RM0468 §49.4.12): check errors & NACKF
+   * BEFORE STOPF / TCR / TC so preemption cannot hide NACK behind auto-STOPF.
+   */
+  uint32_t isr_snap = READ_REG(i2cx->ISR);
+  os_i2c_error_detail hw_err = decode_and_clear_hw_error(i2cx, isr_snap);
+
+  if (hw_err != OS_I2C_ERR_NONE)
+    {
+      flush_txdr(i2cx);
+      *out_res = I2C_HW_ERR(OS_IO_ERROR, hw_err);
+      return true;
+    }
+
+  if ((isr_snap & I2C_ISR_NACKF) != 0u)
+    {
+      *out_res = i2c_poll_handle_nack(i2cx, isr_snap, step, *io_idx, deadline);
+      return true;
+    }
+
+  if (step->dir == OS_I2C_DIR_WRITE && *io_idx < step->len &&
+      (isr_snap & I2C_ISR_TXIS) != 0u)
+    {
+      LL_I2C_TransmitData8(i2cx, tx_buf != NULL ? tx_buf[*io_idx] : 0u);
+      (*io_idx)++;
+      return false;
+    }
+
+  if (step->dir == OS_I2C_DIR_READ && *io_idx < step->len &&
+      (isr_snap & I2C_ISR_RXNE) != 0u)
+    {
+      uint8_t b = LL_I2C_ReceiveData8(i2cx);
+      if (rx_buf != NULL)
+        {
+          rx_buf[*io_idx] = b;
+        }
+      (*io_idx)++;
+      return false;
+    }
+
+  if ((isr_snap & I2C_ISR_TCR) != 0u)
+    {
+      if (*io_programmed < step->len)
+        {
+          (void)i2c_reload_next_chunk(i2cx, step, io_programmed);
+          return false;
+        }
+      if ((step->step_flags & OS_I2C_STEP_RELOAD) != 0u)
+        {
+          if (step->dir == OS_I2C_DIR_READ)
+            {
+              i2c_drain_rxne(i2cx, rx_buf, step->len, io_idx);
+            }
+          *out_res = OS_RESULT_OK;
+          return true;
+        }
+    }
+
+  if ((step->step_flags & OS_I2C_STEP_RELOAD) == 0u)
+    {
+      bool want_stop = (step->step_flags & OS_I2C_STEP_STOP) != 0u;
+      if ((want_stop && (isr_snap & I2C_ISR_STOPF) != 0u) ||
+          (!want_stop && (isr_snap & I2C_ISR_TC) != 0u))
+        {
+          if (step->dir == OS_I2C_DIR_READ)
+            {
+              i2c_drain_rxne(i2cx, rx_buf, step->len, io_idx);
+            }
+          if (want_stop)
+            {
+              LL_I2C_ClearFlag_STOP(i2cx);
+            }
+          *out_res = OS_RESULT_OK;
+          return true;
+        }
+    }
+
+  return false;
 }
 
 static os_result stm32h7_i2c_step_poll(os_i2c_backend *hw,
@@ -839,12 +1230,9 @@ static os_result stm32h7_i2c_step_poll(os_i2c_backend *hw,
 {
   stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
-  os_result res;
   uint32_t idx = 0u;
   uint32_t programmed;
-  uint32_t first_chunk;
-  uint32_t end_mode;
-  uint32_t req;
+  os_result res;
   irqstate_t flags;
 
   if (step == NULL)
@@ -852,197 +1240,55 @@ static os_result stm32h7_i2c_step_poll(os_i2c_backend *hw,
       return I2C_HW_RES(OS_INVALID_ARGUMENT);
     }
 
-  res = ensure_hw_ready(port);
+  res = i2c_step_enter_locked(port, &flags);
   if (res.code != OS_OK)
     {
       return res;
     }
 
-  flags = spin_lock_irqsave(&port->lock);
-  if (port->xfer_active)
-    {
-      spin_unlock_irqrestore(&port->lock, flags);
-      return I2C_HW_RES(OS_BUSY);
-    }
-  port->active_is_dma = false;
-  port->xfer_active = true;
-  port->nack_pending = false;
-  spin_unlock_irqrestore(&port->lock, flags);
-
   disable_all_i2c_irqs(i2cx);
   LL_I2C_DisableDMAReq_TX(i2cx);
   LL_I2C_DisableDMAReq_RX(i2cx);
+  __DSB();
+  port->phase = I2C_PHASE_POLL;
+  spin_unlock_irqrestore(&port->lock, flags);
+
   if ((step->step_flags & OS_I2C_STEP_START) != 0u)
     {
       clear_all_i2c_flags(i2cx);
     }
 
-  first_chunk = step->len > STM32H7_I2C_MAX_NBYTES ?
-                STM32H7_I2C_MAX_NBYTES : step->len;
-  programmed = first_chunk;
-  end_mode = choose_chunk_end_mode(programmed, step->len, step->step_flags);
-  req = choose_start_request(step);
-
-  LL_I2C_HandleTransfer(i2cx,
-                        (uint32_t)step->addr << 1u,
-                        LL_I2C_ADDRSLAVE_7BIT,
-                        first_chunk,
-                        end_mode,
-                        req);
-  wait_cr2_flag_cleared(i2cx, step->step_flags);
-
+  programmed = i2c_launch_step_cr2(i2cx, step);
   res = OS_RESULT_OK;
+
   for (;;)
     {
-      os_i2c_error_detail hw_err = read_and_clear_hw_error(i2cx);
-      if (hw_err != OS_I2C_ERR_NONE)
+      uint32_t prev_idx = idx;
+      uint32_t prev_prog = programmed;
+
+      if (i2c_poll_step_once(i2cx, step, tx_buf, rx_buf, deadline,
+                             &idx, &programmed, &res))
         {
-          flush_txdr(i2cx);
-          res = I2C_HW_ERR(OS_IO_ERROR, hw_err);
           break;
         }
 
-      if (LL_I2C_IsActiveFlag_NACK(i2cx))
+      if (idx == prev_idx && programmed == prev_prog)
         {
-          os_i2c_error_detail detail = classify_nack_detail(i2cx, step, idx);
-          uint32_t stop_guard = 100000u;
-
-          flush_txdr(i2cx);
-          LL_I2C_ClearFlag_NACK(i2cx);
-          while (!LL_I2C_IsActiveFlag_STOP(i2cx) && --stop_guard > 0u)
+          if (abort_flag != NULL && *abort_flag)
             {
-              if (os_typed_deadline_expired(deadline))
-                {
-                  break;
-                }
-            }
-          LL_I2C_ClearFlag_STOP(i2cx);
-          res = I2C_HW_ERR(OS_IO_ERROR, detail);
-          break;
-        }
-
-      if (step->dir == OS_I2C_DIR_WRITE)
-        {
-          if (idx < step->len && LL_I2C_IsActiveFlag_TXIS(i2cx))
-            {
-              LL_I2C_TransmitData8(i2cx, tx_buf != NULL ? tx_buf[idx] : 0u);
-              idx++;
-              continue;
-            }
-        }
-      else
-        {
-          if (idx < step->len && LL_I2C_IsActiveFlag_RXNE(i2cx))
-            {
-              uint8_t b = LL_I2C_ReceiveData8(i2cx);
-              if (rx_buf != NULL)
-                {
-                  rx_buf[idx] = b;
-                }
-              idx++;
-              continue;
-            }
-        }
-
-      if (LL_I2C_IsActiveFlag_TCR(i2cx))
-        {
-          if (programmed < step->len)
-            {
-              uint32_t rem = step->len - programmed;
-              uint32_t chunk = rem > STM32H7_I2C_MAX_NBYTES ?
-                               STM32H7_I2C_MAX_NBYTES : rem;
-              programmed += chunk;
-              end_mode = choose_chunk_end_mode(programmed,
-                                               step->len,
-                                               step->step_flags);
-              LL_I2C_HandleTransfer(i2cx,
-                                    (uint32_t)step->addr << 1u,
-                                    LL_I2C_ADDRSLAVE_7BIT,
-                                    chunk,
-                                    end_mode,
-                                    LL_I2C_GENERATE_NOSTARTSTOP);
-              wait_tcr_cleared(i2cx);
-              continue;
-            }
-          else if ((step->step_flags & OS_I2C_STEP_RELOAD) != 0u)
-            {
-              /* RELOAD step complete: drain trailing RXNE, keep TCR asserted */
-              if (step->dir == OS_I2C_DIR_READ)
-                {
-                  while (idx < step->len && LL_I2C_IsActiveFlag_RXNE(i2cx))
-                    {
-                      uint8_t b = LL_I2C_ReceiveData8(i2cx);
-                      if (rx_buf != NULL)
-                        {
-                          rx_buf[idx] = b;
-                        }
-                      idx++;
-                    }
-                }
-              res = OS_RESULT_OK;
+              res = I2C_HW_RES(OS_CANCELLED);
               break;
             }
-        }
-
-      if ((step->step_flags & OS_I2C_STEP_STOP) != 0u &&
-          (step->step_flags & OS_I2C_STEP_RELOAD) == 0u)
-        {
-          if (LL_I2C_IsActiveFlag_STOP(i2cx))
+          if (os_typed_deadline_expired(deadline))
             {
-              if (step->dir == OS_I2C_DIR_READ)
-                {
-                  while (idx < step->len && LL_I2C_IsActiveFlag_RXNE(i2cx))
-                    {
-                      uint8_t b = LL_I2C_ReceiveData8(i2cx);
-                      if (rx_buf != NULL)
-                        {
-                          rx_buf[idx] = b;
-                        }
-                      idx++;
-                    }
-                }
-              LL_I2C_ClearFlag_STOP(i2cx);
-              res = OS_RESULT_OK;
+              res = I2C_HW_RES(OS_TIMEOUT);
               break;
             }
-        }
-      else if ((step->step_flags & OS_I2C_STEP_RELOAD) == 0u)
-        {
-          if (LL_I2C_IsActiveFlag_TC(i2cx))
-            {
-              if (step->dir == OS_I2C_DIR_READ)
-                {
-                  while (idx < step->len && LL_I2C_IsActiveFlag_RXNE(i2cx))
-                    {
-                      uint8_t b = LL_I2C_ReceiveData8(i2cx);
-                      if (rx_buf != NULL)
-                        {
-                          rx_buf[idx] = b;
-                        }
-                      idx++;
-                    }
-                }
-              res = OS_RESULT_OK;
-              break;
-            }
-        }
-
-      if (abort_flag != NULL && *abort_flag)
-        {
-          res = I2C_HW_RES(OS_CANCELLED);
-          break;
-        }
-
-      if (os_typed_deadline_expired(deadline))
-        {
-          res = I2C_HW_RES(OS_TIMEOUT);
-          break;
         }
     }
 
   flags = spin_lock_irqsave(&port->lock);
-  port->xfer_active = false;
-  port->active_is_dma = false;
+  port->phase = I2C_PHASE_IDLE;
   spin_unlock_irqrestore(&port->lock, flags);
   return res;
 }
@@ -1055,9 +1301,6 @@ static os_result stm32h7_i2c_step_irq(os_i2c_backend *hw,
   stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
   os_result res;
-  uint32_t first_chunk;
-  uint32_t end_mode;
-  uint32_t req;
   irqstate_t flags;
 
   if (step == NULL)
@@ -1065,33 +1308,11 @@ static os_result stm32h7_i2c_step_irq(os_i2c_backend *hw,
       return I2C_HW_RES(OS_INVALID_ARGUMENT);
     }
 
-  res = ensure_hw_ready(port);
+  res = i2c_step_enter_locked(port, &flags);
   if (res.code != OS_OK)
     {
       return res;
     }
-
-  flags = spin_lock_irqsave(&port->lock);
-  if (port->xfer_active)
-    {
-      spin_unlock_irqrestore(&port->lock, flags);
-      return I2C_HW_RES(OS_BUSY);
-    }
-
-  first_chunk = step->len > STM32H7_I2C_MAX_NBYTES ?
-                STM32H7_I2C_MAX_NBYTES : step->len;
-  end_mode = choose_chunk_end_mode(first_chunk, step->len, step->step_flags);
-  req = choose_start_request(step);
-
-  port->step          = *step;
-  port->tx_buf        = tx_buf;
-  port->rx_buf        = rx_buf;
-  port->xfer_idx      = 0u;
-  port->hw_programmed = first_chunk;
-  port->nack_pending  = false;
-  port->nack_result   = OS_RESULT_OK;
-  port->active_is_dma = false;
-  port->xfer_active   = true;
 
   disable_all_i2c_irqs(i2cx);
   LL_I2C_DisableDMAReq_TX(i2cx);
@@ -1101,21 +1322,15 @@ static os_result stm32h7_i2c_step_irq(os_i2c_backend *hw,
       clear_all_i2c_flags(i2cx);
     }
 
-  LL_I2C_HandleTransfer(i2cx,
-                        (uint32_t)step->addr << 1u,
-                        LL_I2C_ADDRSLAVE_7BIT,
-                        first_chunk,
-                        end_mode,
-                        req);
-  wait_cr2_flag_cleared(i2cx, step->step_flags);
+  port->step        = *step;
+  port->tx_buf      = tx_buf;
+  port->rx_buf      = rx_buf;
+  port->xfer_idx    = 0u;
+  port->nack_result = OS_RESULT_OK;
+  port->phase       = I2C_PHASE_IRQ;
 
-  LL_I2C_EnableIT_ERR(i2cx);
-  LL_I2C_EnableIT_NACK(i2cx);
-  LL_I2C_EnableIT_STOP(i2cx);
-  if (step_needs_tc_irq(step))
-    {
-      LL_I2C_EnableIT_TC(i2cx);
-    }
+  port->hw_programmed = i2c_launch_step_cr2(i2cx, step);
+  i2c_enable_common_irqs(i2cx, step);
   if (step->len > 0u)
     {
       if (step->dir == OS_I2C_DIR_WRITE)
@@ -1139,10 +1354,8 @@ static os_result stm32h7_i2c_step_dma(os_i2c_backend *hw,
 {
   stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  bool is_write;
   os_result res;
-  uint32_t first_chunk;
-  uint32_t end_mode;
-  uint32_t req;
   irqstate_t flags;
 
   if (step == NULL || step->len == 0u ||
@@ -1151,17 +1364,12 @@ static os_result stm32h7_i2c_step_dma(os_i2c_backend *hw,
       return I2C_HW_RES(OS_INVALID_ARGUMENT);
     }
 
-  res = ensure_hw_ready(port);
+  is_write = (step->dir == OS_I2C_DIR_WRITE);
+
+  res = i2c_step_enter_locked(port, &flags);
   if (res.code != OS_OK)
     {
       return res;
-    }
-
-  flags = spin_lock_irqsave(&port->lock);
-  if (port->xfer_active)
-    {
-      spin_unlock_irqrestore(&port->lock, flags);
-      return I2C_HW_RES(OS_BUSY);
     }
 
   disable_all_i2c_irqs(i2cx);
@@ -1172,55 +1380,32 @@ static os_result stm32h7_i2c_step_dma(os_i2c_backend *hw,
       clear_all_i2c_flags(i2cx);
     }
 
-  first_chunk = step->len > STM32H7_I2C_MAX_NBYTES ?
-                STM32H7_I2C_MAX_NBYTES : step->len;
-  end_mode = choose_chunk_end_mode(first_chunk, step->len, step->step_flags);
-  req = choose_start_request(step);
+  port->step        = *step;
+  port->tx_buf      = NULL;
+  port->rx_buf      = NULL;
+  port->xfer_idx    = 0u;
+  port->nack_result = OS_RESULT_OK;
+  port->phase       = I2C_PHASE_DMA_BOTH;
 
-  port->step          = *step;
-  port->tx_buf        = NULL;
-  port->rx_buf        = NULL;
-  port->xfer_idx      = 0u;
-  port->hw_programmed = first_chunk;
-  port->nack_pending  = false;
-  port->nack_result   = OS_RESULT_OK;
-  port->dma_done      = false;
-  port->i2c_hw_done   = false;
-  port->active_is_dma = true;
-  port->xfer_active   = true;
-
-  if (step->dir == OS_I2C_DIR_WRITE)
-    {
-      res = stm32h7_dma_start_oneshot(
-          &port->tx_dma_tok,
-          true,
-          true,
-          (uintptr_t)LL_I2C_DMA_GetRegAddr(i2cx, LL_I2C_DMA_REG_DATA_TRANSMIT),
-          safe_dma_addr,
-          step->len,
-          &port->tx_dma_listener);
-    }
-  else
-    {
-      res = stm32h7_dma_start_oneshot(
-          &port->rx_dma_tok,
-          false,
-          true,
-          (uintptr_t)LL_I2C_DMA_GetRegAddr(i2cx, LL_I2C_DMA_REG_DATA_RECEIVE),
-          safe_dma_addr,
-          step->len,
-          &port->rx_dma_listener);
-    }
-
+  res = stm32h7_dma_start_oneshot(
+      is_write ? &port->tx_dma_tok : &port->rx_dma_tok,
+      is_write,
+      true,
+      (uintptr_t)LL_I2C_DMA_GetRegAddr(
+          i2cx,
+          is_write ? LL_I2C_DMA_REG_DATA_TRANSMIT :
+                     LL_I2C_DMA_REG_DATA_RECEIVE),
+      safe_dma_addr,
+      step->len,
+      is_write ? &port->tx_dma_listener : &port->rx_dma_listener);
   if (res.code != OS_OK)
     {
-      port->xfer_active = false;
-      port->active_is_dma = false;
+      port->phase = I2C_PHASE_IDLE;
       spin_unlock_irqrestore(&port->lock, flags);
       return res;
     }
 
-  if (step->dir == OS_I2C_DIR_WRITE)
+  if (is_write)
     {
       LL_I2C_EnableDMAReq_TX(i2cx);
     }
@@ -1229,25 +1414,8 @@ static os_result stm32h7_i2c_step_dma(os_i2c_backend *hw,
       LL_I2C_EnableDMAReq_RX(i2cx);
     }
 
-  /* Program CR2 first, wait for stale TCR/TC to clear across i2c_ker_ck
-   * clock domain, and enable I2C interrupts LAST (no TCIE for <=255B AUTOEND).
-   */
-  LL_I2C_HandleTransfer(i2cx,
-                        (uint32_t)step->addr << 1u,
-                        LL_I2C_ADDRSLAVE_7BIT,
-                        first_chunk,
-                        end_mode,
-                        req);
-  wait_cr2_flag_cleared(i2cx, step->step_flags);
-
-  LL_I2C_EnableIT_ERR(i2cx);
-  LL_I2C_EnableIT_NACK(i2cx);
-  LL_I2C_EnableIT_STOP(i2cx);
-  if (step_needs_tc_irq(step))
-    {
-      LL_I2C_EnableIT_TC(i2cx);
-    }
-
+  port->hw_programmed = i2c_launch_step_cr2(i2cx, step);
+  i2c_enable_common_irqs(i2cx, step);
   spin_unlock_irqrestore(&port->lock, flags);
   return OS_RESULT_OK;
 }
@@ -1256,50 +1424,90 @@ static os_result stm32h7_i2c_step_dma(os_i2c_backend *hw,
 static void stm32h7_i2c_abort(os_i2c_backend *hw)
 {
   stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
-  I2C_TypeDef *i2cx = port->hw_cfg->instance;
-#ifdef CONFIG_OS_DMA
-  bool was_dma = false;
-  os_i2c_msg_dir dma_dir = OS_I2C_DIR_WRITE;
-  uint32_t dma_len = 0u;
-#endif
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&port->lock);
-  disable_all_i2c_irqs(i2cx);
-  LL_I2C_DisableDMAReq_TX(i2cx);
-  LL_I2C_DisableDMAReq_RX(i2cx);
-#ifdef CONFIG_OS_DMA
-  was_dma = port->active_is_dma;
-  dma_dir = port->step.dir;
-  dma_len = port->step.len;
-  port->dma_done = false;
-  port->i2c_hw_done = false;
-#endif
-  port->xfer_active = false;
-  port->active_is_dma = false;
-  port->nack_pending = false;
-  port->dma_stopping = false;
-  spin_unlock_irqrestore(&port->lock, flags);
 
 #ifdef CONFIG_OS_DMA
-  if (was_dma)
+  if (i2c_phase_is_dma(port->phase))
     {
-      stop_i2c_dma_unlocked(port, dma_dir, dma_len);
+      os_i2c_msg_dir dma_dir;
+      uint32_t dma_len;
+      os_dma_token rx_snap;
+      os_dma_token tx_snap;
+
+      i2c_dma_stop_begin_locked(port, false, OS_RESULT_OK, false,
+                                &dma_dir, &dma_len, &rx_snap, &tx_snap);
+      spin_unlock_irqrestore(&port->lock, flags);
+      i2c_dma_stop_run_unlocked(port, dma_dir, dma_len, &rx_snap, &tx_snap);
+      return;
     }
+
+  if (port->phase == I2C_PHASE_DMA_STOPPING)
+    {
+      stm32h7_dma_stop_latch_suppress(&port->stop_latch);
+      port->stop_wait_nack_stop = false;
+      if (!up_interrupt_context())
+        {
+#if defined(__NuttX__) && defined(CONFIG_SCHED_HPWORK)
+          os_deadline dl = OS_DEADLINE_MS(20u);
+
+          while (port->phase == I2C_PHASE_DMA_STOPPING &&
+                 !os_typed_deadline_expired(dl))
+            {
+              spin_unlock_irqrestore(&port->lock, flags);
+              os_typed_sleep_us(100u);
+              flags = spin_lock_irqsave(&port->lock);
+            }
 #endif
+          if (port->phase == I2C_PHASE_DMA_STOPPING &&
+              stm32h7_dma_stop_latch_is_armed(&port->stop_latch))
+            {
+              uint8_t snap_mask = port->stop_latch.pending_mask;
+              uint16_t snap_gen = port->stop_latch.gen;
+              os_dma_token rx_snap = port->rx_dma_tok;
+              os_dma_token tx_snap = port->tx_dma_tok;
 
-  flags = spin_lock_irqsave(&port->lock);
-  clear_all_i2c_flags(i2cx);
+              spin_unlock_irqrestore(&port->lock, flags);
+              if ((snap_mask & I2C_STOP_TX_BIT) != 0u)
+                {
+                  (void)stm32h7_dma_stop_sync(&tx_snap, 0u);
+                }
+              if ((snap_mask & I2C_STOP_RX_BIT) != 0u)
+                {
+                  (void)stm32h7_dma_stop_sync(&rx_snap, 0u);
+                }
 
-  /* RM0433 / RM0468: clearing PE=0 for >= 3 APB cycles resets I2C state machine */
-  LL_I2C_Disable(i2cx);
-  (void)LL_I2C_IsEnabled(i2cx);
-  (void)LL_I2C_IsEnabled(i2cx);
-  (void)LL_I2C_IsEnabled(i2cx);
-  if (port->hw_initialized)
-    {
-      LL_I2C_Enable(i2cx);
+              flags = spin_lock_irqsave(&port->lock);
+              if (port->phase == I2C_PHASE_DMA_STOPPING &&
+                  stm32h7_dma_stop_latch_is_armed(&port->stop_latch) &&
+                  port->stop_latch.gen == snap_gen)
+                {
+                  if ((snap_mask & I2C_STOP_RX_BIT) != 0u &&
+                      !stm32h7_dma_is_drain_pending(&rx_snap))
+                    {
+                      (void)stm32h7_dma_stop_latch_complete_bit(
+                          &port->stop_latch, I2C_STOP_RX_BIT);
+                    }
+                  if ((snap_mask & I2C_STOP_TX_BIT) != 0u &&
+                      !stm32h7_dma_is_drain_pending(&tx_snap))
+                    {
+                      (void)stm32h7_dma_stop_latch_complete_bit(
+                          &port->stop_latch, I2C_STOP_TX_BIT);
+                    }
+                  if (!stm32h7_dma_stop_latch_is_armed(&port->stop_latch))
+                    {
+                      i2c_finish_stopping_idle_locked(port);
+                    }
+                }
+            }
+        }
+      spin_unlock_irqrestore(&port->lock, flags);
+      return;
     }
+#endif /* CONFIG_OS_DMA */
+
+  i2c_finish_stopping_idle_locked(port);
   spin_unlock_irqrestore(&port->lock, flags);
 }
 
@@ -1307,14 +1515,16 @@ static bool stm32h7_i2c_is_bus_busy(os_i2c_backend *hw)
 {
   stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  bool hw_busy;
   bool scl_hi = true;
   bool sda_hi = true;
+  irqstate_t flags;
 
-  /* Strictly read-only: never mutate/re-init controller here.
-   * Check ISR.BUSY only when peripheral is initialized; GPIO input buffer
-   * sampling of SCL/SDA works reliably even while PE=0.
-   */
-  if (port->hw_initialized && LL_I2C_IsActiveFlag_BUSY(i2cx))
+  flags = spin_lock_irqsave(&port->lock);
+  hw_busy = port->hw_initialized && (LL_I2C_IsActiveFlag_BUSY(i2cx) != 0u);
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  if (hw_busy)
     {
       return true;
     }
@@ -1336,69 +1546,49 @@ static bool stm32h7_i2c_is_bus_busy(os_i2c_backend *hw)
   return false;
 }
 
-static os_result stm32h7_i2c_recover_bus(os_i2c_backend *hw,
-                                         os_deadline deadline)
+static os_result i2c_bitbang_9clocks_stop(uint8_t scl_port, uint8_t scl_line,
+                                          uint8_t sda_port, uint8_t sda_line,
+                                          os_deadline deadline,
+                                          const volatile bool *abort_flag,
+                                          bool *out_scl_hi, bool *out_sda_hi)
 {
-  stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
-  const struct stm32h7_i2c_driver_config *cfg = port->hw_cfg;
-  const struct stm32h7_rcc_config *rcc_cfg = stm32h7_find_rcc_config(port->dev);
-  uint8_t scl_port = stm32h7_pin_port(port->scl_pin);
-  uint8_t scl_line = stm32h7_pin_line(port->scl_pin);
-  uint8_t sda_port = stm32h7_pin_port(port->sda_pin);
-  uint8_t sda_line = stm32h7_pin_line(port->sda_pin);
-  stm32h7_pin_spec scl_od = stm32h7_pin_spec_reconfig(
-      port->scl_pin, STM32H7_PIN_MODE_OUTPUT_OD, 0u, true);
-  stm32h7_pin_spec sda_od = stm32h7_pin_spec_reconfig(
-      port->sda_pin, STM32H7_PIN_MODE_OUTPUT_OD, 0u, true);
   bool sda_hi = false;
-  bool scl_hi = false;
   uint32_t pulse;
-  os_result res;
-
-  if (os_typed_deadline_expired(deadline))
-    {
-      return I2C_HW_RES(OS_TIMEOUT);
-    }
-
-  /* 1. Quiesce DMA/IRQs and disable I2C peripheral */
-  stm32h7_i2c_abort(hw);
-  LL_I2C_Disable(cfg->instance);
-
-  /* 2. Switch SCL & SDA to GPIO OUTPUT_OD pre-latched HIGH (released) */
-  res = stm32h7_gpio_reconfigure_claimed_pin(scl_od);
-  if (res.code != OS_OK)
-    {
-      goto restore_af;
-    }
-  res = stm32h7_gpio_reconfigure_claimed_pin(sda_od);
-  if (res.code != OS_OK)
-    {
-      goto restore_af;
-    }
 
   up_udelay(5u);
 
-  /* 3. UM10204 §3.1.16: emit up to 9 SCL clocks (<=100 kHz, full 5us half-periods),
-   * early-exit once SDA is released HIGH (~110us worst-case total).
-   */
+  /* UM10204 §3.1.16: emit up to 9 SCL clocks (<= 100 kHz, 5 us half-periods) */
   for (pulse = 0u; pulse < 9u; pulse++)
     {
-      if (stm32h7_gpio_read_claimed_pin(sda_port,
-                                        sda_line,
+      if (abort_flag != NULL && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+        {
+          return I2C_HW_RES(OS_CANCELLED);
+        }
+      if (os_typed_deadline_expired(deadline))
+        {
+          return I2C_HW_RES(OS_TIMEOUT);
+        }
+      if (stm32h7_gpio_read_claimed_pin(sda_port, sda_line,
                                         &sda_hi).code == OS_OK && sda_hi)
         {
           break;
         }
-
       (void)stm32h7_gpio_write_claimed_pin(scl_port, scl_line, false);
       up_udelay(5u);
       (void)stm32h7_gpio_write_claimed_pin(scl_port, scl_line, true);
       up_udelay(5u);
     }
 
-  /* 4. Clean STOP sequence without spurious START:
-   * SCL=LOW -> 5us -> SDA=LOW -> 5us -> SCL=HIGH -> 5us -> SDA=HIGH -> 5us
-   */
+  if (abort_flag != NULL && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+    {
+      return I2C_HW_RES(OS_CANCELLED);
+    }
+  if (os_typed_deadline_expired(deadline))
+    {
+      return I2C_HW_RES(OS_TIMEOUT);
+    }
+
+  /* Clean STOP without spurious START */
   (void)stm32h7_gpio_write_claimed_pin(scl_port, scl_line, false);
   up_udelay(5u);
   (void)stm32h7_gpio_write_claimed_pin(sda_port, sda_line, false);
@@ -1408,27 +1598,120 @@ static os_result stm32h7_i2c_recover_bus(os_i2c_backend *hw,
   (void)stm32h7_gpio_write_claimed_pin(sda_port, sda_line, true);
   up_udelay(5u);
 
-  (void)stm32h7_gpio_read_claimed_pin(scl_port, scl_line, &scl_hi);
-  (void)stm32h7_gpio_read_claimed_pin(sda_port, sda_line, &sda_hi);
+  (void)stm32h7_gpio_read_claimed_pin(scl_port, scl_line, out_scl_hi);
+  (void)stm32h7_gpio_read_claimed_pin(sda_port, sda_line, out_sda_hi);
+  return OS_RESULT_OK;
+}
 
-restore_af:
-  /* 5. Restore SCL/SDA back to AF_OD, pulse this I2C's APB reset, re-init HAL */
-  (void)stm32h7_gpio_reconfigure_claimed_pin(port->scl_pin);
-  (void)stm32h7_gpio_reconfigure_claimed_pin(port->sda_pin);
+static os_result stm32h7_i2c_recover_bus(os_i2c_backend *hw,
+                                         os_deadline deadline,
+                                         const volatile bool *abort_flag)
+{
+  stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
+  const struct stm32h7_i2c_driver_config *cfg = port->hw_cfg;
+  const struct stm32h7_rcc_config *rcc_cfg = stm32h7_find_rcc_config(port->dev);
+  stm32h7_pin_spec scl_od = stm32h7_pin_spec_reconfig(
+      port->scl_pin, STM32H7_PIN_MODE_OUTPUT_OD, 0u, true);
+  stm32h7_pin_spec sda_od = stm32h7_pin_spec_reconfig(
+      port->sda_pin, STM32H7_PIN_MODE_OUTPUT_OD, 0u, true);
+  bool scl_hi = false;
+  bool sda_hi = false;
+  os_result gpio_res;
+  os_result bitbang_res = OS_RESULT_OK;
+  os_result restore_res;
+  os_result init_res;
+  irqstate_t flags;
+
+  if (abort_flag != NULL && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+    {
+      return I2C_HW_RES(OS_CANCELLED);
+    }
+
+  if (os_typed_deadline_expired(deadline))
+    {
+      return I2C_HW_RES(OS_TIMEOUT);
+    }
+
+  stm32h7_i2c_abort(hw);
+
+  flags = spin_lock_irqsave(&port->lock);
+  if (port->phase != I2C_PHASE_IDLE)
+    {
+      spin_unlock_irqrestore(&port->lock, flags);
+      return I2C_HW_RES(OS_BUSY);
+    }
+
+#ifdef CONFIG_OS_DMA
+  {
+    os_status_code dma_st = stm32h7_dma_pair_status(&port->rx_dma_tok,
+                                                    &port->tx_dma_tok);
+    if (dma_st != OS_OK)
+      {
+        spin_unlock_irqrestore(&port->lock, flags);
+        return I2C_HW_RES(dma_st);
+      }
+  }
+#endif
+
+  port->hw_initialized = false;
+  LL_I2C_Disable(cfg->instance);
+  spin_unlock_irqrestore(&port->lock, flags);
+
+  gpio_res = stm32h7_gpio_reconfigure_claimed_pin(scl_od);
+  if (gpio_res.code == OS_OK)
+    {
+      gpio_res = stm32h7_gpio_reconfigure_claimed_pin(sda_od);
+    }
+
+  if (gpio_res.code == OS_OK)
+    {
+      bitbang_res = i2c_bitbang_9clocks_stop(stm32h7_pin_port(port->scl_pin),
+                                             stm32h7_pin_line(port->scl_pin),
+                                             stm32h7_pin_port(port->sda_pin),
+                                             stm32h7_pin_line(port->sda_pin),
+                                             deadline, abort_flag,
+                                             &scl_hi, &sda_hi);
+    }
+
+  /* Single epilogue: always restore AF muxes, clear hw_initialized locked,
+   * pulse RCC reset, and re-initialize controller.
+   */
+  restore_res = stm32h7_gpio_reconfigure_claimed_pin(port->scl_pin);
+  if (gpio_res.code == OS_OK)
+    {
+      gpio_res = restore_res;
+    }
+  restore_res = stm32h7_gpio_reconfigure_claimed_pin(port->sda_pin);
+  if (gpio_res.code == OS_OK)
+    {
+      gpio_res = restore_res;
+    }
+
+  flags = spin_lock_irqsave(&port->lock);
+  port->hw_initialized = false;
+  spin_unlock_irqrestore(&port->lock, flags);
 
   if (rcc_cfg != NULL)
     {
       (void)stm32h7_ll_bus_clock_control((uint8_t)rcc_cfg->bus_group,
                                          rcc_cfg->ll_bus_periph,
-                                         true,
-                                         true);
+                                         true, true);
     }
 
-  port->hw_initialized = false;
-  res = init_i2c_controller(port, true);
-  if (res.code != OS_OK)
+  init_res = init_i2c_controller(port, true);
+  if (bitbang_res.code != OS_OK)
     {
-      return res;
+      return bitbang_res;
+    }
+
+  if (init_res.code != OS_OK)
+    {
+      return init_res;
+    }
+
+  if (gpio_res.code != OS_OK)
+    {
+      return gpio_res;
     }
 
   if (!scl_hi || !sda_hi || LL_I2C_IsActiveFlag_BUSY(cfg->instance))
@@ -1443,13 +1726,86 @@ static os_result stm32h7_i2c_shutdown(os_i2c_backend *hw)
 {
   stm32h7_i2c_port *port = OS_CONTAINER_OF(hw, stm32h7_i2c_port, backend);
   I2C_TypeDef *i2cx = port->hw_cfg->instance;
+  irqstate_t flags;
 
-  /* Session-level quiesce ONLY: stop DMA/IRQs and disable PE, while keeping
-   * the probed slot (port->in_use) and IRQ attachments intact for re-open.
-   */
   stm32h7_i2c_abort(hw);
+
+#ifdef CONFIG_OS_DMA
+  {
+    os_dma_token rx_snap;
+    os_dma_token tx_snap;
+    bool was_stopping;
+    uint16_t snap_gen = 0u;
+
+    flags = spin_lock_irqsave(&port->lock);
+    rx_snap      = port->rx_dma_tok;
+    tx_snap      = port->tx_dma_tok;
+    was_stopping = (port->phase == I2C_PHASE_DMA_STOPPING);
+    if (was_stopping)
+      {
+        stm32h7_dma_stop_latch_suppress(&port->stop_latch);
+        port->stop_wait_nack_stop = false;
+        snap_gen = port->stop_latch.gen;
+      }
+    spin_unlock_irqrestore(&port->lock, flags);
+
+    if (rx_snap.provider != NULL)
+      {
+        (void)stm32h7_dma_stop_sync(&rx_snap, 0u);
+      }
+    if (tx_snap.provider != NULL)
+      {
+        (void)stm32h7_dma_stop_sync(&tx_snap, 0u);
+      }
+
+    flags = spin_lock_irqsave(&port->lock);
+    if (was_stopping &&
+        port->phase == I2C_PHASE_DMA_STOPPING &&
+        stm32h7_dma_stop_latch_is_armed(&port->stop_latch) &&
+        port->stop_latch.gen == snap_gen)
+      {
+        uint8_t cur_mask = port->stop_latch.pending_mask;
+
+        if ((cur_mask & I2C_STOP_RX_BIT) != 0u &&
+            rx_snap.provider != NULL &&
+            !stm32h7_dma_is_drain_pending(&rx_snap))
+          {
+            (void)stm32h7_dma_stop_latch_complete_bit(&port->stop_latch,
+                                                      I2C_STOP_RX_BIT);
+          }
+        if ((cur_mask & I2C_STOP_TX_BIT) != 0u &&
+            tx_snap.provider != NULL &&
+            !stm32h7_dma_is_drain_pending(&tx_snap))
+          {
+            (void)stm32h7_dma_stop_latch_complete_bit(&port->stop_latch,
+                                                      I2C_STOP_TX_BIT);
+          }
+        if (!stm32h7_dma_stop_latch_is_armed(&port->stop_latch))
+          {
+            i2c_finish_stopping_idle_locked(port);
+          }
+      }
+
+    if (port->phase == I2C_PHASE_DMA_STOPPING ||
+        stm32h7_dma_pair_status(&rx_snap, &tx_snap) != OS_OK)
+      {
+        spin_unlock_irqrestore(&port->lock, flags);
+        return I2C_HW_RES(OS_BUSY);
+      }
+
+    memset(&port->rx_dma_tok, 0, sizeof(port->rx_dma_tok));
+    memset(&port->tx_dma_tok, 0, sizeof(port->tx_dma_tok));
+    LL_I2C_Disable(i2cx);
+    port->hw_initialized = false;
+    spin_unlock_irqrestore(&port->lock, flags);
+  }
+#else
+  flags = spin_lock_irqsave(&port->lock);
   LL_I2C_Disable(i2cx);
   port->hw_initialized = false;
+  spin_unlock_irqrestore(&port->lock, flags);
+#endif
+
   return OS_RESULT_OK;
 }
 
@@ -1468,20 +1824,75 @@ static const os_i2c_backend_ops g_stm32h7_i2c_ops =
   .shutdown    = stm32h7_i2c_shutdown
 };
 
+static os_result i2c_validate_probe_resources(
+    const os_device_desc *dev,
+    const struct stm32h7_i2c_driver_config *cfg,
+    const os_i2c_family_config_t *fam_cfg)
+{
+  if (fam_cfg->dma.tx_mode > OS_TRANSPORT_DMA ||
+      fam_cfg->dma.rx_mode > OS_TRANSPORT_DMA ||
+      fam_cfg->dma.tx_mode != fam_cfg->dma.rx_mode)
+    {
+      return I2C_HW_RES(OS_CONFIG_CONFLICT);
+    }
+
+  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
+    {
+      IRQn_Type ev_irqn;
+      IRQn_Type er_irqn;
+      if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
+                                        &ev_irqn, &er_irqn) ||
+          !stm32h7_probe_check_irq(dev, 0u, ev_irqn) ||
+          !stm32h7_probe_check_irq(dev, 1u, er_irqn))
+        {
+          return I2C_HW_RES(OS_CONFIG_CONFLICT);
+        }
+    }
+
+  if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA)
+    {
+#ifdef CONFIG_OS_DMA
+      uint64_t dma_mask = (cfg->instance_number == 4u) ?
+          (UINT64_C(1) << STM32H7_BDMA_MASTER_ID) :
+          ((UINT64_C(1) << STM32H7_DMA1_MASTER_ID) |
+           (UINT64_C(1) << STM32H7_DMA2_MASTER_ID));
+      if (!stm32h7_validate_duplex_dma(dev, dma_mask, dma_mask, NULL, NULL))
+        {
+          return I2C_HW_RES(OS_CONFIG_CONFLICT);
+        }
+#else
+      return I2C_HW_RES(OS_UNSUPPORTED);
+#endif
+    }
+
+  return OS_RESULT_OK;
+}
+
 static os_result stm32h7_i2c_probe(
     const os_device_desc *dev,
     const struct stm32h7_i2c_driver_config *cfg)
 {
   const os_i2c_family_config_t *fam_cfg;
   const struct stm32h7_gpio_config *pin_cfg;
+  I2C_TypeDef *expected_inst;
   stm32h7_i2c_port *port;
+  uint32_t fmp_mask = 0u;
   bool ev_attached = false;
   bool er_attached = false;
   os_result res;
 
-  if (dev == NULL || cfg == NULL || cfg->instance == NULL ||
-      cfg->instance_number < 1u || cfg->instance_number > STM32H7_MAX_I2C_PORTS ||
-      cfg->dnf > 15u)
+  if (dev == NULL || cfg == NULL || cfg->instance == NULL || cfg->dnf > 15u)
+    {
+      return I2C_HW_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (cfg->timingr == 0u)
+    {
+      return I2C_HW_RES(OS_CONFIG_CONFLICT);
+    }
+
+  expected_inst = expected_i2c_instance(cfg->instance_number);
+  if (expected_inst == NULL || cfg->instance != expected_inst)
     {
       return I2C_HW_RES(OS_INVALID_ARGUMENT);
     }
@@ -1493,17 +1904,22 @@ static os_result stm32h7_i2c_probe(
 
   fam_cfg = (const os_i2c_family_config_t *)(uintptr_t)dev->family_config;
   pin_cfg = stm32h7_find_gpio_config(dev);
-  if (fam_cfg == NULL || pin_cfg == NULL || pin_cfg->pins == NULL ||
-      pin_cfg->pin_count < 2u ||
+  if (dev->family != OS_FAMILY_I2C || fam_cfg == NULL ||
+      pin_cfg == NULL || pin_cfg->pins == NULL || pin_cfg->pin_count < 2u ||
       !stm32h7_pin_spec_valid(pin_cfg->pins[0]) ||
       !stm32h7_pin_spec_valid(pin_cfg->pins[1]))
     {
       return I2C_HW_RES(OS_CONFIG_CONFLICT);
     }
 
+  res = i2c_validate_probe_resources(dev, cfg, fam_cfg);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
   port = (stm32h7_i2c_port *)dev->drv_priv;
   memset(port, 0, sizeof(*port));
-  port->in_use                 = true;
   port->dev                    = dev;
   port->hw_cfg                 = cfg;
   port->scl_pin                = pin_cfg->pins[0];
@@ -1513,99 +1929,74 @@ static os_result stm32h7_i2c_probe(
   port->ev_irq_listener.on_irq = stm32h7_i2c_ev_isr;
   port->er_irq_listener.on_irq = stm32h7_i2c_er_isr;
   spin_lock_init(&port->lock);
-
-  if (fam_cfg->dma.tx_mode > OS_TRANSPORT_DMA ||
-      fam_cfg->dma.rx_mode > OS_TRANSPORT_DMA ||
-      fam_cfg->dma.tx_mode != fam_cfg->dma.rx_mode)
-    {
-      memset(port, 0, sizeof(*port));
-      return I2C_HW_RES(OS_CONFIG_CONFLICT);
-    }
-
 #ifdef CONFIG_OS_DMA
   port->rx_dma_listener.on_dma_event = on_i2c_rx_dma_event;
   port->tx_dma_listener.on_dma_event = on_i2c_tx_dma_event;
-  if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA ||
-      fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
-    {
-      if (stm32h7_count_resources(dev, OS_RESOURCE_DMA) < 2u)
-        {
-          memset(port, 0, sizeof(*port));
-          return I2C_HW_RES(OS_CONFIG_CONFLICT);
-        }
-    }
-#else
-  if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA ||
-      fam_cfg->dma.rx_mode == OS_TRANSPORT_DMA)
-    {
-      memset(port, 0, sizeof(*port));
-      return I2C_HW_RES(OS_UNSUPPORTED);
-    }
 #endif
 
   res = init_i2c_controller(port, false);
   if (res.code != OS_OK)
     {
-      memset(port, 0, sizeof(*port));
-      return res;
+      goto fail;
     }
 
   /* Leave peripheral cleanly disabled until first os_i2c_open() */
-  LL_I2C_Disable(cfg->instance);
-  port->hw_initialized = false;
+  {
+    irqstate_t flags = spin_lock_irqsave(&port->lock);
+    LL_I2C_Disable(cfg->instance);
+    port->hw_initialized = false;
+    spin_unlock_irqrestore(&port->lock, flags);
+  }
 
-  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL ||
-      fam_cfg->dma.rx_mode != OS_TRANSPORT_POLL)
+  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
     {
       res = os_device_irq_attach(dev, 0u, &port->ev_irq_listener);
       if (res.code != OS_OK)
         {
-          memset(port, 0, sizeof(*port));
-          return res;
+          goto fail;
         }
       ev_attached = true;
 
       res = os_device_irq_attach(dev, 1u, &port->er_irq_listener);
       if (res.code != OS_OK)
         {
-          const struct stm32h7_irq_config *ev_cfg =
-              stm32h7_find_irq_config(dev, 0u);
-          if (ev_cfg != NULL)
-            {
-              stm32h7_irq_detach(ev_cfg->irqn);
-            }
-          memset(port, 0, sizeof(*port));
-          return res;
+          goto fail;
         }
       er_attached = true;
     }
 
-  port->family_bus = os_i2c_backend_register(dev, &port->backend);
-  if (port->family_bus == NULL)
+  /* Program immutable Fast-Mode Plus bits once during single-threaded probe so
+   * runtime I2C re-init/recovery never contends on SYSCFG->PMCR with HAL_ETH.
+   */
+  fmp_mask = compute_fmp_mask(port);
+  if (fmp_mask != 0u)
     {
-      if (er_attached)
-        {
-          const struct stm32h7_irq_config *er_cfg =
-              stm32h7_find_irq_config(dev, 1u);
-          if (er_cfg != NULL)
-            {
-              stm32h7_irq_detach(er_cfg->irqn);
-            }
-        }
-      if (ev_attached)
-        {
-          const struct stm32h7_irq_config *ev_cfg =
-              stm32h7_find_irq_config(dev, 0u);
-          if (ev_cfg != NULL)
-            {
-              stm32h7_irq_detach(ev_cfg->irqn);
-            }
-        }
-      memset(port, 0, sizeof(*port));
-      return I2C_HW_RES(OS_CONFIG_CONFLICT);
+      stm32h7_syscfg_i2c_fast_mode_plus(fmp_mask, cfg->fm_plus);
+    }
+
+  res = os_i2c_register_device(dev, &port->backend);
+  if (res.code != OS_OK)
+    {
+      goto fail;
     }
 
   return OS_RESULT_OK;
+
+fail:
+  if (fmp_mask != 0u && cfg->fm_plus)
+    {
+      stm32h7_syscfg_i2c_fast_mode_plus(fmp_mask, false);
+    }
+  if (er_attached)
+    {
+      (void)os_device_irq_detach(dev, 1u);
+    }
+  if (ev_attached)
+    {
+      (void)os_device_irq_detach(dev, 0u);
+    }
+  memset(port, 0, sizeof(*port));
+  return res;
 }
 
 OS_DRIVER_WITH_PRIV(stm32h7_i2c_driver,

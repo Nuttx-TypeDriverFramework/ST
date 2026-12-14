@@ -40,10 +40,12 @@ typedef struct h7_spi_sim_ops
 
 typedef struct h7_mock_env
 {
-  /* PWR */
+  /* PWR & Silicon Revision */
+  uint32_t rev_id;
   uint32_t pwr_scuen;
   uint32_t pwr_supply;
   uint32_t pwr_actvos;
+  uint32_t pwr_vos_scale;
   uint32_t pwr_config_calls;
 
   /* Device clock & IRQ counters + hooks */
@@ -76,9 +78,8 @@ typedef struct h7_mock_env
   bool                  spi_done_called;
   os_result             spi_done_status;
 
-  /* RNG */
-  uint32_t rng_gen_calls;
-  HAL_StatusTypeDef (*on_rng_generate)(RNG_HandleTypeDef *hrng, uint32_t *out);
+  /* ADC */
+  bool     adc_cancelled;
 
   /* LTDC */
   uint32_t ltdc_imr_calls;
@@ -94,6 +95,8 @@ typedef struct h7_mock_env
   void   (*dac_on_cr_rmw)(const char *op);
   void   (*dac_on_start)(bool dual);
   void   (*dac_on_stop)(bool dual);
+  HAL_StatusTypeDef (*dac_on_config_channel)(const DAC_ChannelConfTypeDef *cfg,
+                                             uint32_t ch);
   os_result (*dac_on_tim_start)(void);
   os_result (*dac_on_tim_stop)(void);
 
@@ -106,6 +109,15 @@ typedef struct h7_mock_env
   uint32_t rtc_prediv_s;
   uint32_t rtc_init_calls;
   uint32_t rtc_deinit_calls;
+  uint32_t rtc_alarm_cb_calls;
+  uint8_t  rtc_alarm_cb_last_id;
+  uint8_t  rtc_shadow_year;
+  uint8_t  rtc_shadow_month;
+  uint8_t  rtc_shadow_day;
+  uint8_t  rtc_shadow_hour;
+  uint8_t  rtc_shadow_minute;
+  uint8_t  rtc_shadow_second;
+  uint32_t rtc_shadow_subsec;
 
   /* S4-BUG-8 runtime SEM_PRIO_NONE tracking */
   uint32_t sem_prio_none_calls;
@@ -145,5 +157,22 @@ int test_s4_bug4_adc_irq_unregister_ecanceled_contended(void);
 int test_s4_bug5_adc_ch_close_ecanceled_contended(void);
 int test_s4_bug6_s4_bug9_dac_cr_spinlock_and_twakeup_order(void);
 int test_s4_bug7_rtc_probe_balanced_clock_gating(void);
+
+/* Wave 1 Boot / Clock / MPU / Cache / Memory / Core Provider regressions */
+int test_w1_early_uart_primask_handoff_baud(void);
+int test_w1_mpu_cache_and_memory(void);
+int test_w1_heap_syscfg_tick_and_pll3r(void);
+int test_w1_rcc_irq_and_gpio_providers(void);
+
+/* Wave 3 Bus / Net / USB dedicated regression entry points */
+int test_w3_fdcan_regressions(void);
+int test_w3_spi_regressions(void);
+int test_w3_uart_regressions(void);
+
+/* Waves 2-5 STM32H7 Native v2 regression suites */
+void run_h7_storage_dma_tests(void);
+void run_h7_bus_net_usb_tests(void);
+void run_h7_analog_tim_tests(void);
+void run_h7_gfx_rtc_wdt_tests(void);
 
 #endif /* __STM32H7_TESTS_H7_TEST_COMMON_H */

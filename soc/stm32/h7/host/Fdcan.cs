@@ -27,11 +27,9 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
         new CType("stm32h7_fdcan_driver_config_t", FdcanHeader),
         [
             new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
-            new CField("rx_ring_buf", new CRefStorage(new StorageRequest("proto_can_rx_ring", CanFamily.DefaultRxRingBytes, CanFamily.FrameAlign))),
             new CField("std_filter_shadow", new CRefStorage(new StorageRequest("proto_can_std_filters", DefaultStdFilters * StdFilterWordBytes, FilterShadowAlign))),
             new CField("ext_filter_shadow", new CRefStorage(new StorageRequest("proto_can_ext_filters", DefaultExtFilters * ExtFilterWordBytes, FilterShadowAlign))),
             new CField("instance_number", new CInt(1u, CIntKind.U32)),
-            new CField("rx_ring_frames", new CInt(CanFamily.DefaultSwRxRingFrames, CIntKind.U32)),
             new CField("frame_format", new CInt(0UL, CIntKind.Hex32)),
             new CField("tx_fifo_queue_mode", new CInt(0UL, CIntKind.Hex32)),
             new CField("elmt_size_code", new CInt(0UL, CIntKind.U32)),
@@ -306,11 +304,9 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
                 Driver.ConfigType,
                 [
                     new CField("instance", new CIdent(Instance.InstanceMacro + "_BASE", HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
-                    new CField("rx_ring_buf", RxRingStorage is { } rs ? new CRefStorage(rs) : CNull.Value),
                     new CField("std_filter_shadow", StdFilterShadowStorage is { } ss ? new CRefStorage(ss) : CNull.Value),
                     new CField("ext_filter_shadow", ExtFilterShadowStorage is { } es ? new CRefStorage(es) : CNull.Value),
                     new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
-                    new CField("rx_ring_frames", new CInt(SwRxRingFrames, CIntKind.U32)),
                     new CField("frame_format", frameFormatIdent),
                     new CField("tx_fifo_queue_mode", txModeIdent),
                     new CField("elmt_size_code", elmtSizeIdent),
@@ -501,10 +497,9 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
                 $"FDCAN '{Name}' hwTxFifoDepth ({HwTxFifoDepth}) must be within 1..{MaxHwTxFifoDepth}.");
         }
 
-        if (Transport != TransportMode.Poll && NvicPriority is < 8 or > 15)
+        if (Transport != TransportMode.Poll)
         {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"FDCAN '{Name}' NVIC priority ({NvicPriority}) must be within kernel-safe range 8..15.");
+            Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"FDCAN '{Name}' NVIC priority", NvicPriority);
         }
 
         if (clockPlan.HasZeroDivider())

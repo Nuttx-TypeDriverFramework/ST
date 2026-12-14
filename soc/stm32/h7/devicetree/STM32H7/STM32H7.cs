@@ -147,7 +147,8 @@ internal abstract class Stm32H7DeviceTree
                 uart.ClockMuxGroup,
                 uart.BusGroupMacro, uart.BusGroupVal,
                 uart.BusPeriphMacro, uart.BusPeriphVal,
-                uart.PeriphClkMacro, uart.PeriphClkVal);
+                uart.PeriphClkMacro, uart.PeriphClkVal,
+                uart.UsesBdma);
         if (routes.Spis.TryGetValue(name, out var spi))
             return new SPIPeripheral(chip, name, instanceMacro, source,
                 spi.Id, spi.RegisterBase, spi.Irq, spi.Rx, spi.Tx, spi.UsesBdma,

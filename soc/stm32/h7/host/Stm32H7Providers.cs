@@ -43,6 +43,23 @@ public static class Stm32H7Providers
     internal const string LlBusHeader = "<stm32h7xx_ll_bus.h>";
 
     public const int MaxPinsPerResource = 64;
+    public const byte MinNvicPriority = 8;
+    public const byte MaxNvicPriority = 15;
+
+    public static bool ValidateNvicPriority(
+        ValidationContext ctx,
+        SourceRef source,
+        string subject,
+        byte priority)
+    {
+        if (priority is < MinNvicPriority or > MaxNvicPriority)
+        {
+            ctx.Error(source, "OSCFG_IRQ_CONFLICT",
+                $"{subject} ({priority}) must be within kernel-safe NVIC range {MinNvicPriority}..{MaxNvicPriority}.");
+            return false;
+        }
+        return true;
+    }
 
     internal static readonly CType PinSpecType = new("stm32h7_pin_spec", GpioHeader);
     internal static readonly CType DmaRouteType = new("stm32h7_dma_route_hw_config", DmaHeader);
@@ -73,7 +90,7 @@ public static class Stm32H7Providers
         new CType("stm32h7_gpio_config_t", GpioHeader),
         [
             new CField("pins", new CArray(PinSpecType,
-                Enumerable.Repeat<CValue>(new CInt(0UL, CIntKind.Hex32), MaxPinsPerResource).ToArray())),
+                Enumerable.Repeat<CValue>(new CInt(0UL, CIntKind.Hex32), MaxPinsPerResource).ToArray(), CountField: "pin_count")),
             new CField("pin_count", new CInt((ulong)MaxPinsPerResource, CIntKind.U32))
         ]);
 
@@ -103,41 +120,6 @@ public static class Stm32H7Providers
         controllerName == "BDMA"
             ? DmaControllerBase(controllerName) + 0x08UL + (ulong)streamNumber * 0x14UL
             : DmaControllerBase(controllerName) + 0x10UL + (ulong)streamNumber * 0x18UL;
-
-    internal static (string Macro, ulong Value) GpioModeIdent(Stm32H7GpioPinMode mode) => mode switch
-    {
-        Stm32H7GpioPinMode.Input => ("GPIO_MODE_INPUT", 0UL),
-        Stm32H7GpioPinMode.OutputPushPull => ("GPIO_MODE_OUTPUT_PP", 1UL),
-        Stm32H7GpioPinMode.OutputOpenDrain => ("GPIO_MODE_OUTPUT_OD", 17UL),
-        Stm32H7GpioPinMode.AlternatePushPull => ("GPIO_MODE_AF_PP", 2UL),
-        Stm32H7GpioPinMode.AlternateOpenDrain => ("GPIO_MODE_AF_OD", 18UL),
-        Stm32H7GpioPinMode.Analog => ("GPIO_MODE_ANALOG", 3UL),
-        _ => throw new InvalidDataException($"OSCFG_PIN_CONFLICT: Unsupported STM32H7 GPIO pin mode '{mode}'.")
-    };
-
-    internal static (string Macro, ulong Value) GpioModeIdent(bool alternateFunction, bool openDrain) =>
-        GpioModeIdent((alternateFunction, openDrain) switch
-        {
-            (true, false) => Stm32H7GpioPinMode.AlternatePushPull,
-            (true, true) => Stm32H7GpioPinMode.AlternateOpenDrain,
-            (false, false) => Stm32H7GpioPinMode.OutputPushPull,
-            (false, true) => Stm32H7GpioPinMode.OutputOpenDrain
-        });
-
-    internal static (string Macro, ulong Value) GpioPullIdent(PinPull pull) => pull switch
-    {
-        PinPull.None => ("GPIO_NOPULL", 0UL),
-        PinPull.Down => ("GPIO_PULLDOWN", 2UL),
-        _ => ("GPIO_PULLUP", 1UL)
-    };
-
-    internal static (string Macro, ulong Value) GpioSpeedIdent(PinSpeed speed) => speed switch
-    {
-        PinSpeed.Low => ("GPIO_SPEED_FREQ_LOW", 0UL),
-        PinSpeed.Medium => ("GPIO_SPEED_FREQ_MEDIUM", 1UL),
-        PinSpeed.High => ("GPIO_SPEED_FREQ_HIGH", 2UL),
-        _ => ("GPIO_SPEED_FREQ_VERY_HIGH", 3UL)
-    };
 
     internal static (string Macro, ulong Value) DmaPriorityIdent(Stm32H7DmaPriority priority) => priority switch
     {
@@ -186,7 +168,7 @@ public static class Stm32H7Providers
         new(
             Gpio.ConfigType,
             [
-                new CField("pins", new CArray(PinSpecType, pinSpecs)),
+                new CField("pins", new CArray(PinSpecType, pinSpecs, CountField: "pin_count")),
                 new CField("pin_count", new CInt((ulong)pinSpecs.Count, CIntKind.U32))
             ]);
 

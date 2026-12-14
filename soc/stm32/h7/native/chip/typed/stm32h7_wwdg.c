@@ -5,16 +5,15 @@
  *  - Shared identically by STM32H743 (RM0433) and STM32H723 (RM0468) with
  *    zero sub-series #ifdefs.
  *  - 100% ST official HAL_WWDG_* APIs, __HAL_WWDG_* / __HAL_DBGMCU_* macros,
- *    and inline LL_RCC_GetAPB3Prescaler() / LL_WWDG_IsActiveFlag_EWKUP()
- *    (zero raw register writes, zero LL_RCC_CALC_PCLK3_FREQ / LL_RCC_PrescTable
- *    linkage dependency).
- *  - probe() attaches WWDG_IRQn once (masked) and NEVER arms the watchdog.
- *  - start() solves timing before touching hardware, programs EWIMode
- *    explicitly, clears stale EWIF, enables IRQ before HAL_WWDG_Init(), and
- *    rolls back IRQ enable if HAL_WWDG_Init() fails.
- *  - ISR drains APB3 write buffer via LL_WWDG_IsActiveFlag_EWKUP() + __DSB(),
- *    and HAL_WWDG_EarlyWakeupCallback() recovers per-instance state via
- *    OS_CONTAINER_OF() (zero global singleton).
+ *    and inline LL_WWDG_IsActiveFlag_EWKUP() APB3 posted-write read-back.
+ *  - Queries PCLK3 rate through os_device_clock_rate_hz(dev, 0u, &hz)
+ *    (RCC provider APB3_GRP1 -> stm32h7_pclk3_hz()).
+ *  - Gate 6: validates dev->family, dev->family_config, instance == WWDG1,
+ *    and WWDG_IRQn BEFORE touching DBGMCU freeze bit or attaching IRQ.
+ *  - Power/running lifecycle owned by certified core wdt.c (zero shadow flags;
+ *    driver tracks only irq_enabled).
+ *  - ISR retains APB3 read-back LL_WWDG_IsActiveFlag_EWKUP(); trailing AN321
+ *    __DSB() is centralized in stm32h7_irq_trampoline().
  */
 #include <nuttx/config.h>
 #include <nuttx/irq.h>
@@ -31,9 +30,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "stm32h7_res_helpers.h"
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_rcc.h>
 #include <stm32h7xx_ll_wwdg.h>
+
+#if defined(USE_HAL_WWDG_REGISTER_CALLBACKS) && \
+    (USE_HAL_WWDG_REGISTER_CALLBACKS != 0U)
+#  error "stm32h7_wwdg.c requires USE_HAL_WWDG_REGISTER_CALLBACKS == 0U"
+#endif
 
 #define STM32H7_WWDG_CAPS \
   (OS_WDT_CAP_WINDOW | OS_WDT_CAP_PRETIMEOUT_IRQ | \
@@ -41,15 +47,12 @@
 
 typedef struct stm32h7_wwdg_state
 {
-  os_wdt_backend                           backend;
-  os_irq_listener                          irq_listener;
-  const os_device_desc                    *dev;
-  const struct stm32h7_wwdg_driver_config *cfg;
-  WWDG_HandleTypeDef                       hwwdg;
-  uint32_t                                 pclk3_hz;
-  bool                                     clock_enabled;
-  bool                                     irq_enabled;
-  bool                                     running;
+  os_wdt_backend        backend;
+  os_irq_listener       irq_listener;
+  const os_device_desc *dev;
+  WWDG_HandleTypeDef    hwwdg;
+  uint32_t              pclk3_hz;
+  bool                  irq_enabled;
 } stm32h7_wwdg_state;
 
 _Static_assert(sizeof(stm32h7_wwdg_state) <= sizeof(stm32h7_wwdg_priv_storage),
@@ -75,21 +78,6 @@ static inline os_result wwdg_res(uint16_t code)
   return (os_result){ code, OS_DOMAIN_WDT, 0u, 0u };
 }
 
-static uint32_t stm32h7_wwdg_pclk3_hz(void)
-{
-  uint32_t hclk = HAL_RCC_GetHCLKFreq();
-
-  switch (LL_RCC_GetAPB3Prescaler())
-    {
-      case LL_RCC_APB3_DIV_1:  return hclk;
-      case LL_RCC_APB3_DIV_2:  return hclk >> 1u;
-      case LL_RCC_APB3_DIV_4:  return hclk >> 2u;
-      case LL_RCC_APB3_DIV_8:  return hclk >> 3u;
-      case LL_RCC_APB3_DIV_16: return hclk >> 4u;
-      default:                 return 0u;
-    }
-}
-
 void HAL_WWDG_EarlyWakeupCallback(WWDG_HandleTypeDef *hwwdg)
 {
   stm32h7_wwdg_state *st;
@@ -106,34 +94,28 @@ void HAL_WWDG_EarlyWakeupCallback(WWDG_HandleTypeDef *hwwdg)
 static void stm32h7_wwdg_isr(os_irq_listener *self)
 {
   stm32h7_wwdg_state *st =
-    OS_CONTAINER_OF(self, stm32h7_wwdg_state, irq_listener);
+      OS_CONTAINER_OF(self, stm32h7_wwdg_state, irq_listener);
 
   HAL_WWDG_IRQHandler(&st->hwwdg);
+  /* Mandatory APB3 posted-write read-back before exiting ISR; trailing AN321
+   * __DSB() is centralized in stm32h7_irq_trampoline().
+   */
   (void)LL_WWDG_IsActiveFlag_EWKUP(st->hwwdg.Instance);
-  __DSB();
 }
 
+/* Certified wdt.c invokes session_open() only on !hw_powered transitions and
+ * session_close() only when !running && hw_powered.
+ */
 static os_result stm32h7_wwdg_session_open(os_wdt_backend *backend)
 {
   stm32h7_wwdg_state *st = OS_CONTAINER_OF(backend, stm32h7_wwdg_state, backend);
 
-  if (!st->clock_enabled)
-    {
-      OS_TRY(os_device_clock_enable(st->dev));
-      st->clock_enabled = true;
-    }
-
-  return OS_RESULT_OK;
+  return os_device_clock_enable(st->dev);
 }
 
 static void stm32h7_wwdg_session_close(os_wdt_backend *backend)
 {
   stm32h7_wwdg_state *st = OS_CONTAINER_OF(backend, stm32h7_wwdg_state, backend);
-
-  if (st->running)
-    {
-      return;
-    }
 
   if (st->irq_enabled)
     {
@@ -141,11 +123,7 @@ static void stm32h7_wwdg_session_close(os_wdt_backend *backend)
       st->irq_enabled = false;
     }
 
-  if (st->clock_enabled)
-    {
-      os_device_clock_disable(st->dev);
-      st->clock_enabled = false;
-    }
+  os_device_clock_disable(st->dev);
 }
 
 static os_result stm32h7_wwdg_start(os_wdt_backend *backend,
@@ -157,22 +135,18 @@ static os_result stm32h7_wwdg_start(os_wdt_backend *backend,
   bool enabled_irq = false;
 
   /* Step 1: Pure integer solve before touching hardware */
-
   OS_TRY(stm32h7_wwdg_solve_timing(st->pclk3_hz, cfg, &plan, out_timing));
 
   /* Step 2: Populate HAL init fields in-place */
-
   st->hwwdg.Init.Prescaler = g_wwdg_prescaler_hal[plan.prescaler_idx];
-  st->hwwdg.Init.Window = plan.window;
-  st->hwwdg.Init.Counter = plan.counter;
-  st->hwwdg.Init.EWIMode = plan.ewi_enable ? WWDG_EWI_ENABLE : WWDG_EWI_DISABLE;
+  st->hwwdg.Init.Window    = plan.window;
+  st->hwwdg.Init.Counter   = plan.counter;
+  st->hwwdg.Init.EWIMode   = plan.ewi_enable ? WWDG_EWI_ENABLE : WWDG_EWI_DISABLE;
 
-  /* Step 3: Clear any stale early wakeup flag before enabling NVIC */
-
+  /* Step 3: Clear stale early wakeup flag before enabling NVIC */
   __HAL_WWDG_CLEAR_FLAG(&st->hwwdg, WWDG_FLAG_EWIF);
 
   /* Step 4: Enable NVIC vector before arming hardware if EWI requested */
-
   if (plan.ewi_enable)
     {
       os_result ires = os_device_irq_enable(st->dev);
@@ -181,15 +155,12 @@ static os_result stm32h7_wwdg_start(os_wdt_backend *backend,
           return ires;
         }
       st->irq_enabled = true;
-      enabled_irq = true;
+      enabled_irq     = true;
     }
 
-  /* Step 4.5: RM0433 §8.7.36 / RM0468 §8.7.36: RCC->GCR.WW1RSC resets to 0
-   * (D1-only reset, leaving D2/D3 peripherals such as DMA1/USART1 running
-   * across reset and failing next-boot DMA reservation with OS_BUSY). Promote
-   * WWDG1 expiry to a full system reset (D1+D2+D3, VBAT/RTC preserved).
+  /* Step 4.5: RM0433 §8.7.36 / RM0468 §8.7.36: promote WWDG1 expiry from
+   * D1-only reset to full system reset (D1+D2+D3, VBAT/RTC preserved).
    */
-
 #if defined(RCC_GCR_WW1RSC)
   {
     irqstate_t rcc_flags = up_irq_save();
@@ -199,7 +170,6 @@ static os_result stm32h7_wwdg_start(os_wdt_backend *backend,
 #endif
 
   /* Step 5: Arm hardware via HAL_WWDG_Init(); roll back IRQ on failure */
-
   if (HAL_WWDG_Init(&st->hwwdg) != HAL_OK)
     {
       if (enabled_irq)
@@ -210,7 +180,6 @@ static os_result stm32h7_wwdg_start(os_wdt_backend *backend,
       return wwdg_res(OS_IO_ERROR);
     }
 
-  st->running = true;
   return OS_RESULT_OK;
 }
 
@@ -218,12 +187,9 @@ static os_result stm32h7_wwdg_feed(os_wdt_backend *backend)
 {
   stm32h7_wwdg_state *st = OS_CONTAINER_OF(backend, stm32h7_wwdg_state, backend);
 
-  if (HAL_WWDG_Refresh(&st->hwwdg) != HAL_OK)
-    {
-      return wwdg_res(OS_IO_ERROR);
-    }
-
-  return OS_RESULT_OK;
+  return (HAL_WWDG_Refresh(&st->hwwdg) == HAL_OK)
+           ? OS_RESULT_OK
+           : wwdg_res(OS_IO_ERROR);
 }
 
 static const os_wdt_backend_ops g_stm32h7_wwdg_ops =
@@ -239,6 +205,7 @@ static os_result stm32h7_wwdg_probe(const os_device_desc *dev,
                                     const struct stm32h7_wwdg_driver_config *cfg)
 {
   stm32h7_wwdg_state *st;
+  uint64_t hz = 0u;
   uint32_t pclk3_hz;
   uint32_t min_us = 0u;
   uint32_t max_us = 0u;
@@ -246,29 +213,44 @@ static os_result stm32h7_wwdg_probe(const os_device_desc *dev,
   irqstate_t flags;
   os_result res;
 
-  if (dev == NULL || cfg == NULL || dev->drv_priv == 0u ||
-      cfg->instance != WWDG1)
+  /* Gate 6: validate ALL DTB inputs & IRQ BEFORE DBGMCU or irq_attach */
+  if (dev == NULL || cfg == NULL || dev->family != OS_FAMILY_WDT ||
+      dev->family_config == NULL)
     {
       return wwdg_res(OS_INVALID_ARGUMENT);
     }
 
-  pclk3_hz = stm32h7_wwdg_pclk3_hz();
-  if (pclk3_hz == 0u || !stm32h7_wwdg_calc_bounds(pclk3_hz, &min_us, &max_us))
+  if (dev->drv_priv == 0u)
+    {
+      return wwdg_res(OS_UNAVAILABLE);
+    }
+
+  if (cfg->instance != WWDG1 ||
+      !stm32h7_probe_check_irq(dev, 0u, WWDG_IRQn))
+    {
+      return wwdg_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (os_device_clock_rate_hz(dev, 0u, &hz).code != OS_OK ||
+      hz == 0u || hz > (uint64_t)UINT32_MAX)
+    {
+      return wwdg_res(OS_UNAVAILABLE);
+    }
+  pclk3_hz = (uint32_t)hz;
+
+  if (!stm32h7_wwdg_calc_bounds(pclk3_hz, &min_us, &max_us))
     {
       return wwdg_res(OS_UNAVAILABLE);
     }
 
   st = (stm32h7_wwdg_state *)(uintptr_t)dev->drv_priv;
   memset(st, 0, sizeof(*st));
-  st->dev = dev;
-  st->cfg = cfg;
-  st->hwwdg.Instance = cfg->instance;
-  st->pclk3_hz = pclk3_hz;
+  st->dev                 = dev;
+  st->hwwdg.Instance      = cfg->instance;
+  st->pclk3_hz            = pclk3_hz;
   st->irq_listener.on_irq = stm32h7_wwdg_isr;
-  st->running = false;
 
   /* Symmetrically configure debug-halt freeze */
-
   flags = up_irq_save();
   if (cfg->freeze_on_debug)
     {
@@ -281,27 +263,30 @@ static os_result stm32h7_wwdg_probe(const os_device_desc *dev,
   up_irq_restore(flags);
 
   /* Attach WWDG_IRQn once in probe() while keeping NVIC masked */
-
-  OS_TRY(os_device_irq_attach(dev, 0u, &st->irq_listener));
+  res = os_device_irq_attach(dev, 0u, &st->irq_listener);
+  if (res.code != OS_OK)
+    {
+      memset(st, 0, sizeof(*st));
+      return res;
+    }
 
   reset_flags = stm32h7_boot_reset_flags();
 
-  st->backend.ops = &g_stm32h7_wwdg_ops;
-  st->backend.info.min_timeout_us = min_us;
-  st->backend.info.max_timeout_us = max_us;
-  st->backend.info.clock_hz = pclk3_hz;
-  st->backend.info.caps = STM32H7_WWDG_CAPS;
-  st->backend.info.clock_tolerance_ppm = 0u;
-  st->backend.info.caused_last_reset =
-    (reset_flags & STM32H7_RESET_FLAG_WWDG1) != 0u;
+  st->backend.ops                       = &g_stm32h7_wwdg_ops;
+  st->backend.info.min_timeout_us       = min_us;
+  st->backend.info.max_timeout_us       = max_us;
+  st->backend.info.clock_hz             = pclk3_hz;
+  st->backend.info.caps                 = STM32H7_WWDG_CAPS;
+  st->backend.info.clock_tolerance_ppm  = 0u;
+  st->backend.info.caused_last_reset    =
+      (reset_flags & STM32H7_RESET_FLAG_WWDG1) != 0u;
   st->backend.info.debug_freeze_enabled = cfg->freeze_on_debug;
-  st->backend.info.reserved[0] = 0u;
-  st->backend.info.reserved[1] = 0u;
 
   res = os_wdt_register_device(dev, &st->backend);
   if (res.code != OS_OK)
     {
       (void)os_device_irq_detach(dev, 0u);
+      memset(st, 0, sizeof(*st));
       return res;
     }
 

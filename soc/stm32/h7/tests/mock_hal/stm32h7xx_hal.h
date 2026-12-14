@@ -23,8 +23,21 @@ uint32_t HAL_GetTick(void);
 void HAL_NVIC_DisableIRQ(IRQn_Type irqn);
 void HAL_NVIC_EnableIRQ(IRQn_Type irqn);
 
+#ifndef REV_ID_Y
+#  define REV_ID_Y                    UINT32_C(0x1003)
+#endif
+
+#ifndef LSI_VALUE
+#  define LSI_VALUE                   UINT32_C(32000)
+#endif
+
+#ifndef H7_MOCK_CUSTOM_HAL_REVID
+uint32_t HAL_GetREVID(void);
+#endif
+
 /* ==================== PWR / FLASH Latency / RCC ==================== */
 #define PWR_FLAG_SCUEN                UINT32_C(0x00000001)
+#define PWR_FLAG_ACTVOSRDY            UINT32_C(0x0000000D)
 #define PWR_REGULATOR_VOLTAGE_SCALE0  0u
 #define PWR_REGULATOR_VOLTAGE_SCALE1  1u
 #define PWR_REGULATOR_VOLTAGE_SCALE2  2u
@@ -45,12 +58,47 @@ uint32_t h7_mock_pwr_get_flag(uint32_t flag);
 #define __HAL_PWR_GET_FLAG(flag) h7_mock_pwr_get_flag(flag)
 
 void HAL_PWR_EnableBkUpAccess(void);
+uint32_t HAL_PWREx_GetVoltageRange(void);
+
+#ifndef __HAL_PWR_VOLTAGESCALING_CONFIG
+static inline void __HAL_PWR_VOLTAGESCALING_CONFIG(uint32_t regulator)
+{
+  if (regulator == PWR_REGULATOR_VOLTAGE_SCALE0)
+    {
+      SET_BIT(SYSCFG->PWRCR, SYSCFG_PWRCR_ODEN);
+    }
+  else
+    {
+      CLEAR_BIT(SYSCFG->PWRCR, SYSCFG_PWRCR_ODEN);
+    }
+}
+#endif
 
 #define RCC_PERIPHCLK_QSPI            UINT32_C(0x00000001)
 #define RCC_PERIPHCLK_OSPI            UINT32_C(0x00000002)
 #define RCC_PERIPHCLK_CKPER           UINT32_C(0x00000004)
 #define RCC_PERIPHCLK_I2C123          UINT32_C(0x00000008)
 #define RCC_PERIPHCLK_I2C1235         UINT32_C(0x00000010)
+#define RCC_PERIPHCLK_PLL2_DIVP       UINT64_C(0x0000000100000000)
+#define RCC_PERIPHCLK_PLL2_DIVQ       UINT64_C(0x0000000200000000)
+#define RCC_PERIPHCLK_PLL2_DIVR       UINT64_C(0x0000000400000000)
+#define RCC_PERIPHCLK_PLL3_DIVP       UINT64_C(0x0000000800000000)
+#define RCC_PERIPHCLK_PLL3_DIVQ       UINT64_C(0x0000001000000000)
+#define RCC_PERIPHCLK_PLL3_DIVR       UINT64_C(0x0000002000000000)
+
+#define RCC_PLLCFGR_DIVP2EN           UINT32_C(0x00080000)
+#define RCC_PLLCFGR_DIVQ2EN           UINT32_C(0x00100000)
+#define RCC_PLLCFGR_DIVR2EN           UINT32_C(0x00200000)
+#define RCC_PLLCFGR_DIVP3EN           UINT32_C(0x00400000)
+#define RCC_PLLCFGR_DIVQ3EN           UINT32_C(0x00800000)
+#define RCC_PLLCFGR_DIVR3EN           UINT32_C(0x01000000)
+
+#define RCC_PLL2_DIVP                 RCC_PLLCFGR_DIVP2EN
+#define RCC_PLL2_DIVQ                 RCC_PLLCFGR_DIVQ2EN
+#define RCC_PLL2_DIVR                 RCC_PLLCFGR_DIVR2EN
+#define RCC_PLL3_DIVP                 RCC_PLLCFGR_DIVP3EN
+#define RCC_PLL3_DIVQ                 RCC_PLLCFGR_DIVQ3EN
+#define RCC_PLL3_DIVR                 RCC_PLLCFGR_DIVR3EN
 
 #define RCC_USART16CLKSOURCE_HSI      1u
 #define RCC_USART16CLKSOURCE_D2PCLK2  2u
@@ -73,18 +121,58 @@ void HAL_PWR_EnableBkUpAccess(void);
 #define RCC_I2C1235CLKSOURCE_PLL3     2u
 #define RCC_I2C1235CLKSOURCE_HSI      3u
 #define RCC_I2C1235CLKSOURCE_CSI      4u
-#define RCC_CRS_SYNC_SOURCE_USB1      1u
-#define RCC_CRS_SYNC_SOURCE_USB2      2u
+#define RCC_CRS_SYNC_SOURCE_PIN       UINT32_C(0x00000000)
+#define RCC_CRS_SYNC_SOURCE_LSE       CRS_CFGR_SYNCSRC_0
+#define RCC_CRS_SYNC_SOURCE_USB1      CRS_CFGR_SYNCSRC_1
+#define RCC_CRS_SYNC_SOURCE_USB2      (CRS_CFGR_SYNCSRC_1 | CRS_CFGR_SYNCSRC_0)
 
 typedef struct
 {
-  uint32_t PeriphClockSelection;
+  uint32_t PLL2M;
+  uint32_t PLL2N;
+  uint32_t PLL2P;
+  uint32_t PLL2Q;
+  uint32_t PLL2R;
+  uint32_t PLL2RGE;
+  uint32_t PLL2VCOSEL;
+  uint32_t PLL2FRACN;
+} RCC_PLL2InitTypeDef;
+
+typedef struct
+{
+  uint32_t PLL3M;
+  uint32_t PLL3N;
+  uint32_t PLL3P;
+  uint32_t PLL3Q;
+  uint32_t PLL3R;
+  uint32_t PLL3RGE;
+  uint32_t PLL3VCOSEL;
+  uint32_t PLL3FRACN;
+} RCC_PLL3InitTypeDef;
+
+typedef struct
+{
+  uint64_t PeriphClockSelection;
+  RCC_PLL2InitTypeDef PLL2;
+  RCC_PLL3InitTypeDef PLL3;
   uint32_t Usart16ClockSelection;
+  uint32_t Usart234578ClockSelection;
+  uint32_t Lpuart1ClockSelection;
+  uint32_t Spi123ClockSelection;
+  uint32_t Spi45ClockSelection;
+  uint32_t Spi6ClockSelection;
+  uint32_t FmcClockSelection;
   uint32_t QspiClockSelection;
   uint32_t OspiClockSelection;
+  uint32_t SdmmcClockSelection;
   uint32_t CkperClockSelection;
   uint32_t I2c123ClockSelection;
   uint32_t I2c1235ClockSelection;
+  uint32_t I2c4ClockSelection;
+  uint32_t AdcClockSelection;
+  uint32_t FdcanClockSelection;
+  uint32_t RngClockSelection;
+  uint32_t UsbClockSelection;
 } RCC_PeriphCLKInitTypeDef;
 
 typedef struct
@@ -95,6 +183,7 @@ typedef struct
 } PLL3_ClocksTypeDef;
 
 void HAL_RCCEx_GetPLL3ClockFreq(PLL3_ClocksTypeDef *pll3);
+uint32_t HAL_RCC_GetHCLKFreq(void);
 
 #define RCC_FLAG_LSIRDY          UINT32_C(0x00000001)
 #define RCC_FLAG_HSERDY          UINT32_C(0x00000002)
@@ -122,6 +211,13 @@ void     h7_mock_rcc_backup_reset(bool force);
 #define __HAL_RCC_RTC_ENABLE()            h7_mock_rcc_rtc_enable()
 #define __HAL_RCC_BACKUPRESET_FORCE()     h7_mock_rcc_backup_reset(true)
 #define __HAL_RCC_BACKUPRESET_RELEASE()   h7_mock_rcc_backup_reset(false)
+
+#ifndef __HAL_RCC_SYSCFG_IS_CLK_ENABLED
+static inline uint32_t __HAL_RCC_SYSCFG_IS_CLK_ENABLED(void)
+{
+  return 1u;
+}
+#endif
 
 /* ==================== FDCAN ==================== */
 #define FDCAN_FRAME_CLASSIC           0u
@@ -172,8 +268,9 @@ void     h7_mock_rcc_backup_reset(bool force);
 #define FDCAN_PROTOCOL_ERROR_FORM     2u
 #define FDCAN_PROTOCOL_ERROR_ACK      3u
 #define FDCAN_PROTOCOL_ERROR_BIT1     4u
-#define FDCAN_PROTOCOL_ERROR_BIT0     5u
-#define FDCAN_PROTOCOL_ERROR_CRC      6u
+#define FDCAN_PROTOCOL_ERROR_BIT0      5u
+#define FDCAN_PROTOCOL_ERROR_CRC       6u
+#define FDCAN_PROTOCOL_ERROR_NO_CHANGE UINT32_C(0x00000007)
 
 #define FDCAN_IT_RX_FIFO0_NEW_MESSAGE   UINT32_C(0x00000001)
 #define FDCAN_IT_RX_FIFO0_MESSAGE_LOST  UINT32_C(0x00000008)
@@ -330,6 +427,18 @@ void HAL_MDMA_IRQHandler(MDMA_HandleTypeDef *hmdma);
 #define DMA_MDATAALIGN_BYTE   0u
 #define DMA_NORMAL            0u
 #define DMA_FIFOMODE_DISABLE  0u
+
+#define DMA_PRIORITY_LOW       UINT32_C(0x00000000)
+#define DMA_PRIORITY_MEDIUM    UINT32_C(0x00010000)
+#define DMA_PRIORITY_HIGH      UINT32_C(0x00020000)
+#define DMA_PRIORITY_VERY_HIGH UINT32_C(0x00030000)
+
+#define IS_DMA_PRIORITY(p)     (((p) == DMA_PRIORITY_LOW) || \
+                                ((p) == DMA_PRIORITY_MEDIUM) || \
+                                ((p) == DMA_PRIORITY_HIGH) || \
+                                ((p) == DMA_PRIORITY_VERY_HIGH))
+#define IS_DMA_REQUEST(r)      ((r) <= UINT32_C(137))
+#define IS_BDMA_REQUEST(r)     ((r) <= UINT32_C(17))
 
 #define DMA_IT_TC             UINT32_C(0x00000010)
 #define DMA_IT_HT             UINT32_C(0x00000008)
@@ -719,6 +828,7 @@ uint32_t          HAL_FLASH_GetError(void);
 
 /* ==================== ADC ==================== */
 #define ADC_CLOCK_ASYNC_DIV2             0u
+#define ADC_CLOCK_ASYNC_DIV1             1u
 #define ADC_RESOLUTION_16B               0u
 #define ADC_RESOLUTION_14B               1u
 #define ADC_RESOLUTION_12B               2u

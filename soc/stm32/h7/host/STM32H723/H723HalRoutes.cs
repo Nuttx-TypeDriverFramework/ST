@@ -19,14 +19,24 @@ internal static class H723HalRoutes
         maxFdcanKernelHz: 100_000_000u,
         maxFmcSdclkHz: 137_500_000u,
         maxPll3WideVcoHz: 836_000_000UL,
+        hasQuadspi: false,
+        hasOctospi: true,
+        hasJpeg: false,
         dac1TimTrgoTriggers: Stm32H7BaseRoutes.Merge(
             Stm32H7BaseRoutes.CommonDac1TimTrgoTriggers,
             ("TIM23", new DacTimTrgoTrigger("DAC_TRIGGER_T23_TRGO", 0x0000003AUL)),
-            ("TIM24", new DacTimTrgoTrigger("DAC_TRIGGER_T24_TRGO", 0x0000003EUL))));
+            ("TIM24", new DacTimTrgoTrigger("DAC_TRIGGER_T24_TRGO", 0x0000003EUL))),
+        maxSpi123KernelHz: 250_000_000u,
+        maxSpi456KernelHz: 125_000_000u,
+        maxSdmmcKernelHz: 200_000_000u,
+        maxFmcSdclkVos0Hz: 137_500_000u,
+        maxFmcSdclkVos1Hz: 100_000_000u,
+        maxFmcSdclkVos2Hz: 75_000_000u,
+        maxFmcSdclkVos3Hz: 42_500_000u);
 
     internal static readonly Stm32H7RouteTable Table = new()
     {
-        ExtIrqCount = 164,
+        ExtIrqCount = 163,
         AxiSramBytes = 320 * 1024,
         LineProfile = LineProfile,
         Uarts = Uarts,

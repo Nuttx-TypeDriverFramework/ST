@@ -4,7 +4,8 @@ internal readonly record struct UartRoute(
     uint Id, uint RegisterBase, int Irq, int? Rx, int? Tx, UartClockMuxGroup ClockMuxGroup,
     string BusGroupMacro, ulong BusGroupVal,
     string BusPeriphMacro, ulong BusPeriphVal,
-    string PeriphClkMacro, ulong PeriphClkVal);
+    string PeriphClkMacro, ulong PeriphClkVal,
+    bool UsesBdma = false);
 
 internal readonly record struct SpiRoute(
     uint Id, uint RegisterBase, int Irq, int? Rx, int? Tx, bool UsesBdma,
@@ -197,7 +198,7 @@ internal static class Stm32H7BaseRoutes
             ["USART6"]  = new(6u, 0x40011400u, 71,  71,   72,   UartClockMuxGroup.Usart16910,  "STM32H7_LL_BUS_APB2_GRP1", 7UL, "LL_APB2_GRP1_PERIPH_USART6",  1UL << 5,  "RCC_PERIPHCLK_USART6",  1UL),
             ["UART7"]   = new(7u, 0x40007800u, 82,  79,   80,   UartClockMuxGroup.Usart234578, "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_UART7",   1UL << 30, "RCC_PERIPHCLK_UART7",   2UL),
             ["UART8"]   = new(8u, 0x40007C00u, 83,  81,   82,   UartClockMuxGroup.Usart234578, "STM32H7_LL_BUS_APB1_GRP1", 5UL, "LL_APB1_GRP1_PERIPH_UART8",   1UL << 31, "RCC_PERIPHCLK_UART8",   2UL),
-            ["LPUART1"] = new(0u, 0x58000C00u, 142, null, null, UartClockMuxGroup.Lpuart1,     "STM32H7_LL_BUS_APB4_GRP1", 9UL, "LL_APB4_GRP1_PERIPH_LPUART1", 1UL << 3,  "RCC_PERIPHCLK_LPUART1", 4UL),
+            ["LPUART1"] = new(0u, 0x58000C00u, 142, 9,    10,   UartClockMuxGroup.Lpuart1,     "STM32H7_LL_BUS_APB4_GRP1", 9UL, "LL_APB4_GRP1_PERIPH_LPUART1", 1UL << 3,  "RCC_PERIPHCLK_LPUART1", 4UL, UsesBdma: true),
         }.AsReadOnly();
 
     internal static readonly IReadOnlyDictionary<string, SpiRoute> CommonSpis =

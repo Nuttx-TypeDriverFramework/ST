@@ -26,6 +26,7 @@ struct stm32h7_ospi_flash_driver_config
   uint8_t   io_port;               /* 1 = OCTOSPIM Port 1, 2 = OCTOSPIM Port 2 */
   uint8_t   mpu_region;            /* MPU_REGION_NUMBER12 (OCTOSPI1) or MPU_REGION_NUMBER13 (OCTOSPI2) */
   uint8_t   device_size_pow2;      /* 26 (2^26 = 64 MB) */
+  uint8_t   cs_high_time_cycles;   /* 1..8 (derived >= 50 ns at actualHz; 100 MHz = 6) */
   uint8_t   quad_read_cmd;         /* 0x6C (1-1-4 4B) or 0xEC (1-4-4 4B) */
   uint8_t   quad_read_dummy;       /* 8 (0x6C) or 6 (0xEC) */
   uint8_t   quad_prog_cmd;         /* 0x34 (1-1-4 4B) */
@@ -40,7 +41,7 @@ struct stm32h7_ospi_flash_driver_config
 
 typedef struct stm32h7_ospi_flash_priv_storage
 {
-  _Alignas(8) uint8_t opaque[736];
+  _Alignas(8) uint8_t opaque[832];
 } stm32h7_ospi_flash_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_ospi_flash_driver,

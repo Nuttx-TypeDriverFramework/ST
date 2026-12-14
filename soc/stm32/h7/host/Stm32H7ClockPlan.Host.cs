@@ -7,11 +7,11 @@ namespace ST.STM32.STM32H7;
 
 public abstract partial class Stm32H7ClockPlan : IClockPlan
 {
-    private const string VariantHeader = "<arch/chip/stm32h7_variant.h>";
+    private const string ClockHeader = "<arch/chip/stm32h7_clock.h>";
     private const string HalRccHeader = "<stm32h7xx_hal_rcc.h>";
     private const string HalPwrExHeader = "<stm32h7xx_hal_pwr_ex.h>";
 
-    private static readonly CType ClockConfigType = new("stm32h7_clock_config_t", VariantHeader);
+    private static readonly CType ClockConfigType = new("stm32h7_clock_config_t", ClockHeader);
 
     private SourceRef? cachedSource;
 
@@ -65,6 +65,25 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         pll3Override: null,
         EffectiveRngSource(rngEnabled: false));
 
+    internal bool HasSharedPll3Consumer(out string reason)
+    {
+        var reasons = new List<string>(6);
+        if (Pll3P != 0u)
+            reasons.Add("Pll3P != 0 (PLL3P)");
+        if (UsbSource == UsbClockSource.Pll3Q)
+            reasons.Add("UsbSource=Pll3Q (PLL3Q)");
+        else if (Pll3Q != 0u)
+            reasons.Add("Pll3Q != 0 (PLL3Q)");
+        if (I2c1235Source == I2c1235ClockSource.Pll3R)
+            reasons.Add("I2c1235Source=Pll3R (PLL3R)");
+        if (I2c4Source == I2c4ClockSource.Pll3R)
+            reasons.Add("I2c4Source=Pll3R (PLL3R)");
+        if (AdcSource == AdcClockSource.Pll3R)
+            reasons.Add("AdcSource=Pll3R (PLL3R)");
+        reason = string.Join(", ", reasons);
+        return reasons.Count > 0;
+    }
+
     public bool TrySolvePll3ForPixelClocks(
         IReadOnlyList<Stm32H7PixelClockConstraint> constraints,
         out Stm32H7Pll3Solution solution,
@@ -72,7 +91,8 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
     {
         ArgumentNullException.ThrowIfNull(constraints);
         bool requireUsb = UsbSource == UsbClockSource.Pll3Q;
-        bool requireUniformR = requireUsb && constraints.Count > 1;
+        bool pll3Locked = HasSharedPll3Consumer(out string lockReason);
+        bool requireUniformR = pll3Locked && constraints.Count > 1;
         if (!Stm32H7Pll3Solver.TrySolve(
                 pllSourceHz: PllSourceHz,
                 constraints: constraints,
@@ -91,20 +111,44 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
             return false;
         }
 
-        // Enforce runtime stm32h7_ltdc.c OS_CONFIG_CONFLICT guard at Host build time:
-        // when UsbSource=Pll3Q locks PLL3Q, every board's LTDC must share the single Stage 0 PLL3R.
+        // Enforce runtime stm32h7_pll3r_reconfigure() OS_CONFIG_CONFLICT guard at Host build time:
+        // when USB (PLL3Q) or any modeled PLL3R consumer (I2C1235/I2C4/ADC) shares PLL3, every
+        // board's LTDC must share the single Stage 0 PLL3R.
         uint primaryR = solution.Pll3R;
-        if (requireUsb && solution.PanelDividers.Any(d => d.Pll3R != primaryR))
+        if (pll3Locked && solution.PanelDividers.Any(d => d.Pll3R != primaryR))
         {
             string divs = string.Join(", ", solution.PanelDividers.Select(d => $"{d.Label}=R{d.Pll3R}"));
-            error = $"UsbSource=Pll3Q locks PLL3 for USB 48 MHz and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), " +
+            error = $"{lockReason} locks PLL3 and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), " +
                     $"but LTDC panels require divergent PLL3R dividers ({divs}; primary R={primaryR}). " +
-                    $"Use UsbSource=Hsi48 or UsbSource=Pll1Q, or select panels sharing one PLL3R.";
+                    $"Move shared consumers off PLL3 (e.g. UsbSource=Hsi48/Pll1Q), or select panels sharing one PLL3R.";
             solution = default;
             return false;
         }
 
         return true;
+    }
+
+    internal bool TrySolvePll3ForNodeValidation(
+        Stm32H7PixelClockConstraint constraint,
+        out Stm32H7Pll3Solution solution,
+        out string error)
+    {
+        bool requireUsb = UsbSource == UsbClockSource.Pll3Q;
+        bool pll3Locked = HasSharedPll3Consumer(out _);
+        return Stm32H7Pll3Solver.TrySolve(
+            pllSourceHz: PllSourceHz,
+            constraints: [constraint],
+            out solution,
+            out error,
+            maxWideVcoHz: MaxPll3WideVcoHz,
+            requireUsb48MHz: requireUsb,
+            usbHostMode: UsbHostClockRequired,
+            manualPll3M: Pll3M,
+            manualPll3N: Pll3N,
+            manualPll3P: Pll3P,
+            manualPll3Q: Pll3Q,
+            manualPll3R: pll3Locked ? Pll3R : 0u,
+            requireUniformPll3R: false);
     }
 
     public Stm32H7Pll3Solution SolvePll3ForPixelClocks(
@@ -320,9 +364,7 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
             return;
         }
 
-        bool usbLocksPll3 = UsbSource == UsbClockSource.Pll3Q;
-        bool manualRLocked = Pll3R != 0u;
-        bool enforceUniformR = usbLocksPll3 || manualRLocked;
+        bool pll3Locked = HasSharedPll3Consumer(out string lockReason);
 
         foreach (var derivedConsumer in derivedPixelConsumers)
         {
@@ -335,13 +377,13 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
 
             SourceRef devSrc = (derivedConsumer as IDeviceNode)?.Source ?? defaultSrc;
 
-            if (enforceUniformR)
+            if (pll3Locked)
             {
                 if (mainPll3R == 0u)
                 {
                     ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
                         string.Create(CultureInfo.InvariantCulture,
-                            $"UsbSource=Pll3Q locks PLL3Q for USB 48 MHz and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), but mainboard has no LTDC and leaves Pll3R=0 so derived LTDC panel '{c.Label}' cannot enable PLL3R at runtime. Set explicit Pll3R on mainboard Clock or use UsbSource=Hsi48 / UsbSource=Pll1Q."));
+                            $"{lockReason} locks PLL3 and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), but mainboard has no LTDC and leaves Pll3R=0 so derived LTDC panel '{c.Label}' cannot enable PLL3R at runtime. Set explicit Pll3R on mainboard Clock or move shared consumers off PLL3."));
                     continue;
                 }
 
@@ -350,17 +392,11 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
                 {
                     derivedConsumer.ApplySolvedPll3(mainPll3R, (uint)actual64);
                 }
-                else if (usbLocksPll3)
-                {
-                    ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
-                        string.Create(CultureInfo.InvariantCulture,
-                            $"UsbSource=Pll3Q locks PLL3Q for USB 48 MHz and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), so derived LTDC panel '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz must match mainboard PLL3R={mainPll3R} ({actual64} Hz from VCO3={lockedVco3} Hz). Use UsbSource=Hsi48 or UsbSource=Pll1Q, or select a panel compatible with PLL3R={mainPll3R}."));
-                }
                 else
                 {
                     ctx.Error(devSrc, "OSCFG_CLOCK_CONFLICT",
                         string.Create(CultureInfo.InvariantCulture,
-                            $"Mainboard Clock explicitly pins manual Pll3R={mainPll3R} ({actual64} Hz from VCO3={lockedVco3} Hz) and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), which cannot satisfy derived LTDC panel '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz. Leave Pll3R=0 for per-board divider selection or adjust Pll3M/Pll3N/Pll3R."));
+                            $"{lockReason} locks PLL3 and forbids runtime PLL3R reprogramming (OS_CONFIG_CONFLICT), so derived LTDC panel '{c.Label}' [{c.PclkMinHz}..{c.PclkMaxHz}] Hz must match mainboard PLL3R={mainPll3R} ({actual64} Hz from VCO3={lockedVco3} Hz). Move shared consumers off PLL3 or select a panel compatible with PLL3R={mainPll3R}."));
                 }
             }
             else if (Stm32H7Pll3Solver.TryFindBestPanelDivider(lockedVco3, c, out uint r, out uint actualHz, out _))
@@ -447,87 +483,87 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
 
         CIdent sdmmcSrcVal = sdmmcSrc switch
         {
-            SdmmcClockSource.Pll1Q => new CIdent("STM32H7_SDMMC_CLK_PLL1Q", VariantHeader, 1UL, CIntKind.U32),
-            SdmmcClockSource.Pll2R => new CIdent("STM32H7_SDMMC_CLK_PLL2R", VariantHeader, 2UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_SDMMC_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
+            SdmmcClockSource.Pll1Q => new CIdent("STM32H7_SDMMC_CLK_PLL1Q", ClockHeader, 1UL, CIntKind.U32),
+            SdmmcClockSource.Pll2R => new CIdent("STM32H7_SDMMC_CLK_PLL2R", ClockHeader, 2UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_SDMMC_CLK_NONE", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent usbSrcVal = usbSrc switch
         {
-            UsbClockSource.Pll3Q => new CIdent("STM32H7_USB_CLK_PLL3Q", VariantHeader, 1UL, CIntKind.U32),
-            UsbClockSource.Hsi48 => new CIdent("STM32H7_USB_CLK_HSI48", VariantHeader, 2UL, CIntKind.U32),
-            UsbClockSource.Pll1Q => new CIdent("STM32H7_USB_CLK_PLL1Q", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_USB_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
+            UsbClockSource.Pll3Q => new CIdent("STM32H7_USB_CLK_PLL3Q", ClockHeader, 1UL, CIntKind.U32),
+            UsbClockSource.Hsi48 => new CIdent("STM32H7_USB_CLK_HSI48", ClockHeader, 2UL, CIntKind.U32),
+            UsbClockSource.Pll1Q => new CIdent("STM32H7_USB_CLK_PLL1Q", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_USB_CLK_NONE", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent fmcSrcVal = fmcSrc switch
         {
-            FmcClockSource.Pll1Q => new CIdent("STM32H7_FMC_CLK_PLL1Q", VariantHeader, 1UL, CIntKind.U32),
-            FmcClockSource.Pll2R => new CIdent("STM32H7_FMC_CLK_PLL2R", VariantHeader, 2UL, CIntKind.U32),
-            FmcClockSource.Clkp => new CIdent("STM32H7_FMC_CLK_CLKP", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_FMC_CLK_D1HCLK", VariantHeader, 0UL, CIntKind.U32)
+            FmcClockSource.Pll1Q => new CIdent("STM32H7_FMC_CLK_PLL1Q", ClockHeader, 1UL, CIntKind.U32),
+            FmcClockSource.Pll2R => new CIdent("STM32H7_FMC_CLK_PLL2R", ClockHeader, 2UL, CIntKind.U32),
+            FmcClockSource.Clkp => new CIdent("STM32H7_FMC_CLK_CLKP", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_FMC_CLK_D1HCLK", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent ospiSrcVal = ospiSrc switch
         {
-            OspiClockSource.Pll1Q => new CIdent("STM32H7_OSPI_CLK_PLL1Q", VariantHeader, 1UL, CIntKind.U32),
-            OspiClockSource.Pll2R => new CIdent("STM32H7_OSPI_CLK_PLL2R", VariantHeader, 2UL, CIntKind.U32),
-            OspiClockSource.Clkp => new CIdent("STM32H7_OSPI_CLK_CLKP", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_OSPI_CLK_D1HCLK", VariantHeader, 0UL, CIntKind.U32)
+            OspiClockSource.Pll1Q => new CIdent("STM32H7_OSPI_CLK_PLL1Q", ClockHeader, 1UL, CIntKind.U32),
+            OspiClockSource.Pll2R => new CIdent("STM32H7_OSPI_CLK_PLL2R", ClockHeader, 2UL, CIntKind.U32),
+            OspiClockSource.Clkp => new CIdent("STM32H7_OSPI_CLK_CLKP", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_OSPI_CLK_D1HCLK", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent i2c1235SrcVal = i2c1235Src switch
         {
-            I2c1235ClockSource.Pll3R => new CIdent("STM32H7_I2C1235_CLK_PLL3R", VariantHeader, 1UL, CIntKind.U32),
-            I2c1235ClockSource.Hsi => new CIdent("STM32H7_I2C1235_CLK_HSI", VariantHeader, 2UL, CIntKind.U32),
-            I2c1235ClockSource.Csi => new CIdent("STM32H7_I2C1235_CLK_CSI", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_I2C1235_CLK_D2PCLK1", VariantHeader, 0UL, CIntKind.U32)
+            I2c1235ClockSource.Pll3R => new CIdent("STM32H7_I2C1235_CLK_PLL3R", ClockHeader, 1UL, CIntKind.U32),
+            I2c1235ClockSource.Hsi => new CIdent("STM32H7_I2C1235_CLK_HSI", ClockHeader, 2UL, CIntKind.U32),
+            I2c1235ClockSource.Csi => new CIdent("STM32H7_I2C1235_CLK_CSI", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_I2C1235_CLK_D2PCLK1", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent i2c4SrcVal = i2c4Src switch
         {
-            I2c4ClockSource.Pll3R => new CIdent("STM32H7_I2C4_CLK_PLL3R", VariantHeader, 1UL, CIntKind.U32),
-            I2c4ClockSource.Hsi => new CIdent("STM32H7_I2C4_CLK_HSI", VariantHeader, 2UL, CIntKind.U32),
-            I2c4ClockSource.Csi => new CIdent("STM32H7_I2C4_CLK_CSI", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_I2C4_CLK_D3PCLK1", VariantHeader, 0UL, CIntKind.U32)
+            I2c4ClockSource.Pll3R => new CIdent("STM32H7_I2C4_CLK_PLL3R", ClockHeader, 1UL, CIntKind.U32),
+            I2c4ClockSource.Hsi => new CIdent("STM32H7_I2C4_CLK_HSI", ClockHeader, 2UL, CIntKind.U32),
+            I2c4ClockSource.Csi => new CIdent("STM32H7_I2C4_CLK_CSI", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_I2C4_CLK_D3PCLK1", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent adcSrcVal = adcSrc switch
         {
-            AdcClockSource.Pll2P => new CIdent("STM32H7_ADC_CLK_PLL2P", VariantHeader, 1UL, CIntKind.U32),
-            AdcClockSource.Pll3R => new CIdent("STM32H7_ADC_CLK_PLL3R", VariantHeader, 2UL, CIntKind.U32),
-            AdcClockSource.Clkp => new CIdent("STM32H7_ADC_CLK_CLKP", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_ADC_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
+            AdcClockSource.Pll2P => new CIdent("STM32H7_ADC_CLK_PLL2P", ClockHeader, 1UL, CIntKind.U32),
+            AdcClockSource.Pll3R => new CIdent("STM32H7_ADC_CLK_PLL3R", ClockHeader, 2UL, CIntKind.U32),
+            AdcClockSource.Clkp => new CIdent("STM32H7_ADC_CLK_CLKP", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_ADC_CLK_NONE", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent fdcanSrcVal = fdcanSrc switch
         {
-            FdcanClockSource.Hse => new CIdent("STM32H7_FDCAN_CLK_HSE", VariantHeader, 1UL, CIntKind.U32),
-            FdcanClockSource.Pll1Q => new CIdent("STM32H7_FDCAN_CLK_PLL1Q", VariantHeader, 2UL, CIntKind.U32),
-            FdcanClockSource.Pll2Q => new CIdent("STM32H7_FDCAN_CLK_PLL2Q", VariantHeader, 3UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_FDCAN_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
+            FdcanClockSource.Hse => new CIdent("STM32H7_FDCAN_CLK_HSE", ClockHeader, 1UL, CIntKind.U32),
+            FdcanClockSource.Pll1Q => new CIdent("STM32H7_FDCAN_CLK_PLL1Q", ClockHeader, 2UL, CIntKind.U32),
+            FdcanClockSource.Pll2Q => new CIdent("STM32H7_FDCAN_CLK_PLL2Q", ClockHeader, 3UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_FDCAN_CLK_NONE", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CIdent rngSrcVal = rngSrc switch
         {
-            RngClockSource.Hsi48 => new CIdent("STM32H7_RNG_CLK_HSI48", VariantHeader, 1UL, CIntKind.U32),
-            RngClockSource.Pll1Q => new CIdent("STM32H7_RNG_CLK_PLL1Q", VariantHeader, 2UL, CIntKind.U32),
-            _ => new CIdent("STM32H7_RNG_CLK_NONE", VariantHeader, 0UL, CIntKind.U32)
+            RngClockSource.Hsi48 => new CIdent("STM32H7_RNG_CLK_HSI48", ClockHeader, 1UL, CIntKind.U32),
+            RngClockSource.Pll1Q => new CIdent("STM32H7_RNG_CLK_PLL1Q", ClockHeader, 2UL, CIntKind.U32),
+            _ => new CIdent("STM32H7_RNG_CLK_NONE", ClockHeader, 0UL, CIntKind.U32)
         };
 
         CValue muxVal = muxFlags switch
         {
-            0u => new CIdent("STM32H7_CLOCK_MUX_NONE", VariantHeader, 0UL, CIntKind.U32),
-            1u => new CIdent("STM32H7_CLOCK_MUX_USART16910_HSI", VariantHeader, 1UL, CIntKind.U32),
-            2u => new CIdent("STM32H7_CLOCK_MUX_USART234578_HSI", VariantHeader, 2UL, CIntKind.U32),
-            4u => new CIdent("STM32H7_CLOCK_MUX_LPUART1_HSI", VariantHeader, 4UL, CIntKind.U32),
+            0u => new CIdent("STM32H7_CLOCK_MUX_NONE", ClockHeader, 0UL, CIntKind.U32),
+            1u => new CIdent("STM32H7_CLOCK_MUX_USART16910_HSI", ClockHeader, 1UL, CIntKind.U32),
+            2u => new CIdent("STM32H7_CLOCK_MUX_USART234578_HSI", ClockHeader, 2UL, CIntKind.U32),
+            4u => new CIdent("STM32H7_CLOCK_MUX_LPUART1_HSI", ClockHeader, 4UL, CIntKind.U32),
             _ => new CInt(muxFlags, CIntKind.Hex32)
         };
 
         CIdent supplyModeVal = WireSupplyMode switch
         {
-            1u => new CIdent("STM32H7_SUPPLY_EXTERNAL_BYPASS", VariantHeader, 1UL, CIntKind.U8),
-            _ => new CIdent("STM32H7_SUPPLY_LDO", VariantHeader, 0UL, CIntKind.U8)
+            1u => new CIdent("STM32H7_SUPPLY_EXTERNAL_BYPASS", ClockHeader, 1UL, CIntKind.U8),
+            _ => new CIdent("STM32H7_SUPPLY_LDO", ClockHeader, 0UL, CIntKind.U8)
         };
 
         return new CStruct(
@@ -639,7 +675,7 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         return (
             usart16910Src ?? UartClockSource.Pclk2,
             usart234578Src ?? UartClockSource.Pclk1,
-            lpuart1Src ?? UartClockSource.Pclk1);
+            lpuart1Src ?? UartClockSource.Pclk4);
     }
 
     private string FormatDeviceLoc(SourceRef? devSrc)

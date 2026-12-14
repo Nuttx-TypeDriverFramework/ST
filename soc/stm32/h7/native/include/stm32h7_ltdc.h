@@ -34,8 +34,6 @@ struct stm32h7_ltdc_driver_config
   uint8_t       max_layers;
 };
 
-typedef struct stm32h7_ltdc_driver_config stm32h7_ltdc_driver_config_t;
-
 typedef struct stm32h7_ltdc_priv_storage
 {
   _Alignas(8) uint8_t opaque[288];

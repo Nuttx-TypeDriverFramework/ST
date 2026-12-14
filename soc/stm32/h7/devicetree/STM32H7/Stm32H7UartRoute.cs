@@ -54,8 +54,6 @@ public static class Stm32H7UartRoute
         ArgumentNullException.ThrowIfNull(peripheral);
         ArgumentNullException.ThrowIfNull(tx);
         ArgumentNullException.ThrowIfNull(rx);
-        if (peripheral.Name == "LPUART1")
-            throw new InvalidDataException("OSCFG_TOPOLOGY: LPUART1 uses a separate clock and BDMA binding.");
         if (peripheral.Part != chip || tx.Part != chip || rx.Part != chip)
             throw new InvalidDataException("OSCFG_TOPOLOGY: mixed chip instances in UART route.");
         if (!tx.Signals.Contains(peripheral.Name + "_TX") ||

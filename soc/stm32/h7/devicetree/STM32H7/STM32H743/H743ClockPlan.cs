@@ -26,7 +26,6 @@ public sealed class H743ClockPlan : Stm32H7ClockPlan
     public const uint MaxCpuHzVos0 = 480_000_000;        // DS12110 Rev V VOS0 max SYSCLK = 480 MHz
     public const uint MaxHclkHzVos0 = 240_000_000;       // DS12110 Rev V VOS0 max HCLK = 240 MHz
     public const uint MaxApbHzVos0 = 120_000_000;        // DS12110 Rev V VOS0 max PCLK1/2/3/4 = 120 MHz
-    public const uint MaxFmcSdclkCeilingHz = 100_000_000; // DS12110 Table 71 SDRAM SDCLK <= 100 MHz
     public const ulong MaxWideVcoRevVHz = 960_000_000UL; // RM0433 Rev V wide VCO range: 192..960 MHz
 
     public override required uint HseCrystalHz { get; init; }
@@ -54,12 +53,10 @@ public sealed class H743ClockPlan : Stm32H7ClockPlan
     protected override uint MaxHclkHz => MaxHclkHzVos0;
     protected override uint MaxApbHz => MaxApbHzVos0;
     protected override uint MaxExplicitPll1QHz => MaxHclkHzVos0;
-    protected override uint MaxSdmmcPll1QHz => MaxHclkHzVos0;
     protected override uint MaxFmcPll1QHz => MaxHclkHzVos0;
     protected override uint MaxXspiPll1QHz => MaxHclkHzVos0;
     protected override ulong MaxPll2WideVcoHz => MaxWideVcoRevVHz;
     protected override ulong MaxPll2RHz => MaxHclkHzVos0;
-    protected override uint Spi456MaxKernelHz => MaxApbHzVos0;
     protected override string XspiSourceName => "QspiSource";
     internal override Stm32H7VosScale VosScale =>
         CpuHz > 400_000_000u ? Stm32H7VosScale.Scale0 : Stm32H7VosScale.Scale1;
@@ -68,6 +65,10 @@ public sealed class H743ClockPlan : Stm32H7ClockPlan
     {
         if (!Enum.IsDefined(SupplyMode) || !Enum.IsDefined(QspiSource))
             throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: invalid H743 clock source or supply mode enum");
+    }
+
+    protected override void ValidateVariantPostDividers()
+    {
         if (SupplyMode != H743SupplyMode.LdoOnly && SystemSource == SystemClockSource.Pll1P && CpuHz > 400_000_000u)
             throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: STM32H743 VOS0 (> 400 MHz, up to 480 MHz) requires SupplyMode=LdoOnly (PWR_LDO_SUPPLY)");
     }

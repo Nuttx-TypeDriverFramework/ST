@@ -45,16 +45,6 @@ public sealed class H723ClockPlan : Stm32H7ClockPlan
             throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL1 requires a 2 to <4 MHz input, wide VCO, and legal H723 PLL1P output");
     }
 
-    protected override void ValidateVariantPll3()
-    {
-        if (UsbSource == UsbClockSource.Pll3Q && (Pll3P is < 2 or > 128 || Pll3R is < 2 or > 128))
-            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3P and PLL3R must be within 2..128 to prevent RCC PLL3DIVR underflow");
-        if (UsesPll3RForPeriphs && Pll3R is < 2 or > 128)
-            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3R must be within 2..128 when I2C uses PLL3R");
-        if (Pll3P != 0 && Pll3P is < 2 or > 128)
-            throw new InvalidDataException("OSCFG_CLOCK_CONFLICT: PLL3P must be within 2..128");
-    }
-
     public override uint UsbKernelHz(USBPeripheral instance)
     {
         ArgumentNullException.ThrowIfNull(instance);

@@ -7,7 +7,7 @@ public sealed record ChipPinData(string Name, string PackagePosition, int Physic
 
 public enum Pll1ClockSource { HseCrystal, Hsi }
 public enum SystemClockSource { Pll1P, Hsi }
-public enum UartClockSource { Pclk2, Hsi, Pclk1 }
+public enum UartClockSource { Pclk2, Hsi, Pclk1, Pclk4 }
 public enum UartClockMuxGroup : byte { Usart234578 = 0, Usart16910 = 1, Lpuart1 = 2 }
 public enum Stm32H7VosScale : byte { Scale0 = 0, Scale1 = 1, Scale2 = 2, Scale3 = 3 }
 public enum SdmmcClockSource { None = 0, Pll1Q = 1, Pll2R = 2 }
@@ -157,7 +157,8 @@ public sealed class UartPeripheral : Peripheral
         string busPeriphMacro,
         ulong busPeriphVal,
         string periphClkMacro,
-        ulong periphClkVal)
+        ulong periphClkVal,
+        bool usesBdma = false)
         : base(part, name, instanceMacro, source)
     {
         InstanceNumber = instanceNumber;
@@ -165,6 +166,7 @@ public sealed class UartPeripheral : Peripheral
         InterruptNumber = irq;
         rxRequest = rx;
         txRequest = tx;
+        UsesBdma = usesBdma;
         ClockMuxGroup = clockMuxGroup;
         BusGroupMacro = busGroupMacro;
         BusGroupVal = busGroupVal;
@@ -177,6 +179,7 @@ public sealed class UartPeripheral : Peripheral
     public uint InstanceNumber { get; }
     public uint RegisterBase { get; }
     public int InterruptNumber { get; }
+    public bool UsesBdma { get; }
     public UartClockMuxGroup ClockMuxGroup { get; }
     public bool IsApb2 => ClockMuxGroup == UartClockMuxGroup.Usart16910;
     public string BusGroupMacro { get; }
@@ -185,8 +188,8 @@ public sealed class UartPeripheral : Peripheral
     public ulong BusPeriphVal { get; }
     public string PeriphClkMacro { get; }
     public ulong PeriphClkVal { get; }
-    public int RxDmaRequestNumber => rxRequest ?? throw NoDma1("RX");
-    public int TxDmaRequestNumber => txRequest ?? throw NoDma1("TX");
-    private InvalidDataException NoDma1(string direction) =>
-        new($"OSCFG_DMA_EXHAUSTED: {Part.Part} {Name}.{direction} has no DMA1/2 request");
+    public int RxDmaRequestNumber => rxRequest ?? throw NoDmaRequest("RX");
+    public int TxDmaRequestNumber => txRequest ?? throw NoDmaRequest("TX");
+    private InvalidDataException NoDmaRequest(string direction) =>
+        new($"OSCFG_DMA_EXHAUSTED: {Part.Part} {Name}.{direction} has no {(UsesBdma ? "BDMA" : "DMA1/2")} request");
 }

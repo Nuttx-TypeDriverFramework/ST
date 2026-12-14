@@ -9,13 +9,10 @@
  *
  * Silicon invariants (STM32H7 / RM0433 & RM0468):
  *  - VREFBUF is NEVER enabled (external VREF+ assumed; VREFBUF remains High-Z).
- *  - Asynchronous ADC clock mode with /2 prescaler (ADC_CLOCK_ASYNC_DIV2,
- *    f_ADC = kernel_hz / 2 <= 50 MHz).
- *  - ADC1/ADC2 (16-bit D2 domain): PCSEL + BOOST (via HAL) + offset+linearity
- *    calibration + DMNGT DMA_ONESHOT/DMA_CIRCULAR + shared ADC_IRQn (18).
- *  - ADC3 (D3 domain, 16-bit V5 on H743/H750 or 12-bit V5_V90 on H723/H735):
- *    internal VREFINT/TempSensor/VBAT + ADC3_IRQn (127).
- *  - Zero floating-point arithmetic, zero bare void*, zero large stack temporaries.
+ *  - Asynchronous ADC clock mode with uniform effective f_ADC = kernel_hz / 2
+ *    (DIV1 on V5 Rev V / H723 ADC1/2 fixed /2; DIV2 on H743 Rev Y / V90 ADC3;
+ *    0.12 MHz / 0.14 MHz <= f_ADC <= 50 MHz; H743 Rev Y kernel_hz <= 72 MHz).
+ *  - Zero floating-point arithmetic, zero bare void*, zero hot-path heap alloc.
  */
 #include <nuttx/config.h>
 #include <nuttx/arch.h>
@@ -31,7 +28,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 #include <arch/chip/stm32h7_adc.h>
-#include <arch/chip/stm32h7_cache.h>
+#include <arch/chip/stm32h7_clock.h>
 #include <arch/chip/stm32h7_dma.h>
 #include <arch/chip/stm32h7_irq.h>
 #include <arch/chip/stm32h7_variant.h>
@@ -52,6 +49,9 @@
 
 #define ADC_RES(c) STM32H7_ADC_RES(c)
 
+#if defined(CONFIG_STM32H7_ADC_CH) || \
+    (defined(CONFIG_STM32H7_ADC_STREAM) && defined(CONFIG_OS_DMA))
+
 static int adc_lock_mutex(mutex_t *mtx)
 {
   int lret;
@@ -65,13 +65,9 @@ static int adc_lock_mutex(mutex_t *mtx)
   return lret;
 }
 
-#if defined(CONFIG_STM32H7_ADC_CH) || \
-    (defined(CONFIG_STM32H7_ADC_STREAM) && defined(CONFIG_OS_DMA))
 /* Unconditional teardown lock: acquires mtx even if the calling thread has a
- * pending cancellation (-ECANCELED) or signal (-EINTR). Falls back to
- * non-blocking nxmutex_trylock() + uninterruptible 1 ms scheduler sleep so
- * teardown never runs unlocked, never leaks resources, and never livelocks a
- * lower-priority holder.
+ * pending cancellation (-ECANCELED) or signal (-EINTR), using bounded 1 ms
+ * scheduler sleeps so a lower-priority holder can release safely.
  */
 static void adc_lock_mutex_teardown(mutex_t *mtx)
 {
@@ -95,10 +91,11 @@ static void adc_lock_mutex_teardown(mutex_t *mtx)
       return;
     }
 }
-#endif
+
+#endif /* CONFIG_STM32H7_ADC_CH || (CONFIG_STM32H7_ADC_STREAM && CONFIG_OS_DMA) */
 
 /* -------------------------------------------------------------------------
- * Shared STM32H7 ADC register & lookup helpers
+ * Shared STM32H7 ADC register, validation, and HAL/LL core helpers
  * ------------------------------------------------------------------------- */
 
 ADC_TypeDef *stm32h7_adc_instance_for_number(uint32_t instance_number)
@@ -118,8 +115,288 @@ ADC_TypeDef *stm32h7_adc_instance_for_number(uint32_t instance_number)
     }
 }
 
+os_result stm32h7_adc_validate_base_cfg(const os_device_desc *dev,
+                                        const stm32h7_adc_base_cfg *cfg,
+                                        uint8_t *out_dma_master_id)
+{
+  ADC_TypeDef *expected_inst;
+  IRQn_Type expected_irqn;
+  uint32_t ker_hz;
+
+  if (dev == NULL || cfg == NULL || cfg->instance == NULL)
+    {
+      return ADC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  expected_inst = stm32h7_adc_instance_for_number(cfg->instance_number);
+  if (expected_inst == NULL || cfg->instance != expected_inst)
+    {
+      return ADC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (cfg->is_adc3_v90 != stm32h7_adc_ip_expect_v90(cfg->instance_number))
+    {
+      return ADC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (!stm32h7_adc_ip_resolution_valid(cfg->is_adc3_v90, cfg->resolution_bits) ||
+      !stm32h7_adc_expected_irqn(cfg->instance_number, &expected_irqn) ||
+      cfg->irqn != expected_irqn ||
+      cfg->irq_priority < STM32H7_IRQ_MIN_PRIORITY ||
+      cfg->irq_priority > STM32H7_IRQ_MAX_PRIORITY)
+    {
+      return ADC_RES(OS_INVALID_ARGUMENT);
+    }
+
+  if (cfg->require_dma)
+    {
+#ifdef CONFIG_OS_DMA
+      const stm32h7_dma_route_hw_config *dma_cfg = NULL;
+      uint32_t expected_req = 0u;
+      bool expect_bdma = (cfg->instance_number == 3u);
+
+      if (!stm32h7_validate_dma_route(
+              dev,
+              0u,
+              stm32h7_adc_ip_dma_master_mask(cfg->instance_number),
+              &dma_cfg) ||
+          !stm32h7_adc_expected_dma_request(cfg->instance_number, &expected_req) ||
+          dma_cfg->is_bdma != expect_bdma ||
+          dma_cfg->request != expected_req)
+        {
+          return ADC_RES(OS_CONFIG_CONFLICT);
+        }
+
+      if (out_dma_master_id != NULL)
+        {
+          *out_dma_master_id = (uint8_t)dma_cfg->master_id;
+        }
+#else
+      (void)out_dma_master_id;
+      return ADC_RES(OS_UNSUPPORTED);
+#endif
+    }
+
+  ker_hz = stm32h7_adc_clock_hz();
+  if (ker_hz == 0u ||
+      ker_hz > stm32h7_adc_max_ker_hz(cfg->is_adc3_v90) ||
+      stm32h7_adc_ip_effective_clk_hz(ker_hz) <
+          stm32h7_adc_ip_min_f_adc_hz(cfg->is_adc3_v90))
+    {
+      return ADC_RES(OS_UNAVAILABLE);
+    }
+
+  return OS_RESULT_OK;
+}
+
+static uint32_t adc_pred_stop_ongoing(const ADC_TypeDef *inst)
+{
+  return LL_ADC_REG_IsStopConversionOngoing(inst);
+}
+
+static uint32_t adc_pred_disable_ongoing(const ADC_TypeDef *inst)
+{
+  return LL_ADC_IsDisableOngoing(inst);
+}
+
+/* Bounded register-flag poller.
+ * When teardown_floor is true and the caller's deadline is already expired
+ * (including OS_DEADLINE_IMMEDIATE where monotonic_ns == 0), promote to
+ * STM32H7_ADC_HW_POLL_US (10 ms) so family_reset() / rollback never gates
+ * RCC while ADSTP or ADDIS is active.
+ */
+static os_result adc_wait_hw_flag(const ADC_TypeDef *inst,
+                                  uint32_t (*pred)(const ADC_TypeDef *),
+                                  bool want_nonzero,
+                                  os_deadline deadline,
+                                  bool teardown_floor)
+{
+  uint64_t floor_ns = (uint64_t)STM32H7_ADC_HW_POLL_US * UINT64_C(1000);
+  uint64_t now_ns = os_typed_now_ns();
+  uint64_t fallback_end = (now_ns <= UINT64_MAX - floor_ns)
+                            ? (now_ns + floor_ns)
+                            : UINT64_MAX;
+  os_deadline eff_deadline = deadline;
+
+  if (teardown_floor &&
+      (os_typed_deadline_expired(eff_deadline) ||
+       (eff_deadline.monotonic_ns != UINT64_MAX &&
+        eff_deadline.monotonic_ns < fallback_end)))
+    {
+      eff_deadline.monotonic_ns = fallback_end;
+    }
+
+  while ((pred(inst) != 0u) != want_nonzero)
+    {
+      if (os_typed_deadline_expired(eff_deadline) ||
+          os_typed_now_ns() >= fallback_end)
+        {
+          return ADC_RES(OS_TIMEOUT);
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+os_result stm32h7_adc_stop_conversion_hw(ADC_TypeDef *inst,
+                                         os_deadline deadline)
+{
+  if (!LL_ADC_REG_IsConversionOngoing(inst))
+    {
+      return OS_RESULT_OK;
+    }
+
+  LL_ADC_REG_StopConversion(inst);
+  return adc_wait_hw_flag(inst, adc_pred_stop_ongoing, false, deadline, true);
+}
+
+os_result stm32h7_adc_disable_hw(ADC_TypeDef *inst, os_deadline deadline)
+{
+  os_result rc = stm32h7_adc_stop_conversion_hw(inst, deadline);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  if (!LL_ADC_IsEnabled(inst))
+    {
+      return OS_RESULT_OK;
+    }
+
+  LL_ADC_Disable(inst);
+  return adc_wait_hw_flag(inst, adc_pred_disable_ongoing, false, deadline, true);
+}
+
 #if defined(CONFIG_STM32H7_ADC_CH) || \
     (defined(CONFIG_STM32H7_ADC_STREAM) && defined(CONFIG_OS_DMA))
+
+static uint32_t adc_pred_adrdy(const ADC_TypeDef *inst)
+{
+  return LL_ADC_IsActiveFlag_ADRDY(inst);
+}
+
+os_result stm32h7_adc_enable_hw(ADC_TypeDef *inst, os_deadline deadline)
+{
+  os_result rc;
+
+  if (LL_ADC_IsEnabled(inst))
+    {
+      return OS_RESULT_OK;
+    }
+
+  LL_ADC_ClearFlag_ADRDY(inst);
+  LL_ADC_Enable(inst);
+  rc = adc_wait_hw_flag(inst, adc_pred_adrdy, true, deadline, false);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  LL_ADC_ClearFlag_ADRDY(inst);
+  return OS_RESULT_OK;
+}
+
+os_result stm32h7_adc_init_hal(ADC_HandleTypeDef *hadc,
+                               const stm32h7_adc_hal_init_params *params)
+{
+  /* Zero entire handle so stale State / ErrorCode / Lock never stick */
+  memset(hadc, 0, sizeof(*hadc));
+  hadc->Instance                   = params->instance;
+  hadc->Init.ClockPrescaler        = stm32h7_adc_ip_clock_prescaler(
+                                       params->is_adc3_v90);
+  hadc->Init.Resolution            = stm32h7_adc_ip_hal_resolution(
+                                       params->resolution_bits);
+  hadc->Init.ScanConvMode          = (params->channel_count > 1u)
+                                       ? ADC_SCAN_ENABLE
+                                       : ADC_SCAN_DISABLE;
+  hadc->Init.EOCSelection          = ADC_EOC_SINGLE_CONV;
+  hadc->Init.LowPowerAutoWait      = params->low_power_auto_wait
+                                       ? ENABLE
+                                       : DISABLE;
+  hadc->Init.ContinuousConvMode    = DISABLE;
+  hadc->Init.NbrOfConversion       = params->channel_count;
+  hadc->Init.DiscontinuousConvMode = DISABLE;
+  hadc->Init.NbrOfDiscConversion   = 1u;
+  hadc->Init.ExternalTrigConv      = params->ext_trig_conv;
+  hadc->Init.ExternalTrigConvEdge  = params->ext_trig_edge;
+  hadc->Init.Overrun               = params->overrun;
+  hadc->Init.LeftBitShift          = ADC_LEFTBITSHIFT_NONE;
+  hadc->Init.OversamplingMode      = DISABLE;
+  stm32h7_adc_ip_init_data_mgmt(&hadc->Init,
+                                params->is_adc3_v90,
+                                params->dma_mode);
+
+  return (HAL_ADC_Init(hadc) == HAL_OK) ? OS_RESULT_OK
+                                        : ADC_RES(OS_IO_ERROR);
+}
+
+os_result stm32h7_adc_calibrate_hw(ADC_HandleTypeDef *hadc,
+                                   bool is_adc3_v90,
+                                   bool both_modes,
+                                   uint32_t single_diff,
+                                   os_deadline deadline,
+                                   bool *calibrated_flag)
+{
+  uint32_t cal_mode = stm32h7_adc_ip_calib_mode(is_adc3_v90);
+  os_result rc;
+
+  if (calibrated_flag != NULL)
+    {
+      *calibrated_flag = false;
+    }
+
+  rc = stm32h7_adc_disable_hw(hadc->Instance, deadline);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  if (both_modes)
+    {
+      if (HAL_ADCEx_Calibration_Start(hadc, cal_mode,
+                                      ADC_SINGLE_ENDED) != HAL_OK ||
+          HAL_ADCEx_Calibration_Start(hadc, cal_mode,
+                                      ADC_DIFFERENTIAL_ENDED) != HAL_OK)
+        {
+          return ADC_RES(OS_IO_ERROR);
+        }
+    }
+  else if (HAL_ADCEx_Calibration_Start(hadc, cal_mode,
+                                       single_diff) != HAL_OK)
+    {
+      return ADC_RES(OS_IO_ERROR);
+    }
+
+  /* RM0433 / RM0468 LL_ADC_DELAY_CALIB_ENABLE_ADC_CYCLES: wait >= 4 ADC
+   * clock cycles after ADCAL clears before setting ADEN=1:
+   * delay_us = max(1u, ceil(4_000_000 / f_adc_hz)).
+   */
+  {
+    uint32_t f_adc_hz =
+        stm32h7_adc_ip_effective_clk_hz(stm32h7_adc_clock_hz());
+    uint32_t delay_us = 1u;
+
+    if (f_adc_hz > 0u)
+      {
+        uint64_t calc = (UINT64_C(4000000) + (uint64_t)f_adc_hz - UINT64_C(1)) /
+                        (uint64_t)f_adc_hz;
+        delay_us = (calc > UINT32_MAX) ? UINT32_MAX : (uint32_t)calc;
+        if (delay_us < 1u)
+          {
+            delay_us = 1u;
+          }
+      }
+
+    up_udelay(delay_us);
+  }
+
+  if (calibrated_flag != NULL)
+    {
+      *calibrated_flag = true;
+    }
+
+  return OS_RESULT_OK;
+}
 
 static uint32_t adc_hal_rank(uint32_t index)
 {
@@ -207,90 +484,6 @@ bool stm32h7_adc_hw_channels_valid(bool supports_internal,
   return true;
 }
 
-#endif /* CONFIG_STM32H7_ADC_CH || (CONFIG_STM32H7_ADC_STREAM && CONFIG_OS_DMA) */
-
-os_result stm32h7_adc_stop_conversion_hw(ADC_TypeDef *inst,
-                                         os_deadline deadline)
-{
-  uint64_t fallback_end = os_typed_now_ns() +
-                          (uint64_t)STM32H7_ADC_HW_POLL_US * UINT64_C(1000);
-
-  if (!LL_ADC_REG_IsConversionOngoing(inst))
-    {
-      return OS_RESULT_OK;
-    }
-
-  LL_ADC_REG_StopConversion(inst);
-  while (LL_ADC_REG_IsStopConversionOngoing(inst))
-    {
-      if (os_typed_deadline_expired(deadline) ||
-          os_typed_now_ns() >= fallback_end)
-        {
-          return ADC_RES(OS_TIMEOUT);
-        }
-    }
-
-  return OS_RESULT_OK;
-}
-
-os_result stm32h7_adc_disable_hw(ADC_TypeDef *inst, os_deadline deadline)
-{
-  uint64_t fallback_end = os_typed_now_ns() +
-                          (uint64_t)STM32H7_ADC_HW_POLL_US * UINT64_C(1000);
-  os_result rc;
-
-  rc = stm32h7_adc_stop_conversion_hw(inst, deadline);
-  if (rc.code != OS_OK)
-    {
-      return rc;
-    }
-
-  if (!LL_ADC_IsEnabled(inst))
-    {
-      return OS_RESULT_OK;
-    }
-
-  LL_ADC_Disable(inst);
-  while (LL_ADC_IsDisableOngoing(inst))
-    {
-      if (os_typed_deadline_expired(deadline) ||
-          os_typed_now_ns() >= fallback_end)
-        {
-          return ADC_RES(OS_TIMEOUT);
-        }
-    }
-
-  return OS_RESULT_OK;
-}
-
-#if defined(CONFIG_STM32H7_ADC_CH) || \
-    (defined(CONFIG_STM32H7_ADC_STREAM) && defined(CONFIG_OS_DMA))
-
-os_result stm32h7_adc_enable_hw(ADC_TypeDef *inst, os_deadline deadline)
-{
-  uint64_t fallback_end = os_typed_now_ns() +
-                          (uint64_t)STM32H7_ADC_HW_POLL_US * UINT64_C(1000);
-
-  if (LL_ADC_IsEnabled(inst))
-    {
-      return OS_RESULT_OK;
-    }
-
-  LL_ADC_ClearFlag_ADRDY(inst);
-  LL_ADC_Enable(inst);
-  while (!LL_ADC_IsActiveFlag_ADRDY(inst))
-    {
-      if (os_typed_deadline_expired(deadline) ||
-          os_typed_now_ns() >= fallback_end)
-        {
-          return ADC_RES(OS_TIMEOUT);
-        }
-    }
-
-  LL_ADC_ClearFlag_ADRDY(inst);
-  return OS_RESULT_OK;
-}
-
 os_result stm32h7_adc_config_channels_hw(ADC_HandleTypeDef *hadc,
                                          bool is_adc3_v90,
                                          bool supports_internal,
@@ -299,14 +492,16 @@ os_result stm32h7_adc_config_channels_hw(ADC_HandleTypeDef *hadc,
 {
   ADC_ChannelConfTypeDef s_cfg;
   uint32_t prev_internal = 0u;
+  uint32_t stab_us = 0u;
   uint32_t i;
-  bool any_internal = false;
 
   if (supports_internal)
     {
       prev_internal =
           LL_ADC_GetCommonPathInternalCh(__LL_ADC_COMMON_INSTANCE(hadc->Instance));
     }
+
+  stm32h7_adc_ip_clear_pcsel(hadc->Instance, is_adc3_v90);
 
   for (i = 0u; i < count; i++)
     {
@@ -324,20 +519,24 @@ os_result stm32h7_adc_config_channels_hw(ADC_HandleTypeDef *hadc,
           return ADC_RES(OS_IO_ERROR);
         }
 
-      if (channels[i].internal_kind != OS_ADC_INTERNAL_NONE)
+      if (channels[i].internal_kind == OS_ADC_INTERNAL_TEMP_SENSOR)
         {
-          any_internal = true;
+          stab_us = (uint32_t)LL_ADC_DELAY_TEMPSENSOR_STAB_US;
+        }
+      else if (channels[i].internal_kind != OS_ADC_INTERNAL_NONE &&
+               stab_us < (uint32_t)LL_ADC_DELAY_VREFINT_STAB_US)
+        {
+          stab_us = (uint32_t)LL_ADC_DELAY_VREFINT_STAB_US;
         }
     }
 
-  if (supports_internal && any_internal)
+  if (supports_internal && stab_us > 0u)
     {
       uint32_t new_internal =
           LL_ADC_GetCommonPathInternalCh(__LL_ADC_COMMON_INSTANCE(hadc->Instance));
       if (new_internal != prev_internal)
         {
-          /* Wait t_START for newly enabled VREFINT / TempSensor / VBAT bridge */
-          up_udelay(15u);
+          up_udelay(stab_us);
         }
     }
 
@@ -379,6 +578,34 @@ static stm32h7_adc_irq_bus g_adc3_irq_bus =
   .irqn     = ADC3_IRQn
 };
 
+static bool adc_irq_bus_for_instance(uint32_t instance_number,
+                                     stm32h7_adc_irq_bus **out_bus,
+                                     uint32_t *out_slot)
+{
+  if (instance_number == 1u)
+    {
+      *out_bus = &g_adc12_irq_bus;
+      *out_slot = 0u;
+      return true;
+    }
+
+  if (instance_number == 2u)
+    {
+      *out_bus = &g_adc12_irq_bus;
+      *out_slot = 1u;
+      return true;
+    }
+
+  if (instance_number == 3u)
+    {
+      *out_bus = &g_adc3_irq_bus;
+      *out_slot = 0u;
+      return true;
+    }
+
+  return false;
+}
+
 static void dispatch_irq_bus(stm32h7_adc_irq_bus *bus)
 {
   stm32h7_adc_irq_target *t0;
@@ -399,9 +626,6 @@ static void dispatch_irq_bus(stm32h7_adc_irq_bus *bus)
     {
       t1->on_adc_irq(t1);
     }
-
-  /* ARM AN321 §4.2: drain posted ADC ISR flag clears before IRQ exit. */
-  __DSB();
 }
 
 static void on_adc12_shared_irq(os_irq_listener *listener)
@@ -421,33 +645,19 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
                                    uint8_t priority,
                                    stm32h7_adc_irq_target *target)
 {
-  stm32h7_adc_irq_bus *bus;
-  uint32_t slot_idx;
+  stm32h7_adc_irq_bus *bus = NULL;
+  uint32_t slot_idx = 0u;
+  IRQn_Type expected_irqn;
   struct stm32h7_irq_config irq_cfg;
   irqstate_t flags;
   os_result rc;
 
-  if (target == NULL)
-    {
-      return ADC_RES(OS_INVALID_ARGUMENT);
-    }
-
-  if (instance_number == 1u)
-    {
-      bus = &g_adc12_irq_bus;
-      slot_idx = 0u;
-    }
-  else if (instance_number == 2u)
-    {
-      bus = &g_adc12_irq_bus;
-      slot_idx = 1u;
-    }
-  else if (instance_number == 3u)
-    {
-      bus = &g_adc3_irq_bus;
-      slot_idx = 0u;
-    }
-  else
+  if (target == NULL ||
+      !adc_irq_bus_for_instance(instance_number, &bus, &slot_idx) ||
+      !stm32h7_adc_expected_irqn(instance_number, &expected_irqn) ||
+      irqn != expected_irqn ||
+      priority < STM32H7_IRQ_MIN_PRIORITY ||
+      priority > STM32H7_IRQ_MAX_PRIORITY)
     {
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
@@ -455,6 +665,12 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
   if (adc_lock_mutex(&bus->reg_lock) < 0)
     {
       return ADC_RES(OS_CANCELLED);
+    }
+
+  if (bus->attached && (bus->irqn != irqn || bus->priority != priority))
+    {
+      nxmutex_unlock(&bus->reg_lock);
+      return ADC_RES(OS_CONFIG_CONFLICT);
     }
 
   flags = spin_lock_irqsave(&bus->lock);
@@ -482,22 +698,14 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
                               &bus->listener);
       if (rc.code != OS_OK)
         {
-          flags = spin_lock_irqsave(&bus->lock);
-          bus->targets[slot_idx] = NULL;
-          spin_unlock_irqrestore(&bus->lock, flags);
-          nxmutex_unlock(&bus->reg_lock);
-          return rc;
+          goto err_clear_slot;
         }
 
       rc = stm32h7_irq.enable(&stm32h7_irq, (const uint8_t *)&irq_cfg);
       if (rc.code != OS_OK)
         {
           stm32h7_irq_detach(irqn);
-          flags = spin_lock_irqsave(&bus->lock);
-          bus->targets[slot_idx] = NULL;
-          spin_unlock_irqrestore(&bus->lock, flags);
-          nxmutex_unlock(&bus->reg_lock);
-          return rc;
+          goto err_clear_slot;
         }
 
       bus->irqn = irqn;
@@ -508,37 +716,25 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
   bus->refcount++;
   nxmutex_unlock(&bus->reg_lock);
   return OS_RESULT_OK;
+
+err_clear_slot:
+  flags = spin_lock_irqsave(&bus->lock);
+  bus->targets[slot_idx] = NULL;
+  spin_unlock_irqrestore(&bus->lock, flags);
+  nxmutex_unlock(&bus->reg_lock);
+  return rc;
 }
 
 void stm32h7_adc_irq_unregister(uint32_t instance_number,
                                 stm32h7_adc_irq_target *target)
 {
-  stm32h7_adc_irq_bus *bus;
-  uint32_t slot_idx;
+  stm32h7_adc_irq_bus *bus = NULL;
+  uint32_t slot_idx = 0u;
   irqstate_t flags;
   bool removed = false;
 
-  if (target == NULL)
-    {
-      return;
-    }
-
-  if (instance_number == 1u)
-    {
-      bus = &g_adc12_irq_bus;
-      slot_idx = 0u;
-    }
-  else if (instance_number == 2u)
-    {
-      bus = &g_adc12_irq_bus;
-      slot_idx = 1u;
-    }
-  else if (instance_number == 3u)
-    {
-      bus = &g_adc3_irq_bus;
-      slot_idx = 0u;
-    }
-  else
+  if (target == NULL ||
+      !adc_irq_bus_for_instance(instance_number, &bus, &slot_idx))
     {
       return;
     }
@@ -589,7 +785,11 @@ typedef struct stm32h7_adc_ctrl
 #ifdef CONFIG_OS_DMA
   os_dma_token                            dma_tok;
   stm32h7_dma_listener                    dma_listener;
+  uint16_t                               *dma_scratch_cpu;
+  uintptr_t                               dma_scratch_dma;
   uint8_t                                 dma_master_id;
+  bool                                    dma_scratch_heap;
+  bool                                    dma_active;
   OS_CACHE_ALIGNED(STM32H7_DCACHE_LINE_BYTES)
   uint16_t                                dma_scratch[STM32H7_ADC_MAX_GROUP];
 #endif
@@ -605,22 +805,24 @@ typedef struct stm32h7_adc_ctrl
   bool                                    dma_valid;
   bool                                    xfer_done;
   bool                                    xfer_error;
+  bool                                    hw_faulted;
   bool                                    in_use;
 } stm32h7_adc_ctrl;
 
 struct stm32h7_adc_ch_hw
 {
   os_adc_backend                             backend;
-  const os_device_desc                      *dev;
   const struct stm32h7_adc_ch_driver_config *cfg;
   const os_adc_family_config_t              *fam_cfg;
   stm32h7_adc_ctrl                          *ctrl;
-  os_adc_dev                                *family_dev;
-  volatile bool                              abort_requested;
   bool                                       is_open;
-  bool                                       in_use;
 };
 
+#ifdef CONFIG_OS_DMA
+_Static_assert(sizeof(((stm32h7_adc_ctrl *)0)->dma_scratch) ==
+               STM32H7_DCACHE_LINE_BYTES,
+               "ADC DMA scratch must equal one DCache line");
+#endif
 _Static_assert(sizeof(stm32h7_adc_ctrl) <= sizeof(stm32h7_adc_priv_storage),
                "stm32h7_adc_priv_storage too small");
 _Static_assert(_Alignof(stm32h7_adc_ctrl) <= _Alignof(stm32h7_adc_priv_storage),
@@ -643,7 +845,7 @@ static stm32h7_adc_ctrl *adc_ctrl_find_by_device(const os_device_desc *dev)
       return NULL;
     }
 
-  ctrl = (stm32h7_adc_ctrl *)dev->drv_priv;
+  ctrl = (stm32h7_adc_ctrl *)(uintptr_t)dev->drv_priv;
   if (!ctrl->in_use || ctrl->dev != dev)
     {
       return NULL;
@@ -663,19 +865,20 @@ static void on_ctrl_adc_irq(stm32h7_adc_irq_target *self)
   stm32h7_adc_ctrl *ctrl =
       OS_CONTAINER_OF(self, stm32h7_adc_ctrl, irq_target);
   ADC_TypeDef *inst = ctrl->cfg->instance;
-  uint32_t isr = inst->ISR;
-  uint32_t ier = inst->IER;
-  uint32_t active = isr & ier;
+  bool ovr_active = (LL_ADC_IsActiveFlag_OVR(inst) != 0u) &&
+                    (LL_ADC_IsEnabledIT_OVR(inst) != 0u);
+  bool eoc_active = (LL_ADC_IsActiveFlag_EOC(inst) != 0u) &&
+                    (LL_ADC_IsEnabledIT_EOC(inst) != 0u);
   bool wake = false;
   irqstate_t flags;
 
-  if (active == 0u)
+  if (!ovr_active && !eoc_active)
     {
       return;
     }
 
   flags = spin_lock_irqsave(&ctrl->isr_lock);
-  if ((active & ADC_ISR_OVR) != 0u)
+  if (ovr_active)
     {
       LL_ADC_ClearFlag_OVR(inst);
       LL_ADC_DisableIT_EOC(inst);
@@ -684,7 +887,7 @@ static void on_ctrl_adc_irq(stm32h7_adc_irq_target *self)
       ctrl->xfer_done = true;
       wake = true;
     }
-  else if ((active & ADC_ISR_EOC) != 0u)
+  else
     {
       uint16_t sample = (uint16_t)LL_ADC_REG_ReadConversionData32(inst);
       if (ctrl->irq_rx_idx < ctrl->irq_rx_count &&
@@ -696,6 +899,11 @@ static void on_ctrl_adc_irq(stm32h7_adc_irq_target *self)
 
       if (ctrl->irq_rx_idx >= ctrl->irq_rx_count)
         {
+          if (LL_ADC_IsActiveFlag_OVR(inst) != 0u)
+            {
+              LL_ADC_ClearFlag_OVR(inst);
+              ctrl->xfer_error = true;
+            }
           LL_ADC_ClearFlag_EOS(inst);
           LL_ADC_DisableIT_EOC(inst);
           LL_ADC_DisableIT_OVR(inst);
@@ -720,14 +928,21 @@ static void on_ctrl_dma_event(stm32h7_dma_listener *self, uint32_t events)
   bool wake = false;
 
   flags = spin_lock_irqsave(&ctrl->isr_lock);
+  if (stm32h7_dma_is_event_stale(&ctrl->dma_tok) || !ctrl->dma_active)
+    {
+      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+      return;
+    }
   if ((events & STM32H7_DMA_EV_ERROR) != 0u)
     {
+      ctrl->dma_active = false;
       ctrl->xfer_error = true;
       ctrl->xfer_done = true;
       wake = true;
     }
   else if ((events & STM32H7_DMA_EV_TC) != 0u)
     {
+      ctrl->dma_active = false;
       ctrl->xfer_done = true;
       wake = true;
     }
@@ -743,80 +958,118 @@ static void on_ctrl_dma_event(stm32h7_dma_listener *self, uint32_t events)
 
 #ifdef CONFIG_STM32H7_ADC_CH
 
+#ifdef CONFIG_OS_DMA
+static void adc_ctrl_free_dma_scratch_locked(stm32h7_adc_ctrl *ctrl)
+{
+  if (ctrl->dma_scratch_heap && ctrl->dma_scratch_cpu != NULL)
+    {
+      (void)os_dma_free((uint8_t *)ctrl->dma_scratch_cpu);
+    }
+
+  ctrl->dma_scratch_cpu = NULL;
+  ctrl->dma_scratch_dma = 0u;
+  ctrl->dma_scratch_heap = false;
+}
+
+/* Resolve persistent cache-line-aligned DMA scratch once per 0->1 open.
+ * Unreachable domains (e.g. ADC3 BDMA on AXI/DTCM priv) allocate one persistent
+ * 32 B scratch block in D3_SRAM4 here and release it on 1->0 close (zero
+ * per-sample heap allocation on the I/O hot path).
+ */
+static os_result adc_ctrl_alloc_dma_scratch_locked(stm32h7_adc_ctrl *ctrl)
+{
+  size_t line_bytes = stm32h7_adc_cache_line_bytes();
+  uintptr_t dma_addr = 0u;
+  os_result rc;
+
+  if (line_bytes == sizeof(ctrl->dma_scratch) &&
+      (((uintptr_t)ctrl->dma_scratch) % line_bytes) == 0u &&
+      os_dma_resolve_range(ctrl->dma_master_id,
+                           (uintptr_t)ctrl->dma_scratch,
+                           line_bytes,
+                           OS_MEMORY_ACCESS_WRITE,
+                           &dma_addr).code == OS_OK)
+    {
+      ctrl->dma_scratch_cpu = ctrl->dma_scratch;
+      ctrl->dma_scratch_dma = dma_addr;
+      ctrl->dma_scratch_heap = false;
+    }
+  else
+    {
+      uint8_t *alloc_cpu = NULL;
+
+      rc = os_dma_alloc(ctrl->dma_master_id,
+                        OS_DMA_ALLOC_FAST,
+                        line_bytes,
+                        line_bytes,
+                        &alloc_cpu,
+                        &dma_addr);
+      if (rc.code != OS_OK)
+        {
+          return rc;
+        }
+
+      ctrl->dma_scratch_cpu = (uint16_t *)(uintptr_t)alloc_cpu;
+      ctrl->dma_scratch_dma = dma_addr;
+      ctrl->dma_scratch_heap = true;
+    }
+
+  rc = os_dma_sync_range((uintptr_t)ctrl->dma_scratch_cpu,
+                         line_bytes,
+                         OS_DMA_SYNC_CLEAN_INVALIDATE);
+  if (rc.code != OS_OK)
+    {
+      adc_ctrl_free_dma_scratch_locked(ctrl);
+      return rc;
+    }
+
+  return OS_RESULT_OK;
+}
+#endif
+
 static os_result adc_ctrl_init_hal_locked(stm32h7_adc_ctrl *ctrl,
                                           uint32_t channel_count)
 {
   const struct stm32h7_adc_driver_config *cfg = ctrl->cfg;
-  bool use_dma = (cfg->transport_mode == OS_TRANSPORT_DMA);
+  stm32h7_adc_hal_init_params params;
+  os_result rc;
 
-  /* Zero entire handle so stale State / ErrorCode / Lock never stick */
-  memset(&ctrl->hadc, 0, sizeof(ctrl->hadc));
-  ctrl->hadc.Instance                   = cfg->instance;
-  ctrl->hadc.Init.ClockPrescaler        = ADC_CLOCK_ASYNC_DIV2;
-  ctrl->hadc.Init.Resolution            = stm32h7_adc_ip_hal_resolution(cfg->resolution_bits);
-  ctrl->hadc.Init.ScanConvMode          = (channel_count > 1u)
-                                            ? ADC_SCAN_ENABLE
-                                            : ADC_SCAN_DISABLE;
-  ctrl->hadc.Init.EOCSelection          = ADC_EOC_SINGLE_CONV;
-  ctrl->hadc.Init.LowPowerAutoWait      = DISABLE;
-  ctrl->hadc.Init.ContinuousConvMode    = DISABLE;
-  ctrl->hadc.Init.NbrOfConversion       = channel_count;
-  ctrl->hadc.Init.DiscontinuousConvMode = DISABLE;
-  ctrl->hadc.Init.NbrOfDiscConversion   = 1u;
-  ctrl->hadc.Init.ExternalTrigConv      = ADC_SOFTWARE_START;
-  ctrl->hadc.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
-  ctrl->hadc.Init.Overrun               = ADC_OVR_DATA_OVERWRITTEN;
-  ctrl->hadc.Init.LeftBitShift          = ADC_LEFTBITSHIFT_NONE;
-  ctrl->hadc.Init.OversamplingMode      = DISABLE;
-  stm32h7_adc_ip_init_data_mgmt(&ctrl->hadc.Init,
-                                cfg->is_adc3_v90,
-                                use_dma ? STM32H7_ADC_IP_DMA_ONESHOT
-                                        : STM32H7_ADC_IP_DMA_NONE);
+  params.instance            = cfg->instance;
+  params.channel_count       = channel_count;
+  params.ext_trig_conv       = ADC_SOFTWARE_START;
+  params.ext_trig_edge       = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  params.overrun             = ADC_OVR_DATA_OVERWRITTEN;
+  params.dma_mode            = (cfg->transport_mode == OS_TRANSPORT_DMA)
+                                 ? STM32H7_ADC_IP_DMA_ONESHOT
+                                 : STM32H7_ADC_IP_DMA_NONE;
+  params.resolution_bits     = cfg->resolution_bits;
+  params.is_adc3_v90         = cfg->is_adc3_v90;
+  params.low_power_auto_wait = (cfg->transport_mode == OS_TRANSPORT_POLL);
 
-  if (HAL_ADC_Init(&ctrl->hadc) != HAL_OK)
+  rc = stm32h7_adc_init_hal(&ctrl->hadc, &params);
+  if (rc.code == OS_OK)
     {
-      return ADC_RES(OS_IO_ERROR);
+      ctrl->configured_count = channel_count;
     }
 
-  ctrl->configured_count = channel_count;
-  return OS_RESULT_OK;
+  return rc;
 }
 
 static os_result adc_ctrl_calibrate_locked(stm32h7_adc_ctrl *ctrl,
                                            os_deadline deadline)
 {
-  uint32_t cal_mode = stm32h7_adc_ip_calib_mode(ctrl->cfg->is_adc3_v90);
-  os_result rc;
-
-  rc = stm32h7_adc_disable_hw(ctrl->cfg->instance, deadline);
-  if (rc.code != OS_OK)
+  os_result rc = stm32h7_adc_calibrate_hw(&ctrl->hadc,
+                                          ctrl->cfg->is_adc3_v90,
+                                          true,
+                                          ADC_SINGLE_ENDED,
+                                          deadline,
+                                          &ctrl->calibrated);
+  if (rc.code == OS_OK)
     {
-      return rc;
+      ctrl->last_configured_ch = NULL;
     }
 
-  if (HAL_ADCEx_Calibration_Start(&ctrl->hadc,
-                                  cal_mode,
-                                  ADC_SINGLE_ENDED) != HAL_OK)
-    {
-      return ADC_RES(OS_IO_ERROR);
-    }
-
-  if (HAL_ADCEx_Calibration_Start(&ctrl->hadc,
-                                  cal_mode,
-                                  ADC_DIFFERENTIAL_ENDED) != HAL_OK)
-    {
-      return ADC_RES(OS_IO_ERROR);
-    }
-
-  /* RM0468 §26.4.8 / LL_ADC_DELAY_CALIB_ENABLE_ADC_CYCLES: wait >= 4 ADC
-   * clock cycles after ADCAL clears before setting ADEN=1 (1 us satisfies
-   * f_ADC down to 4 MHz; at 25 MHz 4 cycles is 160 ns).
-   */
-  up_udelay(1u);
-
-  ctrl->calibrated = true;
-  ctrl->last_configured_ch = NULL;
-  return OS_RESULT_OK;
+  return rc;
 }
 
 static os_result adc_ctrl_open_ref_locked(stm32h7_adc_ctrl *ctrl)
@@ -839,16 +1092,25 @@ static os_result adc_ctrl_open_ref_locked(stm32h7_adc_ctrl *ctrl)
       rc = adc_ctrl_init_hal_locked(ctrl, 1u);
       if (rc.code != OS_OK)
         {
-          os_device_clock_disable(ctrl->dev);
-          return rc;
+          goto err_clk;
         }
 
       rc = adc_ctrl_calibrate_locked(ctrl, OS_DEADLINE_MS(50));
       if (rc.code != OS_OK)
         {
-          os_device_clock_disable(ctrl->dev);
-          return rc;
+          goto err_deinit;
         }
+
+#ifdef CONFIG_OS_DMA
+      if (ctrl->cfg->transport_mode == OS_TRANSPORT_DMA && ctrl->dma_valid)
+        {
+          rc = adc_ctrl_alloc_dma_scratch_locked(ctrl);
+          if (rc.code != OS_OK)
+            {
+              goto err_deinit;
+            }
+        }
+#endif
 
       if (ctrl->cfg->transport_mode == OS_TRANSPORT_IRQ)
         {
@@ -858,8 +1120,7 @@ static os_result adc_ctrl_open_ref_locked(stm32h7_adc_ctrl *ctrl)
                                         &ctrl->irq_target);
           if (rc.code != OS_OK)
             {
-              os_device_clock_disable(ctrl->dev);
-              return rc;
+              goto err_scratch;
             }
           ctrl->irq_registered = true;
         }
@@ -867,42 +1128,94 @@ static os_result adc_ctrl_open_ref_locked(stm32h7_adc_ctrl *ctrl)
 
   ctrl->open_refcount++;
   return OS_RESULT_OK;
+
+err_scratch:
+#ifdef CONFIG_OS_DMA
+  adc_ctrl_free_dma_scratch_locked(ctrl);
+#endif
+err_deinit:
+  (void)HAL_ADC_DeInit(&ctrl->hadc);
+  ctrl->calibrated = false;
+err_clk:
+  os_device_clock_disable(ctrl->dev);
+  return rc;
 }
 
-static void adc_ctrl_close_ref_locked(stm32h7_adc_ctrl *ctrl,
-                                      os_deadline deadline)
+#ifdef CONFIG_OS_DMA
+static os_result adc_ctrl_check_dma_quiesced(stm32h7_adc_ctrl *ctrl)
 {
-  if (ctrl->open_refcount == 0u)
+  os_status_code dma_code = stm32h7_dma_pair_status(&ctrl->dma_tok, NULL);
+
+  if (dma_code != OS_OK)
     {
-      return;
+      if (dma_code == OS_IO_ERROR)
+        {
+          ctrl->hw_faulted = true;
+        }
+      return ADC_RES(dma_code);
     }
 
-  ctrl->open_refcount--;
+  return OS_RESULT_OK;
+}
+#endif
+
+static os_result adc_ctrl_close_ref_locked(stm32h7_adc_ctrl *ctrl,
+                                           os_deadline deadline)
+{
+  ADC_TypeDef *inst;
+
   if (ctrl->open_refcount == 0u)
     {
-      ADC_TypeDef *inst = ctrl->cfg->instance;
-
-      LL_ADC_DisableIT_EOC(inst);
-      LL_ADC_DisableIT_EOS(inst);
-      LL_ADC_DisableIT_OVR(inst);
-      (void)stm32h7_adc_disable_hw(inst, deadline);
-
-      if (ctrl->cfg->instance_number == 3u)
-        {
-          LL_ADC_SetCommonPathInternalCh(__LL_ADC_COMMON_INSTANCE(inst),
-                                         LL_ADC_PATH_INTERNAL_NONE);
-        }
-
-      if (ctrl->irq_registered)
-        {
-          stm32h7_adc_irq_unregister(ctrl->cfg->instance_number,
-                                     &ctrl->irq_target);
-          ctrl->irq_registered = false;
-        }
-
-      ctrl->last_configured_ch = NULL;
-      os_device_clock_disable(ctrl->dev);
+      return OS_RESULT_OK;
     }
+
+  if (ctrl->open_refcount > 1u)
+    {
+      ctrl->open_refcount--;
+      return OS_RESULT_OK;
+    }
+
+  inst = ctrl->cfg->instance;
+  LL_ADC_DisableIT_EOC(inst);
+  LL_ADC_DisableIT_EOS(inst);
+  LL_ADC_DisableIT_OVR(inst);
+  (void)stm32h7_adc_disable_hw(inst, deadline);
+
+  if (ctrl->cfg->instance_number == 3u)
+    {
+      LL_ADC_SetCommonPathInternalCh(__LL_ADC_COMMON_INSTANCE(inst),
+                                     LL_ADC_PATH_INTERNAL_NONE);
+    }
+
+  if (ctrl->irq_registered)
+    {
+      stm32h7_adc_irq_unregister(ctrl->cfg->instance_number, &ctrl->irq_target);
+      ctrl->irq_registered = false;
+    }
+
+#ifdef CONFIG_OS_DMA
+  if (ctrl->dma_valid)
+    {
+      os_result dma_rc;
+
+      (void)stm32h7_dma_stop_sync(&ctrl->dma_tok, 0u);
+      dma_rc = adc_ctrl_check_dma_quiesced(ctrl);
+      if (dma_rc.code != OS_OK)
+        {
+          return dma_rc;
+        }
+    }
+#endif
+
+  (void)HAL_ADC_DeInit(&ctrl->hadc);
+  ctrl->calibrated = false;
+  ctrl->last_configured_ch = NULL;
+#ifdef CONFIG_OS_DMA
+  adc_ctrl_free_dma_scratch_locked(ctrl);
+#endif
+  os_device_clock_disable(ctrl->dev);
+  ctrl->open_refcount = 0u;
+  return OS_RESULT_OK;
 }
 
 #endif /* CONFIG_STM32H7_ADC_CH */
@@ -913,9 +1226,10 @@ static os_result stm32h7_adc_driver_probe(
     const os_device_desc *dev,
     const struct stm32h7_adc_driver_config *cfg)
 {
-  ADC_TypeDef *expected_inst;
+  stm32h7_adc_base_cfg base_cfg;
   stm32h7_adc_ctrl *slot;
-  uint32_t ker_hz;
+  uint8_t dma_master_id = 0u;
+  os_result rc;
 
   if (dev == NULL || cfg == NULL || cfg->instance == NULL)
     {
@@ -927,93 +1241,66 @@ static os_result stm32h7_adc_driver_probe(
       return ADC_RES(OS_UNAVAILABLE);
     }
 
-  expected_inst = stm32h7_adc_instance_for_number(cfg->instance_number);
-  if (expected_inst == NULL || cfg->instance != expected_inst)
-    {
-      return ADC_RES(OS_INVALID_ARGUMENT);
-    }
-
-  if (cfg->is_adc3_v90 != stm32h7_adc_ip_expect_v90(cfg->instance_number))
-    {
-      return ADC_RES(OS_INVALID_ARGUMENT);
-    }
-
-  if (!stm32h7_adc_ip_resolution_valid(cfg->is_adc3_v90, cfg->resolution_bits) ||
-      cfg->vref_uv < STM32H7_ADC_MIN_VREF_UV ||
+  if (cfg->vref_uv < STM32H7_ADC_MIN_VREF_UV ||
       cfg->vref_uv > STM32H7_ADC_MAX_VREF_UV ||
-      cfg->irq_priority < 8u || cfg->irq_priority > 15u)
+      (cfg->transport_mode != OS_TRANSPORT_POLL &&
+       cfg->transport_mode != OS_TRANSPORT_IRQ &&
+       cfg->transport_mode != OS_TRANSPORT_DMA))
     {
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
 
-  if (cfg->transport_mode != OS_TRANSPORT_POLL &&
-      cfg->transport_mode != OS_TRANSPORT_IRQ &&
-      cfg->transport_mode != OS_TRANSPORT_DMA)
+  base_cfg.instance        = cfg->instance;
+  base_cfg.instance_number = cfg->instance_number;
+  base_cfg.irqn            = cfg->irqn;
+  base_cfg.irq_priority    = cfg->irq_priority;
+  base_cfg.resolution_bits = cfg->resolution_bits;
+  base_cfg.is_adc3_v90     = cfg->is_adc3_v90;
+  base_cfg.require_dma     = (cfg->transport_mode == OS_TRANSPORT_DMA);
+
+  rc = stm32h7_adc_validate_base_cfg(dev, &base_cfg, &dma_master_id);
+  if (rc.code != OS_OK)
     {
-      return ADC_RES(OS_INVALID_ARGUMENT);
+      return rc;
     }
 
+  slot = (stm32h7_adc_ctrl *)(uintptr_t)dev->drv_priv;
+  memset(slot, 0, sizeof(*slot));
+
+#ifdef CONFIG_OS_DMA
   if (cfg->transport_mode == OS_TRANSPORT_DMA)
     {
-#ifndef CONFIG_OS_DMA
-      return ADC_RES(OS_UNSUPPORTED);
+      /* Retain boot.c Stage 10..60 DMA reservation (released at boot.c:1174
+       * on os_platform_reset) so untrusted DTB stream collisions fail probe.
+       */
+      rc = os_device_dma_token(dev, 0u, &slot->dma_tok);
+      if (rc.code != OS_OK)
+        {
+          return rc;
+        }
+      slot->dma_master_id = dma_master_id;
+      slot->dma_listener.on_dma_event = on_ctrl_dma_event;
+      slot->dma_valid = true;
+    }
+#else
+  (void)dma_master_id;
 #endif
-    }
 
-  ker_hz = stm32h7_adc_clock_hz();
-  if (ker_hz == 0u || ker_hz > STM32H7_ADC_MAX_KER_HZ)
-    {
-      return ADC_RES(OS_UNAVAILABLE);
-    }
-
-  slot = (stm32h7_adc_ctrl *)dev->drv_priv;
-  memset(slot, 0, sizeof(*slot));
   slot->in_use                = true;
   slot->dev                   = dev;
   slot->cfg                   = cfg;
   slot->hadc.Instance         = cfg->instance;
-  slot->isr_lock              = SP_UNLOCKED;
+  spin_lock_init(&slot->isr_lock);
   slot->irq_target.on_adc_irq = on_ctrl_adc_irq;
   nxmutex_init(&slot->bus_lock);
   nxsem_init(&slot->done_sem, 0, 0);
   (void)nxsem_set_protocol(&slot->done_sem, SEM_PRIO_NONE);
 
-#ifdef CONFIG_OS_DMA
-  if (cfg->transport_mode == OS_TRANSPORT_DMA)
-    {
-      const stm32h7_dma_route_hw_config *dma_cfg =
-          stm32h7_find_dma_config(dev, 0u);
-      os_result rc;
-
-      if (dma_cfg == NULL ||
-          !stm32h7_adc_ip_dma_master_valid(cfg->instance_number,
-                                           (uint8_t)dma_cfg->master_id))
-        {
-          nxmutex_destroy(&slot->bus_lock);
-          nxsem_destroy(&slot->done_sem);
-          slot->in_use = false;
-          return ADC_RES(OS_CONFIG_CONFLICT);
-        }
-
-      rc = os_device_dma_token(dev, 0u, &slot->dma_tok);
-      if (rc.code != OS_OK)
-        {
-          nxmutex_destroy(&slot->bus_lock);
-          nxsem_destroy(&slot->done_sem);
-          slot->in_use = false;
-          return rc;
-        }
-      slot->dma_master_id = (uint8_t)dma_cfg->master_id;
-      slot->dma_listener.on_dma_event = on_ctrl_dma_event;
-      slot->dma_valid = true;
-    }
-#endif
-
-  /* boot.c enabled RCC clock before probe; ensure ADC is disabled and park
-   * clock until open_refcount transitions 0 -> 1.
+  /* Silence ADC while boot.c holds the parent OS_FAMILY_NONE RCC clock ref
+   * (balanced 1:1 by boot.c:1177 on os_platform_reset; analog ADVREGEN stays
+   * powered down via HAL_ADC_DeInit on 1->0 close).
    */
   (void)stm32h7_adc_disable_hw(cfg->instance, OS_DEADLINE_MS(10));
-  os_device_clock_disable(dev);
   return OS_RESULT_OK;
 }
 
@@ -1041,20 +1328,377 @@ static int32_t adc_convert_signed_raw(uint32_t hw_code,
   return (int32_t)hw_code - mid;
 }
 
+static bool adc_ch_is_cancelled(const stm32h7_adc_ch_hw *ch)
+{
+  return os_adc_backend_is_cancelled(&ch->backend);
+}
+
+/* Loop until transfer completes, caller aborts, or wait expires/fails so a
+ * delayed nxsem_post() from a prior adc_ch_signal_abort() never terminates a
+ * new I/O.
+ */
+static os_result adc_wait_xfer_done(stm32h7_adc_ctrl *ctrl,
+                                    stm32h7_adc_ch_hw *ch,
+                                    os_deadline deadline,
+                                    bool disable_adc_it,
+                                    bool *out_aborted,
+                                    bool *out_done,
+                                    bool *out_err)
+{
+  ADC_TypeDef *inst = ctrl->cfg->instance;
+  os_result rc;
+  bool aborted;
+  bool done;
+  bool err;
+
+  for (;;)
+    {
+      irqstate_t flags;
+
+      rc = os_typed_sem_wait_deadline(&ctrl->done_sem, deadline, OS_DOMAIN_ADC);
+
+      flags = spin_lock_irqsave(&ctrl->isr_lock);
+      aborted = os_adc_backend_is_cancelled(&ch->backend);
+      done = ctrl->xfer_done;
+      err = ctrl->xfer_error;
+      if (done || aborted || rc.code != OS_OK)
+        {
+          if (disable_adc_it)
+            {
+              LL_ADC_DisableIT_EOC(inst);
+              LL_ADC_DisableIT_OVR(inst);
+            }
+#ifdef CONFIG_OS_DMA
+          ctrl->dma_active = false;
+#endif
+          __atomic_store_n(&ctrl->active_ch, NULL, __ATOMIC_RELEASE);
+          spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+          break;
+        }
+      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+    }
+
+  *out_aborted = aborted;
+  *out_done = done;
+  *out_err = err;
+  return rc;
+}
+
+static os_result adc_ch_select_hw_locked(stm32h7_adc_ctrl *ctrl,
+                                         const stm32h7_adc_ch_hw *ch,
+                                         uint32_t count,
+                                         os_deadline deadline)
+{
+  ADC_TypeDef *inst = ctrl->cfg->instance;
+  os_result rc;
+
+  if (ctrl->last_configured_ch == ch && LL_ADC_IsEnabled(inst))
+    {
+      return OS_RESULT_OK;
+    }
+
+  rc = stm32h7_adc_disable_hw(inst, deadline);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  if (ctrl->configured_count != count)
+    {
+      LL_ADC_REG_SetSequencerLength(inst, stm32h7_adc_ip_seq_length(count));
+      ctrl->hadc.Init.NbrOfConversion = count;
+      ctrl->hadc.Init.ScanConvMode = (count > 1u) ? ADC_SCAN_ENABLE
+                                                  : ADC_SCAN_DISABLE;
+      ctrl->configured_count = count;
+    }
+
+  rc = stm32h7_adc_config_channels_hw(&ctrl->hadc,
+                                      ctrl->cfg->is_adc3_v90,
+                                      ctrl->cfg->instance_number == 3u,
+                                      ch->cfg->channels,
+                                      count);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  rc = stm32h7_adc_enable_hw(inst, deadline);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  ctrl->last_configured_ch = ch;
+  return OS_RESULT_OK;
+}
+
+static os_result adc_ch_sample_poll_locked(stm32h7_adc_ctrl *ctrl,
+                                           stm32h7_adc_ch_hw *ch,
+                                           int32_t *out_raw,
+                                           uint32_t count,
+                                           os_deadline deadline)
+{
+  ADC_TypeDef *inst = ctrl->cfg->instance;
+  bool is_diff = ch->cfg->channels[0].differential;
+  uint8_t res_bits = ctrl->cfg->resolution_bits;
+  uint32_t i;
+
+  LL_ADC_ClearFlag_EOC(inst);
+  LL_ADC_ClearFlag_EOS(inst);
+  LL_ADC_ClearFlag_OVR(inst);
+  LL_ADC_REG_StartConversion(inst);
+
+  for (i = 0u; i < count; i++)
+    {
+      while (!LL_ADC_IsActiveFlag_EOC(inst))
+        {
+          if (LL_ADC_IsActiveFlag_OVR(inst))
+            {
+              LL_ADC_ClearFlag_OVR(inst);
+              (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
+              return ADC_RES(OS_IO_ERROR);
+            }
+
+          if (adc_ch_is_cancelled(ch))
+            {
+              (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
+              return ADC_RES(OS_CANCELLED);
+            }
+
+          if (os_typed_deadline_expired(deadline))
+            {
+              (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
+              return ADC_RES(OS_TIMEOUT);
+            }
+        }
+
+      if (LL_ADC_IsActiveFlag_OVR(inst))
+        {
+          LL_ADC_ClearFlag_OVR(inst);
+          (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
+          return ADC_RES(OS_IO_ERROR);
+        }
+
+      out_raw[i] = adc_convert_signed_raw(
+          LL_ADC_REG_ReadConversionData32(inst), res_bits, is_diff);
+    }
+
+  LL_ADC_ClearFlag_EOS(inst);
+  return OS_RESULT_OK;
+}
+
+static bool adc_try_claim_ch_locked(stm32h7_adc_ctrl *ctrl,
+                                    stm32h7_adc_ch_hw *ch)
+{
+  if (os_adc_backend_is_cancelled(&ch->backend))
+    {
+      __atomic_store_n(&ctrl->active_ch, NULL, __ATOMIC_RELEASE);
+      return false;
+    }
+  __atomic_store_n(&ctrl->active_ch, ch, __ATOMIC_SEQ_CST);
+  if (os_adc_backend_is_cancelled(&ch->backend))
+    {
+      __atomic_store_n(&ctrl->active_ch, NULL, __ATOMIC_RELEASE);
+      return false;
+    }
+  ctrl->xfer_done  = false;
+  ctrl->xfer_error = false;
+  return true;
+}
+
+static os_result adc_map_xfer_error(os_result rc, bool aborted, bool err)
+{
+  if (aborted)
+    {
+      return ADC_RES(OS_CANCELLED);
+    }
+  if (err)
+    {
+      return ADC_RES(OS_IO_ERROR);
+    }
+  return (rc.code != OS_OK) ? rc : ADC_RES(OS_TIMEOUT);
+}
+
+static os_result adc_ch_sample_irq_locked(stm32h7_adc_ctrl *ctrl,
+                                          stm32h7_adc_ch_hw *ch,
+                                          int32_t *out_raw,
+                                          uint32_t count,
+                                          os_deadline deadline)
+{
+  ADC_TypeDef *inst = ctrl->cfg->instance;
+  bool is_diff = ch->cfg->channels[0].differential;
+  uint8_t res_bits = ctrl->cfg->resolution_bits;
+  irqstate_t flags;
+  bool aborted = false;
+  bool done = false;
+  bool err = false;
+  os_result rc;
+  uint32_t i;
+
+  os_typed_sem_drain(&ctrl->done_sem);
+
+  flags = spin_lock_irqsave(&ctrl->isr_lock);
+  if (!adc_try_claim_ch_locked(ctrl, ch))
+    {
+      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+      return ADC_RES(OS_CANCELLED);
+    }
+  ctrl->irq_rx_idx   = 0u;
+  ctrl->irq_rx_count = count;
+  LL_ADC_ClearFlag_EOC(inst);
+  LL_ADC_ClearFlag_EOS(inst);
+  LL_ADC_ClearFlag_OVR(inst);
+  LL_ADC_EnableIT_EOC(inst);
+  LL_ADC_EnableIT_OVR(inst);
+  LL_ADC_REG_StartConversion(inst);
+  spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+
+  rc = adc_wait_xfer_done(ctrl, ch, deadline, true, &aborted, &done, &err);
+  if (aborted || rc.code != OS_OK || !done || err)
+    {
+      (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
+      return adc_map_xfer_error(rc, aborted, err);
+    }
+
+  for (i = 0u; i < count; i++)
+    {
+      out_raw[i] = adc_convert_signed_raw(ctrl->irq_buf[i], res_bits, is_diff);
+    }
+
+  return OS_RESULT_OK;
+}
+
+#ifdef CONFIG_OS_DMA
+static os_result adc_ch_sample_dma_locked(stm32h7_adc_ctrl *ctrl,
+                                          stm32h7_adc_ch_hw *ch,
+                                          int32_t *out_raw,
+                                          uint32_t count,
+                                          os_deadline deadline)
+{
+  ADC_TypeDef *inst = ctrl->cfg->instance;
+  size_t line_bytes = stm32h7_adc_cache_line_bytes();
+  uintptr_t dr_addr = LL_ADC_DMA_GetRegAddr(inst, LL_ADC_DMA_REG_REGULAR_DATA);
+  bool is_diff = ch->cfg->channels[0].differential;
+  uint8_t res_bits = ctrl->cfg->resolution_bits;
+  irqstate_t flags;
+  bool aborted = false;
+  bool done = false;
+  bool err = false;
+  os_result rc;
+  uint32_t i;
+
+  if (ctrl->dma_scratch_cpu == NULL)
+    {
+      return ADC_RES(OS_UNAVAILABLE);
+    }
+
+  os_typed_sem_drain(&ctrl->done_sem);
+
+  /* Mandatory pre-DMA DCache invalidate (Cortex-M7 WBWA SRAM discipline) */
+  rc = os_dma_sync_range((uintptr_t)ctrl->dma_scratch_cpu, line_bytes,
+                         OS_DMA_SYNC_INVALIDATE);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  flags = spin_lock_irqsave(&ctrl->isr_lock);
+  if (!adc_try_claim_ch_locked(ctrl, ch))
+    {
+      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+      return ADC_RES(OS_CANCELLED);
+    }
+  ctrl->dma_active = true;
+  spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+
+  rc = stm32h7_dma_start_oneshot_u16(&ctrl->dma_tok, false, true, dr_addr,
+                                     ctrl->dma_scratch_dma, count,
+                                     &ctrl->dma_listener);
+  if (rc.code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&ctrl->isr_lock);
+      ctrl->dma_active = false;
+      __atomic_store_n(&ctrl->active_ch, NULL, __ATOMIC_RELEASE);
+      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
+      return rc;
+    }
+
+  stm32h7_adc_ip_v90_dma_arm(inst, ctrl->cfg->is_adc3_v90, false);
+  LL_ADC_ClearFlag_EOC(inst);
+  LL_ADC_ClearFlag_EOS(inst);
+  LL_ADC_ClearFlag_OVR(inst);
+  LL_ADC_REG_StartConversion(inst);
+
+  rc = adc_wait_xfer_done(ctrl, ch, deadline, false, &aborted, &done, &err);
+  if (!done || aborted || rc.code != OS_OK || err)
+    {
+      os_result dma_rc;
+
+      (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
+      stm32h7_adc_ip_v90_dma_disarm(inst, ctrl->cfg->is_adc3_v90);
+      (void)stm32h7_dma_stop_sync(&ctrl->dma_tok, count);
+      dma_rc = adc_ctrl_check_dma_quiesced(ctrl);
+      if (dma_rc.code != OS_OK)
+        {
+          return dma_rc;
+        }
+      return adc_map_xfer_error(rc, aborted, err);
+    }
+
+  if (stm32h7_dma_is_drain_pending(&ctrl->dma_tok))
+    {
+      (void)stm32h7_dma_stop_sync(&ctrl->dma_tok, count);
+    }
+
+  rc = adc_ctrl_check_dma_quiesced(ctrl);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  if (ctrl->cfg->is_adc3_v90)
+    {
+      (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(2));
+      stm32h7_adc_ip_v90_dma_disarm(inst, true);
+    }
+
+  if (LL_ADC_IsActiveFlag_OVR(inst))
+    {
+      LL_ADC_ClearFlag_OVR(inst);
+      return ADC_RES(OS_IO_ERROR);
+    }
+
+  /* Mandatory post-DMA DCache invalidate before reading dma_scratch_cpu[] */
+  rc = os_dma_sync_range((uintptr_t)ctrl->dma_scratch_cpu, line_bytes,
+                         OS_DMA_SYNC_INVALIDATE);
+  if (rc.code != OS_OK)
+    {
+      return rc;
+    }
+
+  for (i = 0u; i < count; i++)
+    {
+      out_raw[i] = adc_convert_signed_raw(ctrl->dma_scratch_cpu[i], res_bits, is_diff);
+    }
+
+  return OS_RESULT_OK;
+}
+#endif
+
 static os_result adc_ch_open(os_adc_backend *hw)
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
   stm32h7_adc_ctrl *ctrl = ch->ctrl;
   os_result rc;
 
-  if (ctrl == NULL)
-    {
-      return ADC_RES(OS_INVALID_CONTEXT);
-    }
-
   if (adc_lock_mutex(&ctrl->bus_lock) < 0)
     {
       return ADC_RES(OS_CANCELLED);
+    }
+  if (ctrl->hw_faulted)
+    {
+      nxmutex_unlock(&ctrl->bus_lock);
+      return ADC_RES(OS_IO_ERROR);
     }
   if (ch->is_open)
     {
@@ -1066,7 +1710,6 @@ static os_result adc_ch_open(os_adc_backend *hw)
   if (rc.code == OS_OK)
     {
       ch->is_open = true;
-      ch->abort_requested = false;
     }
   nxmutex_unlock(&ctrl->bus_lock);
   return rc;
@@ -1076,25 +1719,23 @@ static os_result adc_ch_close(os_adc_backend *hw, os_deadline deadline)
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
   stm32h7_adc_ctrl *ctrl = ch->ctrl;
-
-  if (ctrl == NULL)
-    {
-      return OS_RESULT_OK;
-    }
+  os_result rc = OS_RESULT_OK;
 
   adc_lock_mutex_teardown(&ctrl->bus_lock);
   if (ch->is_open)
     {
-      ch->is_open = false;
-      ch->abort_requested = false;
-      if (ctrl->last_configured_ch == ch)
+      rc = adc_ctrl_close_ref_locked(ctrl, deadline);
+      if (rc.code == OS_OK)
         {
-          ctrl->last_configured_ch = NULL;
+          ch->is_open = false;
+          if (ctrl->last_configured_ch == ch)
+            {
+              ctrl->last_configured_ch = NULL;
+            }
         }
-      adc_ctrl_close_ref_locked(ctrl, deadline);
     }
   nxmutex_unlock(&ctrl->bus_lock);
-  return OS_RESULT_OK;
+  return rc;
 }
 
 static os_result adc_ch_sample(os_adc_backend *hw,
@@ -1104,378 +1745,74 @@ static os_result adc_ch_sample(os_adc_backend *hw,
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
   stm32h7_adc_ctrl *ctrl = ch->ctrl;
-  const struct stm32h7_adc_ch_driver_config *ch_cfg = ch->cfg;
-  ADC_TypeDef *inst;
-  bool is_diff;
-  uint8_t res_bits;
-  uint32_t i;
-  os_result rc = OS_RESULT_OK;
+  os_result rc;
 
-  if (ctrl == NULL || ch_cfg == NULL || out_raw == NULL ||
-      count != ch_cfg->channel_count)
+  if (out_raw == NULL || count != ch->cfg->channel_count)
     {
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
-
-  inst = ctrl->cfg->instance;
-  is_diff = ch_cfg->channels[0].differential;
-  res_bits = ctrl->cfg->resolution_bits;
 
   if (adc_lock_mutex(&ctrl->bus_lock) < 0)
     {
       return ADC_RES(OS_CANCELLED);
     }
+
   if (!ch->is_open)
     {
-      nxmutex_unlock(&ctrl->bus_lock);
-      return ADC_RES(OS_INVALID_CONTEXT);
+      rc = ADC_RES(OS_INVALID_CONTEXT);
     }
-
-  {
-    irqstate_t flags = spin_lock_irqsave(&ctrl->isr_lock);
-    bool aborted = ch->abort_requested;
-    if (aborted)
-      {
-        ch->abort_requested = false;
-      }
-    spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-    if (aborted)
-      {
-        nxmutex_unlock(&ctrl->bus_lock);
-        return ADC_RES(OS_CANCELLED);
-      }
-  }
-
-  if (os_typed_deadline_expired(deadline))
+  else if (ctrl->hw_faulted)
     {
-      nxmutex_unlock(&ctrl->bus_lock);
-      return ADC_RES(OS_TIMEOUT);
+      rc = ADC_RES(OS_IO_ERROR);
     }
-
-  /* Reconfigure regular sequencer if switching between logical channel nodes */
-  if (ctrl->last_configured_ch != ch || !LL_ADC_IsEnabled(inst))
+  else if (adc_ch_is_cancelled(ch))
     {
-      rc = stm32h7_adc_disable_hw(inst, deadline);
-      if (rc.code != OS_OK)
+      rc = ADC_RES(OS_CANCELLED);
+    }
+  else if (os_typed_deadline_expired(deadline))
+    {
+      rc = ADC_RES(OS_TIMEOUT);
+    }
+  else
+    {
+      rc = adc_ch_select_hw_locked(ctrl, ch, count, deadline);
+      if (rc.code == OS_OK)
         {
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      if (ctrl->configured_count != count)
-        {
-          rc = adc_ctrl_init_hal_locked(ctrl, count);
-          if (rc.code != OS_OK)
+          if (ctrl->cfg->transport_mode == OS_TRANSPORT_POLL)
             {
-              nxmutex_unlock(&ctrl->bus_lock);
-              return rc;
+              rc = adc_ch_sample_poll_locked(ctrl, ch, out_raw, count, deadline);
             }
-        }
-
-      rc = stm32h7_adc_config_channels_hw(&ctrl->hadc,
-                                          ctrl->cfg->is_adc3_v90,
-                                          ctrl->cfg->instance_number == 3u,
-                                          ch_cfg->channels,
-                                          count);
-      if (rc.code != OS_OK)
-        {
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      rc = stm32h7_adc_enable_hw(inst, deadline);
-      if (rc.code != OS_OK)
-        {
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      ctrl->last_configured_ch = ch;
-    }
-
-  if (ctrl->cfg->transport_mode == OS_TRANSPORT_POLL)
-    {
-      LL_ADC_ClearFlag_EOC(inst);
-      LL_ADC_ClearFlag_EOS(inst);
-      LL_ADC_ClearFlag_OVR(inst);
-      LL_ADC_REG_StartConversion(inst);
-
-      for (i = 0u; i < count; i++)
-        {
-          while (!LL_ADC_IsActiveFlag_EOC(inst))
+          else if (ctrl->cfg->transport_mode == OS_TRANSPORT_IRQ)
             {
-              irqstate_t flags = spin_lock_irqsave(&ctrl->isr_lock);
-              bool aborted = ch->abort_requested;
-              if (aborted)
-                {
-                  ch->abort_requested = false;
-                }
-              spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-
-              if (aborted)
-                {
-                  (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
-                  nxmutex_unlock(&ctrl->bus_lock);
-                  return ADC_RES(OS_CANCELLED);
-                }
-
-              if (os_typed_deadline_expired(deadline))
-                {
-                  (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
-                  nxmutex_unlock(&ctrl->bus_lock);
-                  return ADC_RES(OS_TIMEOUT);
-                }
+              rc = adc_ch_sample_irq_locked(ctrl, ch, out_raw, count, deadline);
             }
-
-          out_raw[i] = adc_convert_signed_raw(
-              LL_ADC_REG_ReadConversionData32(inst), res_bits, is_diff);
-        }
-
-      LL_ADC_ClearFlag_EOS(inst);
-      nxmutex_unlock(&ctrl->bus_lock);
-      return OS_RESULT_OK;
-    }
-  else if (ctrl->cfg->transport_mode == OS_TRANSPORT_IRQ)
-    {
-      irqstate_t flags;
-      bool aborted;
-      bool done;
-      bool err;
-
-      os_typed_sem_drain(&ctrl->done_sem);
-
-      /* Atomically publish active_ch and re-check abort_requested under
-       * isr_lock so a concurrent adc_ch_abort() can never lose its wakeup.
-       */
-      flags = spin_lock_irqsave(&ctrl->isr_lock);
-      if (ch->abort_requested)
-        {
-          ch->abort_requested = false;
-          ctrl->active_ch = NULL;
-          spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-          nxmutex_unlock(&ctrl->bus_lock);
-          return ADC_RES(OS_CANCELLED);
-        }
-      ctrl->active_ch    = ch;
-      ctrl->irq_rx_idx   = 0u;
-      ctrl->irq_rx_count = count;
-      ctrl->xfer_done    = false;
-      ctrl->xfer_error   = false;
-      LL_ADC_ClearFlag_EOC(inst);
-      LL_ADC_ClearFlag_EOS(inst);
-      LL_ADC_ClearFlag_OVR(inst);
-      LL_ADC_EnableIT_EOC(inst);
-      LL_ADC_EnableIT_OVR(inst);
-      LL_ADC_REG_StartConversion(inst);
-      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-
-      rc = os_typed_sem_wait_deadline(&ctrl->done_sem, deadline, OS_DOMAIN_ADC);
-
-      flags = spin_lock_irqsave(&ctrl->isr_lock);
-      LL_ADC_DisableIT_EOC(inst);
-      LL_ADC_DisableIT_OVR(inst);
-      ctrl->active_ch = NULL;
-      aborted = ch->abort_requested;
-      if (aborted)
-        {
-          ch->abort_requested = false;
-        }
-      done = ctrl->xfer_done;
-      err  = ctrl->xfer_error;
-      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-
-      if (aborted)
-        {
-          (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
-          nxmutex_unlock(&ctrl->bus_lock);
-          return ADC_RES(OS_CANCELLED);
-        }
-
-      if (rc.code != OS_OK || !done)
-        {
-          (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc.code != OS_OK ? rc : ADC_RES(OS_TIMEOUT);
-        }
-
-      if (err)
-        {
-          (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
-          nxmutex_unlock(&ctrl->bus_lock);
-          return ADC_RES(OS_IO_ERROR);
-        }
-
-      for (i = 0u; i < count; i++)
-        {
-          out_raw[i] = adc_convert_signed_raw(ctrl->irq_buf[i],
-                                              res_bits,
-                                              is_diff);
-        }
-
-      nxmutex_unlock(&ctrl->bus_lock);
-      return OS_RESULT_OK;
-    }
 #ifdef CONFIG_OS_DMA
-  else if (ctrl->cfg->transport_mode == OS_TRANSPORT_DMA && ctrl->dma_valid)
-    {
-      os_dma_mapping dma_map = OS_DMA_MAPPING_NONE;
-      os_dma_mapping_info dma_info;
-      uint32_t xfer_bytes = count * (uint32_t)sizeof(uint16_t);
-      irqstate_t flags;
-      bool aborted;
-      bool done;
-      bool err;
-      uintptr_t dr_addr =
-          LL_ADC_DMA_GetRegAddr(inst, LL_ADC_DMA_REG_REGULAR_DATA);
-
-      os_typed_sem_drain(&ctrl->done_sem);
-
-      /* Unified framework-managed DMA RX mapping:
-       *  - ADC1/2 (DMA1/2): zero-copy or KRN_HEAP bounce + D-Cache invalidate
-       *  - ADC3 (BDMA): automatically bounces via D3_SRAM4 independent heap
-       */
-      rc = os_dma_prepare_rx(ctrl->dma_master_id,
-                             (uint8_t *)ctrl->dma_scratch,
-                             xfer_bytes,
-                             (uint16_t)sizeof(uint16_t),
-                             true,
-                             &dma_map);
-      if (rc.code != OS_OK)
-        {
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      rc = os_dma_mapping_get_info(&dma_map, &dma_info);
-      if (rc.code != OS_OK)
-        {
-          (void)os_dma_mapping_release(&dma_map);
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      /* Atomically publish active_ch and check abort_requested before arming DMA */
-      flags = spin_lock_irqsave(&ctrl->isr_lock);
-      if (ch->abort_requested)
-        {
-          ch->abort_requested = false;
-          ctrl->active_ch = NULL;
-          spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-          (void)os_dma_mapping_release(&dma_map);
-          nxmutex_unlock(&ctrl->bus_lock);
-          return ADC_RES(OS_CANCELLED);
-        }
-      ctrl->active_ch  = ch;
-      ctrl->xfer_done  = false;
-      ctrl->xfer_error = false;
-      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-
-      rc = stm32h7_dma_start_oneshot_u16(&ctrl->dma_tok,
-                                         false,
-                                         true,
-                                         dr_addr,
-                                         dma_info.bus_addr,
-                                         count,
-                                         &ctrl->dma_listener);
-      if (rc.code != OS_OK)
-        {
-          flags = spin_lock_irqsave(&ctrl->isr_lock);
-          ctrl->active_ch = NULL;
-          spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-          (void)os_dma_mapping_release(&dma_map);
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      stm32h7_adc_ip_v90_dma_arm(inst, ctrl->cfg->is_adc3_v90, false);
-      LL_ADC_ClearFlag_EOC(inst);
-      LL_ADC_ClearFlag_EOS(inst);
-      LL_ADC_ClearFlag_OVR(inst);
-      LL_ADC_REG_StartConversion(inst);
-
-      rc = os_typed_sem_wait_deadline(&ctrl->done_sem, deadline, OS_DOMAIN_ADC);
-
-      flags = spin_lock_irqsave(&ctrl->isr_lock);
-      ctrl->active_ch = NULL;
-      aborted = ch->abort_requested;
-      if (aborted)
-        {
-          ch->abort_requested = false;
-        }
-      done = ctrl->xfer_done;
-      err  = ctrl->xfer_error;
-      spin_unlock_irqrestore(&ctrl->isr_lock, flags);
-
-      if (!done || aborted || rc.code != OS_OK || err)
-        {
-          os_result fail_rc = aborted ? ADC_RES(OS_CANCELLED)
-                                      : (err ? ADC_RES(OS_IO_ERROR)
-                                             : (rc.code != OS_OK ? rc : ADC_RES(OS_TIMEOUT)));
-
-          (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(5));
-          stm32h7_adc_ip_v90_dma_disarm(inst, ctrl->cfg->is_adc3_v90);
-          (void)stm32h7_dma_stop_sync(&ctrl->dma_tok, count);
-          (void)os_dma_mapping_complete(&dma_map, 0u, true);
-          (void)os_dma_mapping_release(&dma_map);
-          nxmutex_unlock(&ctrl->bus_lock);
-          return fail_rc;
-        }
-
-      if (ctrl->cfg->is_adc3_v90)
-        {
-          (void)stm32h7_adc_stop_conversion_hw(inst, OS_DEADLINE_MS(2));
-          stm32h7_adc_ip_v90_dma_disarm(inst, true);
-        }
-
-      /* P2-2: Verify ADC hardware did not suffer overrun during oneshot DMA */
-      if (LL_ADC_IsActiveFlag_OVR(inst))
-        {
-          LL_ADC_ClearFlag_OVR(inst);
-          (void)os_dma_mapping_complete(&dma_map, 0u, true);
-          (void)os_dma_mapping_release(&dma_map);
-          nxmutex_unlock(&ctrl->bus_lock);
-          return ADC_RES(OS_IO_ERROR);
-        }
-
-      rc = os_dma_mapping_complete(&dma_map, xfer_bytes, true);
-      (void)os_dma_mapping_release(&dma_map);
-      if (rc.code != OS_OK)
-        {
-          nxmutex_unlock(&ctrl->bus_lock);
-          return rc;
-        }
-
-      for (i = 0u; i < count; i++)
-        {
-          out_raw[i] = adc_convert_signed_raw(ctrl->dma_scratch[i],
-                                              res_bits,
-                                              is_diff);
-        }
-
-      nxmutex_unlock(&ctrl->bus_lock);
-      return OS_RESULT_OK;
-    }
+          else if (ctrl->cfg->transport_mode == OS_TRANSPORT_DMA &&
+                   ctrl->dma_valid)
+            {
+              rc = adc_ch_sample_dma_locked(ctrl, ch, out_raw, count, deadline);
+            }
 #endif
+          else
+            {
+              rc = ADC_RES(OS_UNSUPPORTED);
+            }
+        }
+    }
 
   nxmutex_unlock(&ctrl->bus_lock);
-  return ADC_RES(OS_UNSUPPORTED);
+  return rc;
 }
 
-static os_result adc_ch_abort(os_adc_backend *hw)
+static void adc_ch_signal_abort(os_adc_backend *hw)
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
   stm32h7_adc_ctrl *ctrl = ch->ctrl;
   irqstate_t flags;
   bool wake = false;
 
-  if (ctrl == NULL)
-    {
-      return OS_RESULT_OK;
-    }
-
   flags = spin_lock_irqsave(&ctrl->isr_lock);
-  ch->abort_requested = true;
-  if (ctrl->active_ch == ch)
+  if (__atomic_load_n(&ctrl->active_ch, __ATOMIC_SEQ_CST) == ch)
     {
       wake = true;
     }
@@ -1485,8 +1822,6 @@ static os_result adc_ch_abort(os_adc_backend *hw)
     {
       nxsem_post(&ctrl->done_sem);
     }
-
-  return OS_RESULT_OK;
 }
 
 /* Factory calibration words (VREFINT_CAL, TS_CAL1, TS_CAL2) scale according to
@@ -1495,9 +1830,7 @@ static os_result adc_ch_abort(os_adc_backend *hw)
 static uint32_t adc_scale_to_cal_bits(const stm32h7_adc_ch_hw *ch,
                                       uint32_t raw_code)
 {
-  bool is_v90 = (ch->ctrl != NULL && ch->ctrl->cfg != NULL &&
-                 ch->ctrl->cfg->is_adc3_v90);
-  uint8_t cal_bits = stm32h7_adc_ip_cal_bits(is_v90);
+  uint8_t cal_bits = stm32h7_adc_ip_cal_bits(ch->ctrl->cfg->is_adc3_v90);
   uint8_t res_bits = ch->fam_cfg->resolution_bits;
 
   if (res_bits <= cal_bits)
@@ -1513,24 +1846,31 @@ static os_result adc_ch_calc_vref_uv(os_adc_backend *hw,
                                      uint32_t *out_vref_uv)
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
+  uint32_t max_code;
+  uint32_t cal_all_ones;
   uint32_t cal_val;
   uint32_t raw_scaled;
   uint64_t num;
+  uint64_t q;
 
-  if (ch->fam_cfg == NULL || out_vref_uv == NULL ||
+  if (out_vref_uv == NULL ||
       ch->fam_cfg->internal_kind != OS_ADC_INTERNAL_VREFINT ||
+      ch->fam_cfg->resolution_bits == 0u ||
       ch->fam_cfg->resolution_bits > 16u)
     {
       return ADC_RES(OS_UNSUPPORTED);
     }
 
-  if (raw_code <= 0)
+  max_code = (UINT32_C(1) << ch->fam_cfg->resolution_bits) - 1u;
+  if (raw_code <= 0 || (uint32_t)raw_code > max_code)
     {
-      return ADC_RES(OS_IO_ERROR);
+      return ADC_RES(OS_INVALID_ARGUMENT);
     }
 
+  cal_all_ones =
+      (UINT32_C(1) << stm32h7_adc_ip_cal_bits(ch->ctrl->cfg->is_adc3_v90)) - 1u;
   cal_val = (uint32_t)(*VREFINT_CAL_ADDR);
-  if (cal_val == 0u || cal_val == 0xFFFFu)
+  if (cal_val == 0u || cal_val >= cal_all_ones)
     {
       return ADC_RES(OS_IO_ERROR);
     }
@@ -1541,10 +1881,14 @@ static os_result adc_ch_calc_vref_uv(os_adc_backend *hw,
       return ADC_RES(OS_IO_ERROR);
     }
 
-  /* VREFINT_CAL_VREF is in mV (3300); multiply by 1000 for uV in uint64_t */
   num = (uint64_t)cal_val * (uint64_t)VREFINT_CAL_VREF * UINT64_C(1000);
-  *out_vref_uv = (uint32_t)((num + ((uint64_t)raw_scaled / 2u)) /
-                            (uint64_t)raw_scaled);
+  q = (num + ((uint64_t)raw_scaled / 2u)) / (uint64_t)raw_scaled;
+  if (q > UINT32_MAX)
+    {
+      return ADC_RES(OS_IO_ERROR);
+    }
+
+  *out_vref_uv = (uint32_t)q;
   return OS_RESULT_OK;
 }
 
@@ -1554,6 +1898,10 @@ static os_result adc_ch_calc_temp_mc(os_adc_backend *hw,
                                      int32_t *out_mc)
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
+  uint32_t max_code;
+  uint32_t cal_all_ones;
+  uint32_t cal1_u;
+  uint32_t cal2_u;
   int64_t cal1;
   int64_t cal2;
   int64_t cal_vref_uv;
@@ -1561,39 +1909,54 @@ static os_result adc_ch_calc_temp_mc(os_adc_backend *hw,
   int64_t num;
   int64_t den;
   int64_t delta_mc;
+  int64_t total_mc;
 
-  if (ch->fam_cfg == NULL || out_mc == NULL ||
+  if (out_mc == NULL ||
       ch->fam_cfg->internal_kind != OS_ADC_INTERNAL_TEMP_SENSOR ||
+      ch->fam_cfg->resolution_bits == 0u ||
       ch->fam_cfg->resolution_bits > 16u)
     {
       return ADC_RES(OS_UNSUPPORTED);
     }
 
-  if (raw_code <= 0 || vref_uv == 0u)
+  max_code = (UINT32_C(1) << ch->fam_cfg->resolution_bits) - 1u;
+  if (raw_code <= 0 || (uint32_t)raw_code > max_code ||
+      vref_uv < STM32H7_ADC_MIN_VREF_UV ||
+      vref_uv > STM32H7_ADC_MAX_VREF_UV)
     {
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
 
-  cal1 = (int64_t)(*TEMPSENSOR_CAL1_ADDR);
-  cal2 = (int64_t)(*TEMPSENSOR_CAL2_ADDR);
-  if (cal2 <= cal1)
+  cal_all_ones =
+      (UINT32_C(1) << stm32h7_adc_ip_cal_bits(ch->ctrl->cfg->is_adc3_v90)) - 1u;
+  cal1_u = (uint32_t)(*TEMPSENSOR_CAL1_ADDR);
+  cal2_u = (uint32_t)(*TEMPSENSOR_CAL2_ADDR);
+  if (cal1_u == 0u || cal1_u >= cal_all_ones ||
+      cal2_u == 0u || cal2_u >= cal_all_ones ||
+      cal2_u <= cal1_u)
     {
       return ADC_RES(OS_IO_ERROR);
     }
 
-  /* Factory TS_CAL1 (30 C) & TS_CAL2 (130 C) match cal_bits at 3300 mV.
-   * Keep cal_vref_uv in denominator to retain full sub-LSB precision down to 1 mC.
-   */
+  cal1 = (int64_t)cal1_u;
+  cal2 = (int64_t)cal2_u;
+
+  /* With raw_scaled <= 65535 and vref_uv <= 3.6e6, |num| < 2.4e16 << INT64_MAX */
   cal_vref_uv = (int64_t)TEMPSENSOR_CAL_VREFANALOG * INT64_C(1000);
   raw_scaled = (int64_t)adc_scale_to_cal_bits(ch, (uint32_t)raw_code);
-
   num = (raw_scaled * (int64_t)vref_uv - cal1 * cal_vref_uv) *
         (int64_t)(TEMPSENSOR_CAL2_TEMP - TEMPSENSOR_CAL1_TEMP) * INT64_C(1000);
   den = (cal2 - cal1) * cal_vref_uv;
 
   delta_mc = (num >= 0) ? ((num + (den / 2)) / den)
                         : ((num - (den / 2)) / den);
-  *out_mc = (int32_t)(delta_mc + (int64_t)TEMPSENSOR_CAL1_TEMP * INT64_C(1000));
+  total_mc = delta_mc + (int64_t)TEMPSENSOR_CAL1_TEMP * INT64_C(1000);
+  if (total_mc < (int64_t)INT32_MIN || total_mc > (int64_t)INT32_MAX)
+    {
+      return ADC_RES(OS_IO_ERROR);
+    }
+
+  *out_mc = (int32_t)total_mc;
   return OS_RESULT_OK;
 }
 
@@ -1603,11 +1966,6 @@ static os_result adc_ch_calibrate(os_adc_backend *hw, os_deadline deadline)
   stm32h7_adc_ctrl *ctrl = ch->ctrl;
   os_result rc;
 
-  if (ctrl == NULL)
-    {
-      return ADC_RES(OS_INVALID_CONTEXT);
-    }
-
   if (adc_lock_mutex(&ctrl->bus_lock) < 0)
     {
       return ADC_RES(OS_CANCELLED);
@@ -1616,6 +1974,11 @@ static os_result adc_ch_calibrate(os_adc_backend *hw, os_deadline deadline)
     {
       nxmutex_unlock(&ctrl->bus_lock);
       return ADC_RES(OS_INVALID_CONTEXT);
+    }
+  if (ctrl->hw_faulted)
+    {
+      nxmutex_unlock(&ctrl->bus_lock);
+      return ADC_RES(OS_IO_ERROR);
     }
 
   rc = adc_ctrl_calibrate_locked(ctrl, deadline);
@@ -1627,7 +1990,7 @@ static os_result adc_ch_get_calibrated(os_adc_backend *hw, bool *out_calibrated)
 {
   stm32h7_adc_ch_hw *ch = OS_CONTAINER_OF(hw, stm32h7_adc_ch_hw, backend);
 
-  if (ch->ctrl == NULL || out_calibrated == NULL)
+  if (out_calibrated == NULL)
     {
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
@@ -1646,7 +2009,7 @@ static const os_adc_backend_ops g_stm32h7_adc_ch_ops =
   .open           = adc_ch_open,
   .close          = adc_ch_close,
   .sample         = adc_ch_sample,
-  .abort          = adc_ch_abort,
+  .signal_abort   = adc_ch_signal_abort,
   .calc_vref_uv   = adc_ch_calc_vref_uv,
   .calc_temp_mc   = adc_ch_calc_temp_mc,
   .calibrate      = adc_ch_calibrate,
@@ -1661,9 +2024,12 @@ static os_result stm32h7_adc_ch_driver_probe(
   const os_adc_family_config_t *fam_cfg;
   stm32h7_adc_ctrl *ctrl;
   stm32h7_adc_ch_hw *slot;
-  os_adc_dev *fdev;
+  os_adc_input_mode exp_mode;
+  os_adc_internal_kind exp_internal;
+  uint32_t exp_full_scale;
 
-  if (dev == NULL || cfg == NULL || cfg->parent_adc == NULL)
+  if (dev == NULL || cfg == NULL || cfg->parent_adc == NULL ||
+      dev->family != OS_FAMILY_ADC)
     {
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
@@ -1693,29 +2059,36 @@ static os_result stm32h7_adc_ch_driver_probe(
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
 
+  exp_mode = cfg->channels[0].differential ? OS_ADC_INPUT_DIFFERENTIAL
+                                           : OS_ADC_INPUT_SINGLE_ENDED;
+  exp_internal = (cfg->channel_count == 1u)
+                   ? (os_adc_internal_kind)cfg->channels[0].internal_kind
+                   : OS_ADC_INTERNAL_NONE;
+  exp_full_scale = (UINT32_C(1) << ctrl->cfg->resolution_bits) - 1u;
+
   if (fam_cfg->resolution_bits != ctrl->cfg->resolution_bits ||
-      fam_cfg->group_channel_count != cfg->channel_count)
+      fam_cfg->group_channel_count != cfg->channel_count ||
+      fam_cfg->input_mode != exp_mode ||
+      fam_cfg->internal_kind != exp_internal ||
+      fam_cfg->full_scale_code != exp_full_scale ||
+      fam_cfg->vref_uv != ctrl->cfg->vref_uv)
     {
       return ADC_RES(OS_CONFIG_CONFLICT);
     }
 
-  slot = (stm32h7_adc_ch_hw *)dev->drv_priv;
+  slot = (stm32h7_adc_ch_hw *)(uintptr_t)dev->drv_priv;
   memset(slot, 0, sizeof(*slot));
-  slot->in_use      = true;
   slot->backend.ops = &g_stm32h7_adc_ch_ops;
-  slot->dev         = dev;
   slot->cfg         = cfg;
   slot->fam_cfg     = fam_cfg;
   slot->ctrl        = ctrl;
 
-  fdev = os_adc_backend_register(dev, &slot->backend);
-  if (fdev == NULL)
+  if (os_adc_register_device(dev, &slot->backend).code != OS_OK)
     {
-      slot->in_use = false;
+      memset(slot, 0, sizeof(*slot));
       return ADC_RES(OS_CONFIG_CONFLICT);
     }
 
-  slot->family_dev = fdev;
   return OS_RESULT_OK;
 }
 

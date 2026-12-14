@@ -15,6 +15,10 @@ set(_stm32h7_hal "${CMAKE_CURRENT_LIST_DIR}/../../hal/STM32H7xx_HAL_Driver")
 
 set(_stm32h7_own_sources
   "${CMAKE_CURRENT_LIST_DIR}/stm32h7_start.c"
+  "${CMAKE_CURRENT_LIST_DIR}/stm32h7_mpu.c"
+  "${CMAKE_CURRENT_LIST_DIR}/stm32h7_syscfg.c"
+  "${CMAKE_CURRENT_LIST_DIR}/stm32h7_tick.c"
+  "${CMAKE_CURRENT_LIST_DIR}/stm32h7_clock_query.c"
   "${CMAKE_CURRENT_LIST_DIR}/stm32h7_clock_common.c"
   "${CMAKE_CURRENT_LIST_DIR}/stm32h7_cache.c"
   "${CMAKE_CURRENT_LIST_DIR}/stm32_allocateheap.c")
@@ -43,20 +47,16 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
     "${_stm32h7_hal}/Src/stm32h7xx_hal_dma_ex.c")
 endif()
 
-if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_OS_UART)
-  list(APPEND _stm32h7_own_sources
-    "${CMAKE_CURRENT_LIST_DIR}/stm32h7_uart_early.c")
-else()
-  list(APPEND _stm32h7_own_sources
-    "${CMAKE_CURRENT_LIST_DIR}/stm32_console_stub.c")
-endif()
-
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_UART)
   list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/stm32h7_uart_early.c"
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_uart.c")
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_hal_uart.c"
     "${_stm32h7_hal}/Src/stm32h7xx_hal_uart_ex.c")
+else()
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_console_stub.c")
 endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_SPI)
@@ -77,7 +77,8 @@ endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_SDMMC)
   list(APPEND _stm32h7_own_sources
-    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_sdmmc.c")
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_sdmmc.c"
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_sdmmc_xfer.c")
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_ll_sdmmc.c")
 endif()
@@ -105,7 +106,8 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_GPIO_DRIVER)
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_gpio_driver.c")
 endif()
 
-if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_TIM)
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND
+   (CONFIG_STM32H7_TIM OR CONFIG_STM32H7_PWM OR CONFIG_STM32H7_ADC_STREAM))
   list(APPEND _stm32h7_own_sources
     "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_tim.c")
 endif()
@@ -143,9 +145,16 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_ETH)
 endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND
-   (CONFIG_STM32H7_OSPI_FLASH OR CONFIG_STM32H7_QSPI_FLASH OR CONFIG_STM32H7_JPEG))
+   (CONFIG_STM32H7_FMC_SDRAM OR CONFIG_STM32H7_OSPI_FLASH OR
+    CONFIG_STM32H7_QSPI_FLASH OR CONFIG_STM32H7_JPEG))
   list(APPEND _stm32h7_vendor_sources
     "${_stm32h7_hal}/Src/stm32h7xx_hal_mdma.c")
+endif()
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK AND
+   (CONFIG_STM32H7_OSPI_FLASH OR CONFIG_STM32H7_QSPI_FLASH))
+  list(APPEND _stm32h7_own_sources
+    "${CMAKE_CURRENT_LIST_DIR}/typed/stm32h7_xspi_nor_common.c")
 endif()
 
 if(CONFIG_TYPED_DRIVER_FRAMEWORK AND CONFIG_STM32H7_OSPI_FLASH)
@@ -263,10 +272,10 @@ target_compile_definitions(arch PRIVATE USE_HAL_DRIVER)
 
 set_source_files_properties(${_stm32h7_own_sources} TARGET_DIRECTORY arch PROPERTIES
   COMPILE_OPTIONS
-  "-ffunction-sections;-fdata-sections;-include;${CMAKE_CURRENT_LIST_DIR}/stm32h7_cmsis.h;-Wall;-Wextra;-Werror")
+  "-ffunction-sections;-fdata-sections;-include;${CMAKE_CURRENT_LIST_DIR}/../include/stm32h7_cmsis.h;-Wall;-Wextra;-Werror")
 set_source_files_properties(${_stm32h7_vendor_sources} TARGET_DIRECTORY arch PROPERTIES
   COMPILE_OPTIONS
-  "-ffunction-sections;-fdata-sections;-include;${CMAKE_CURRENT_LIST_DIR}/stm32h7_cmsis.h;-Wall;-Werror")
+  "-ffunction-sections;-fdata-sections;-include;${CMAKE_CURRENT_LIST_DIR}/../include/stm32h7_cmsis.h;-Wall;-Werror")
 
 # Discover sub-series variant directory (chip/stm32h7<line>/)
 file(GLOB _stm32h7_variants LIST_DIRECTORIES true

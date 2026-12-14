@@ -1,0 +1,8 @@
+#ifndef __H7_MOCK_ARCH_ARMV7M_IRQ_NUMBER_H
+#define __H7_MOCK_ARCH_ARMV7M_IRQ_NUMBER_H
+
+#define NVIC_IRQ_FIRST            16u
+#define ARMV7M_IRQ_EXTINT         NVIC_IRQ_FIRST
+#define ARMV7M_IRQ_NUMBER(extirq) ((int)(ARMV7M_IRQ_EXTINT + (extirq)))
+
+#endif /* __H7_MOCK_ARCH_ARMV7M_IRQ_NUMBER_H */

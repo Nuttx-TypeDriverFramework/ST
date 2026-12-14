@@ -9,6 +9,9 @@
 extern "C" {
 #endif
 
+#define STM32H7_IRQ_MIN_PRIORITY 8u
+#define STM32H7_IRQ_MAX_PRIORITY 15u
+
 #ifdef USE_HAL_DRIVER
 
 struct stm32h7_irq_config

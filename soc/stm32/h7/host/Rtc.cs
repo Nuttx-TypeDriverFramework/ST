@@ -33,8 +33,8 @@ public sealed record Rtc : RtcNodeBase, IStm32H7ClockConsumer
     public const ushort MinLseStartupTimeoutMs = 100;
     public const ushort MaxLseStartupTimeoutMs = 5_000;
     public const ushort DefaultLseStartupTimeoutMs = 2_000;
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
     public const byte DefaultNvicPriority = 12;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
@@ -353,11 +353,7 @@ public sealed record Rtc : RtcNodeBase, IStm32H7ClockConsumer
                 $"RTC '{Name}' LseStartupTimeoutMs ({LseStartupTimeoutMs}) must be within [{MinLseStartupTimeoutMs}..{MaxLseStartupTimeoutMs}].");
         }
 
-        if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"RTC '{Name}' NvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"RTC '{Name}' NvicPriority", NvicPriority);
 
         if (EffectiveClockSource == Stm32H7RtcClockSource.Lse)
         {
@@ -377,6 +373,27 @@ public sealed record Rtc : RtcNodeBase, IStm32H7ClockConsumer
             return;
 
         ValidateClockPlanCore(plan, ctx);
+    }
+
+    internal static void ValidateAlsoSupportClock(
+        Stm32H7FirmwareClockContext fwClock,
+        SourceRef source,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(fwClock);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (fwClock.HasZeroDivider)
+            return;
+
+        uint pclk4Hz = fwClock.Plan.Pclk4Hz;
+        ulong minPclk4Hz = 7UL * LsiClockHz;
+        if (pclk4Hz < minPclk4Hz)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"Firmware.AlsoSupport includes {DriverRef.ConfigSymbol}, which violates RM0433 shadow-register clock ratio: APB4 PCLK4 ({pclk4Hz} Hz) must be >= 7 * LSI ({minPclk4Hz} Hz).");
+        }
     }
 
     private void ValidateClockPlanCore(Stm32H7ClockPlan plan, ValidationContext ctx)

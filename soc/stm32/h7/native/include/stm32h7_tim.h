@@ -30,7 +30,7 @@ struct stm32h7_tim_driver_config
 
 typedef struct stm32h7_tim_priv_storage
 {
-  _Alignas(8) uint8_t opaque[56];
+  _Alignas(8) uint8_t opaque[64];
 } stm32h7_tim_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_tim_driver, struct stm32h7_tim_driver_config);
@@ -43,15 +43,16 @@ stm32h7_tim_host *stm32h7_tim_find_by_device(const os_device_desc *dev);
 uint32_t stm32h7_tim_get_clk_hz(const stm32h7_tim_host *tim);
 uint32_t stm32h7_tim_get_instance_number(const stm32h7_tim_host *tim);
 bool stm32h7_tim_is_period_mutable(const stm32h7_tim_host *tim);
-bool stm32h7_tim_has_bdtr(const stm32h7_tim_host *tim);
-bool stm32h7_tim_is_32bit(const stm32h7_tim_host *tim);
 bool stm32h7_tim_is_trgo_update(const stm32h7_tim_host *tim);
 uint8_t stm32h7_tim_max_channels(const stm32h7_tim_host *tim);
 
+os_result stm32h7_tim_claim_channel(stm32h7_tim_host *tim, uint8_t channel);
+void stm32h7_tim_release_channel(stm32h7_tim_host *tim, uint8_t channel);
+os_result stm32h7_tim_claim_trgo(stm32h7_tim_host *tim);
+void stm32h7_tim_release_trgo(stm32h7_tim_host *tim);
+
 os_result stm32h7_tim_open_ref(stm32h7_tim_host *tim);
 os_result stm32h7_tim_close_ref(stm32h7_tim_host *tim);
-os_result stm32h7_tim_start_ref(stm32h7_tim_host *tim);
-os_result stm32h7_tim_stop_ref(stm32h7_tim_host *tim);
 
 os_result stm32h7_tim_channel_start_pwm(stm32h7_tim_host *tim,
                                         uint8_t channel,
@@ -76,7 +77,7 @@ os_result stm32h7_tim_set_period_and_ccr(stm32h7_tim_host *tim,
                                          bool use_pulse_ns,
                                          uint64_t pulse_ns,
                                          uint32_t *out_ccr);
-os_result stm32h7_tim_get_timing(const stm32h7_tim_host *tim,
+os_result stm32h7_tim_get_timing(stm32h7_tim_host *tim,
                                  uint32_t *out_clk_hz,
                                  uint32_t *out_psc,
                                  uint32_t *out_arr);

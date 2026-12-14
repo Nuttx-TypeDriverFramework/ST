@@ -10,6 +10,23 @@
 extern "C" {
 #endif
 
+typedef struct stm32h7_spi_cs_pin
+{
+  uint8_t port_index;
+  uint8_t line;
+  bool    active_high;
+} stm32h7_spi_cs_pin;
+
+static inline stm32h7_spi_cs_pin stm32h7_spi_cs_decode(uint32_t cs_id)
+{
+  stm32h7_spi_cs_pin out;
+
+  out.port_index  = (uint8_t)((cs_id >> 8u) & 0xFFu);
+  out.line        = (uint8_t)(cs_id & 0xFFu);
+  out.active_high = (cs_id & UINT32_C(0x10000)) != 0u;
+  return out;
+}
+
 #ifdef USE_HAL_DRIVER
 
 struct stm32h7_spi_driver_config
@@ -19,7 +36,7 @@ struct stm32h7_spi_driver_config
 
 typedef struct stm32h7_spi_priv_storage
 {
-  _Alignas(8) uint8_t opaque[240];
+  _Alignas(8) uint8_t opaque[248];
 } stm32h7_spi_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_spi_driver, struct stm32h7_spi_driver_config);

@@ -6,8 +6,8 @@ namespace ST.STM32.STM32H7.Host;
 
 public sealed record Wwdg : WdtNodeBase
 {
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
     public const byte DefaultNvicPriority = 8;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
@@ -130,11 +130,7 @@ public sealed record Wwdg : WdtNodeBase
 
         ctx.Claim(new ResourceKey("wwdg", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
 
-        if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"WWDG '{Name}' nvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"WWDG '{Name}' nvicPriority", NvicPriority);
     }
 
     public static DriverSupport Support(

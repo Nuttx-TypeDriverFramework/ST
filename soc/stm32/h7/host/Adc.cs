@@ -109,9 +109,14 @@ internal static class Stm32H7AdcHelpers
     internal const string LlBusHeader = Stm32H7Providers.LlBusHeader;
     internal const uint MinVrefUv = 1_600_000u;
     internal const uint MaxVrefUv = 3_600_000u;
+    internal const uint MinAdcClockHzV5 = 120_000u;
+    internal const uint MinAdcClockHzAdc3V90 = 140_000u;
     internal const uint MinVrefIntSampleNs = 4_300u;
     internal const uint MinTempSensorSampleNs = 9_000u;
     internal const uint MinVbatSampleNs = 9_000u;
+
+    internal static uint MinAdcClockHz(bool isAdc3V90) =>
+        isAdc3V90 ? MinAdcClockHzAdc3V90 : MinAdcClockHzV5;
 
     // Sample times in half-cycles (cycles * 2): index 0..7
     private static readonly uint[] Adc12SampleHalfCycles = [3u, 5u, 17u, 33u, 65u, 129u, 775u, 1621u];
@@ -413,7 +418,7 @@ internal static class Stm32H7AdcHelpers
         try
         {
             uint kerHz = clock.AdcKernelHz(adc);
-            return kerHz / 2u; // Async /2 prescaler (ADC_CLOCK_ASYNC_DIV2)
+            return kerHz / 2u; // Effective f_ADC = ker_hz / 2 across V5/V90/Rev Y/Rev V
         }
         catch (Exception ex) when (ex is InvalidDataException or DivideByZeroException)
         {
@@ -471,9 +476,15 @@ internal static class Stm32H7AdcHelpers
             return;
         }
 
+        uint minAdcClockHz = MinAdcClockHz(adc.IsAdc3V90);
         uint maxAdcClockHz = adc.Part.LineProfile.MaxAdcClockHz;
         fAdcHz = kerHz / 2u;
-        if (fAdcHz == 0u || fAdcHz > maxAdcClockHz)
+        if (fAdcHz < minAdcClockHz)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"{nodeLabel} ({adc.Name}) f_ADC ({fAdcHz} Hz from kernel {kerHz} Hz / 2) is below {minAdcClockHz} Hz {adc.Part.Part} minimum.");
+        }
+        else if (fAdcHz > maxAdcClockHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
                 $"{nodeLabel} ({adc.Name}) f_ADC ({fAdcHz} Hz from kernel {kerHz} Hz / 2) exceeds {maxAdcClockHz / 1_000_000u} MHz {adc.Part.Part} maximum.");
@@ -493,6 +504,15 @@ internal static class Stm32H7AdcHelpers
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
                 $"{nodeLabel} ({adc.Name}) requires a non-zero firmware ADC kernel clock (ClockPlan.AdcSource != None).");
+            return;
+        }
+
+        uint minAdcClockHz = MinAdcClockHz(adc.IsAdc3V90);
+        uint fwFAdcHz = fwKerHz / 2u;
+        if (fwFAdcHz < minAdcClockHz)
+        {
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
+                $"{nodeLabel} ({adc.Name}) firmware f_ADC ({fwFAdcHz} Hz from kernel {fwKerHz} Hz / 2) is below {minAdcClockHz} Hz {adc.Part.Part} minimum.");
             return;
         }
 
@@ -520,11 +540,11 @@ internal static class Stm32H7AdcHelpers
     {
         uint maxAdcKerHz = fwClock.Plan.MaxAdcKernelHz;
         if (fwClock.Plan.AdcSource == AdcClockSource.None ||
-            fwClock.Plan.AdcKerHz == 0u ||
+            fwClock.Plan.AdcKerHz / 2u < MinAdcClockHzV5 ||
             fwClock.Plan.AdcKerHz > maxAdcKerHz)
         {
             ctx.Error(source, "OSCFG_CLOCK_CONFLICT",
-                $"Firmware.AlsoSupport includes {driverSymbol}, which requires a valid firmware ADC kernel clock (0 < AdcKerHz <= {maxAdcKerHz / 1_000_000u} MHz).");
+                $"Firmware.AlsoSupport includes {driverSymbol}, which requires a valid firmware ADC kernel clock ({MinAdcClockHzV5 * 2u} Hz <= AdcKerHz <= {maxAdcKerHz / 1_000_000u} MHz).");
         }
     }
 
@@ -535,10 +555,9 @@ internal static class Stm32H7AdcHelpers
         SourceRef source,
         ValidationContext ctx)
     {
-        if (irqPriority is < 8 or > 15)
+        if (!Stm32H7Providers.ValidateNvicPriority(
+                ctx, source, $"{nodeLabel} ({adc.Name}) irqPriority", irqPriority))
         {
-            ctx.Error(source, "OSCFG_VALUE_RANGE",
-                $"{nodeLabel} ({adc.Name}) irqPriority ({irqPriority}) must be within kernel-allowed NVIC range 8..15.");
             return;
         }
 
@@ -883,7 +902,7 @@ public sealed record AdcChannel : AdcChannelNodeBase
         new CType("stm32h7_adc_ch_driver_config_t", Stm32H7AdcHelpers.AdcHeader),
         [
             new CField("parent_adc", new CRefNode(null!)),
-            new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, Stm32H7AdcHelpers.SixteenChannelSchemaArray)),
+            new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, Stm32H7AdcHelpers.SixteenChannelSchemaArray, CountField: "channel_count")),
             new CField("channel_count", new CInt(1, CIntKind.U32))
         ]);
 
@@ -983,7 +1002,7 @@ public sealed record AdcChannel : AdcChannelNodeBase
                     Driver.ConfigType,
                     [
                         new CField("parent_adc", CNull.Value),
-                        new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, [])),
+                        new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, [], CountField: "channel_count")),
                         new CField("channel_count", new CInt(0UL, CIntKind.U32))
                     ]);
             }
@@ -1002,7 +1021,7 @@ public sealed record AdcChannel : AdcChannelNodeBase
                 Driver.ConfigType,
                 [
                     new CField("parent_adc", new CRefNode(Parent)),
-                    new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items)),
+                    new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items, CountField: "channel_count")),
                     new CField("channel_count", new CInt((ulong)Channels.Count, CIntKind.U32))
                 ]);
         }
@@ -1123,7 +1142,7 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
             new CField("instance", new CInt(0UL, CIntKind.UIntPtr)),
             new CField("trigger_tim", new CRefNode(null!)),
             new CField("ring_buf", new CRefStorage(new StorageRequest("proto_adc_stream_ring", AdcStreamFamily.DefaultRingBytes, ChipCacheGeometry.MinDmaAlignBytes))),
-            new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, Stm32H7AdcHelpers.SixteenChannelSchemaArray)),
+            new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, Stm32H7AdcHelpers.SixteenChannelSchemaArray, CountField: "channel_count")),
             new CField("instance_number", new CInt(1, CIntKind.U32)),
             new CField("extsel", new CInt(0UL, CIntKind.Hex32)),
             new CField("ring_bytes", new CInt(AdcStreamFamily.DefaultRingBytes, CIntKind.U32)),
@@ -1182,6 +1201,8 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
 
     public override byte ResolutionBits => (byte)Resolution;
     public override byte ChannelCount => (byte)Math.Clamp(Channels?.Count ?? 0, 0, 255);
+    public override byte DmaMasterId =>
+        Dma is not null ? (byte)Dma.Controller.MasterId : (byte)0;
     public override AdcInputMode InputMode =>
         Channels is { Count: > 0 } && Channels[0] is not null
             ? Channels[0].InputMode
@@ -1251,11 +1272,9 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
             }
 
             string timInstName = Trigger?.Tim?.Instance?.Name ?? string.Empty;
-            var extsel = Part.LineProfile.Adc12TimTrgoExtsel.TryGetValue(timInstName, out var found)
-                ? found
-                : new AdcTimTrgoExtsel("ADC_EXTERNALTRIG_T6_TRGO", 0x000005A0UL);
-            string extselMacro = extsel.Macro;
-            ulong extselVal = extsel.Value;
+            CValue extselField = Part.LineProfile.Adc12TimTrgoExtsel.TryGetValue(timInstName, out var found)
+                ? new CIdent(found.Macro, Stm32H7AdcHelpers.HalHeader, found.Value, CIntKind.Hex32)
+                : new CInt(0UL, CIntKind.Hex32);
 
             return new CStruct(
                 Driver.ConfigType,
@@ -1263,9 +1282,9 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
                     new CField("instance", new CIdent(Instance.InstanceMacro + "_BASE", Stm32H7AdcHelpers.HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
                     new CField("trigger_tim", Trigger?.Tim is { } t ? new CRefNode(t) : CNull.Value),
                     new CField("ring_buf", (!UsesDynamicDmaRing && RingStorage is { } rs) ? new CRefStorage(rs) : CNull.Value),
-                    new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items)),
+                    new CField("channels", new CArray(Stm32H7AdcHelpers.ChannelHwType, items, CountField: "channel_count")),
                     new CField("instance_number", new CInt(Instance.InstanceNumber, CIntKind.U32)),
-                    new CField("extsel", new CIdent(extselMacro, Stm32H7AdcHelpers.HalHeader, extselVal, CIntKind.Hex32)),
+                    new CField("extsel", extselField),
                     new CField("ring_bytes", new CInt(EffectiveRingBytes, CIntKind.U32)),
                     new CField("channel_count", new CInt((ulong)count, CIntKind.U32)),
                     new CField("irqn", new CIdent(Instance.IrqMacro, Stm32H7AdcHelpers.HalHeader, unchecked((ulong)(long)Instance.InterruptNumber), CIntKind.I32)),
@@ -1478,6 +1497,12 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
         uint maxDevices = 1,
         uint? ringBytes = null,
         [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        AdcStreamFamily.Support(DriverRef, maxDevices, ringBytes, file, member);
+        [CallerMemberName] string member = "")
+    {
+        var sup = AdcStreamFamily.Support(DriverRef, maxDevices, ringBytes, file, member);
+        return sup with
+        {
+            ExtraConfigSymbols = [.. (sup.ExtraConfigSymbols ?? []), "STM32H7_TIM"]
+        };
+    }
 }

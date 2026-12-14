@@ -23,6 +23,8 @@
 #define CLEAR_REG(REG)        ((REG) = 0u)
 #define WRITE_REG(REG, VAL)   ((REG) = (VAL))
 #define READ_REG(REG)         ((REG))
+#define MODIFY_REG(REG, CLEARMASK, SETMASK) \
+  WRITE_REG((REG), (((READ_REG(REG)) & (~(CLEARMASK))) | (SETMASK)))
 
 static inline void __NOP(void) {}
 static inline void __DSB(void) {}
@@ -30,13 +32,16 @@ static inline void __ISB(void) {}
 
 typedef enum
 {
-  ADC_IRQn       = 18,
-  RTC_Alarm_IRQn = 41,
-  TIM6_DAC_IRQn  = 54,
-  LTDC_IRQn      = 88,
-  LTDC_ER_IRQn   = 89,
-  MDMA_IRQn      = 122,
-  ADC3_IRQn      = 127
+  ADC_IRQn        = 18,
+  FDCAN1_IT0_IRQn = 19,
+  FDCAN2_IT0_IRQn = 20,
+  RTC_Alarm_IRQn  = 41,
+  TIM6_DAC_IRQn   = 54,
+  LTDC_IRQn       = 88,
+  LTDC_ER_IRQn    = 89,
+  MDMA_IRQn       = 122,
+  ADC3_IRQn       = 127,
+  FDCAN3_IT0_IRQn = 159
 } IRQn_Type;
 
 typedef enum
@@ -66,18 +71,30 @@ typedef struct
   volatile uint32_t PSR;
   volatile uint32_t IR;
   volatile uint32_t IE;
+  volatile uint32_t ILE;
   volatile uint32_t TXBC;
   volatile uint32_t TXBRP;
   volatile uint32_t TXBTO;
+  volatile uint32_t TXBCF;
+  volatile uint32_t TXBTIE;
   volatile uint32_t RXF0S;
   volatile uint32_t RXF0A;
 } FDCAN_GlobalTypeDef;
 
 #define FDCAN_CCCR_INIT       UINT32_C(0x00000001)
 #define FDCAN_TXBC_TFQM       UINT32_C(0x40000000)
-#define FDCAN_PSR_EW          UINT32_C(0x00000040)
+#define FDCAN_PSR_LEC_Pos     0U
+#define FDCAN_PSR_LEC_Msk     UINT32_C(0x00000007)
+#define FDCAN_PSR_LEC         FDCAN_PSR_LEC_Msk
 #define FDCAN_PSR_EP          UINT32_C(0x00000020)
+#define FDCAN_PSR_EW          UINT32_C(0x00000040)
 #define FDCAN_PSR_BO          UINT32_C(0x00000080)
+#define FDCAN_PSR_DLEC_Pos    8U
+#define FDCAN_PSR_DLEC_Msk    UINT32_C(0x00000700)
+#define FDCAN_PSR_DLEC        FDCAN_PSR_DLEC_Msk
+#define FDCAN_PSR_TDCV_Pos    16U
+#define FDCAN_PSR_TDCV_Msk    UINT32_C(0x007F0000)
+#define FDCAN_PSR_TDCV        FDCAN_PSR_TDCV_Msk
 #define FDCAN_RXF0S_F0FL_Pos  0u
 #define FDCAN_RXF0S_F0FL      UINT32_C(0x0000007F)
 #define FDCAN_RXF0S_F0GI_Pos  8u
@@ -235,6 +252,8 @@ typedef struct
   volatile uint32_t IER;
   volatile uint32_t CR;
   volatile uint32_t CFGR;
+  volatile uint32_t PCSEL;
+  volatile uint32_t PCSEL_RES0;
   volatile uint32_t DR;
   bool              enabled;
   bool              conv_ongoing;
@@ -282,6 +301,50 @@ typedef struct
   volatile uint32_t CR2;
 } TIM_TypeDef;
 
+/* ---------- SYSCFG ---------- */
+typedef struct
+{
+  volatile uint32_t PMCR;
+  volatile uint32_t PWRCR;
+} SYSCFG_TypeDef;
+
+#ifndef SYSCFG_PWRCR_ODEN
+#  define SYSCFG_PWRCR_ODEN   UINT32_C(0x00000001)
+#endif
+
+/* ---------- CRS ---------- */
+typedef struct
+{
+  volatile uint32_t CR;
+  volatile uint32_t CFGR;
+  volatile uint32_t ISR;
+  volatile uint32_t ICR;
+} CRS_TypeDef;
+
+#define CRS_CR_CEN_Pos        (5U)
+#define CRS_CR_CEN_Msk        (UINT32_C(0x1) << CRS_CR_CEN_Pos)
+#define CRS_CR_CEN            CRS_CR_CEN_Msk
+#define CRS_CR_AUTOTRIMEN_Pos (6U)
+#define CRS_CR_AUTOTRIMEN_Msk (UINT32_C(0x1) << CRS_CR_AUTOTRIMEN_Pos)
+#define CRS_CR_AUTOTRIMEN     CRS_CR_AUTOTRIMEN_Msk
+#define CRS_CFGR_SYNCSRC_Pos  (28U)
+#define CRS_CFGR_SYNCSRC_Msk  (UINT32_C(0x3) << CRS_CFGR_SYNCSRC_Pos)
+#define CRS_CFGR_SYNCSRC      CRS_CFGR_SYNCSRC_Msk
+#define CRS_CFGR_SYNCSRC_0    (UINT32_C(0x1) << CRS_CFGR_SYNCSRC_Pos)
+#define CRS_CFGR_SYNCSRC_1    (UINT32_C(0x2) << CRS_CFGR_SYNCSRC_Pos)
+
+/* ---------- FMC SDRAM (Bank 5/6) ---------- */
+typedef struct
+{
+  volatile uint32_t SDCR[2];
+  volatile uint32_t SDTR[2];
+  volatile uint32_t SDRTR;
+} FMC_Bank5_6_TypeDef;
+
+#define FMC_SDRTR_CRE         UINT32_C(0x00000001)
+#define FMC_SDRTR_COUNT       UINT32_C(0x00003FFE)
+#define FMC_SDRTR_REIE        UINT32_C(0x00004000)
+
 /* ---------- RCC BDCR mask ---------- */
 #define RCC_BDCR_RTCSEL UINT32_C(0x00000300)
 
@@ -304,6 +367,9 @@ extern ADC_Common_TypeDef   g_mock_adc12_common;
 extern ADC_Common_TypeDef   g_mock_adc3_common;
 extern DAC_TypeDef          g_mock_dac1;
 extern RTC_TypeDef          g_mock_rtc;
+extern SYSCFG_TypeDef       g_mock_syscfg;
+extern CRS_TypeDef          g_mock_crs;
+extern FMC_Bank5_6_TypeDef  g_mock_fmc_sdram;
 
 #define FDCAN1         (&g_mock_fdcan1)
 #define FDCAN2         (&g_mock_fdcan2)
@@ -336,5 +402,14 @@ extern RTC_TypeDef          g_mock_rtc;
 #define ADC3           (&g_mock_adc3)
 #define DAC1           (&g_mock_dac1)
 #define RTC            (&g_mock_rtc)
+#ifndef SYSCFG
+#  define SYSCFG       (&g_mock_syscfg)
+#endif
+#ifndef CRS
+#  define CRS          (&g_mock_crs)
+#endif
+#ifndef FMC_Bank5_6_R
+#  define FMC_Bank5_6_R (&g_mock_fmc_sdram)
+#endif
 
 #endif /* __H7_MOCK_STM32H7_CMSIS_H */

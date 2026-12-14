@@ -547,13 +547,13 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
 {
     var h723 = STM32H723ZGT6.Chip;
 
-    // 14a. Exact PinAf merge counts (333 common + 133 H723 = 466; 333 common + 192 H743 = 525)
-    Check(Stm32H7BasePinAfData.CommonSignals.Count == 333,
-        $"Expected 333 common PinAf tuples, got {Stm32H7BasePinAfData.CommonSignals.Count}");
-    Check(H723PinAfData.Signals.Count == 466,
-        $"Expected 466 merged H723 PinAf tuples, got {H723PinAfData.Signals.Count}");
-    Check(H743PinAfData.Signals.Count == 525,
-        $"Expected 525 merged H743 PinAf tuples, got {H743PinAfData.Signals.Count}");
+    // 14a. Exact PinAf merge counts (403 common + 151 H723 = 554; 403 common + 136 H743 = 539)
+    Check(Stm32H7BasePinAfData.CommonSignals.Count == 403,
+        $"Expected 403 common PinAf tuples, got {Stm32H7BasePinAfData.CommonSignals.Count}");
+    Check(H723PinAfData.Signals.Count == 554,
+        $"Expected 554 merged H723 PinAf tuples, got {H723PinAfData.Signals.Count}");
+    Check(H743PinAfData.Signals.Count == 539,
+        $"Expected 539 merged H743 PinAf tuples, got {H743PinAfData.Signals.Count}");
 
     // 14b. Honest bondout provenance (no fake SHA-256 on datasheet-curated H743XIH6; real 64-hex SHA-256 on H723ZGT6 XML)
     Check(chip.SourceKind == BondoutSourceKind.DatasheetTable &&
@@ -829,8 +829,8 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         var badNode = new Dma2d("gfx_badprio", chip.DMA2D) { NvicPriority = badPrio };
         var pCtx = new ValidationContext();
         badNode.Validate(pCtx);
-        Check(pCtx.HasErrors && pCtx.Diagnostics.Any(d => d.Category == "OSCFG_VALUE_RANGE"),
-            $"DMA2D nvicPriority={badPrio} must fail OSCFG_VALUE_RANGE");
+        Check(pCtx.HasErrors && pCtx.Diagnostics.Any(d => d.Category == "OSCFG_IRQ_CONFLICT"),
+            $"DMA2D nvicPriority={badPrio} must fail OSCFG_IRQ_CONFLICT");
     }
 
     // 16d. Negative: cross-chip peripheral mismatch

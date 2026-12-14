@@ -20,11 +20,9 @@ struct stm32h7_eth_driver_config
   bool         rmii;
 };
 
-typedef struct stm32h7_eth_driver_config stm32h7_eth_driver_config_t;
-
 typedef struct stm32h7_eth_priv_storage
 {
-  _Alignas(32) uint8_t opaque[704];
+  _Alignas(32) uint8_t opaque[480];
 } stm32h7_eth_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_eth_driver, struct stm32h7_eth_driver_config);

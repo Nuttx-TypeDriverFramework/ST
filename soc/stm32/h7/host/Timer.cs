@@ -74,8 +74,8 @@ public sealed record Timer : TimerNodeBase, IStm32H7ClockConsumer
     public const uint ArrMax32Bit = 0xFFFFFFFFu;
     public const uint MinCounterSteps = 2u;
     public const uint MaxTimingErrorPercent = 1u;
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
     public const byte DefaultNvicPriority = 10;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
@@ -336,81 +336,19 @@ public sealed record Timer : TimerNodeBase, IStm32H7ClockConsumer
         out uint arr,
         out ulong actualPeriodNs,
         out uint errorPpm,
-        out string? errorReason)
-    {
-        psc = 0u;
-        arr = 1u;
-        actualPeriodNs = 0UL;
-        errorPpm = 0u;
-        errorReason = null;
-
-        if (timerClkHz == 0u)
-        {
-            errorReason = "timer kernel clock is 0 Hz.";
-            return false;
-        }
-
-        if (periodNs == 0UL)
-        {
-            errorReason = "periodNs must be greater than 0.";
-            return false;
-        }
-
-        UInt128 numerator = (UInt128)timerClkHz * periodNs;
-        UInt128 totalTicks = (numerator + 500_000_000UL) / 1_000_000_000UL;
-        if (totalTicks < MinCounterSteps)
-        {
-            errorReason = string.Create(
-                CultureInfo.InvariantCulture,
-                $"period {periodNs} ns at {timerClkHz} Hz yields only {totalTicks} timer tick(s), below minimum ({MinCounterSteps} steps).");
-            return false;
-        }
-
-        ulong arrMax = is32Bit ? ArrMax32Bit : ArrMax16Bit;
-        UInt128 arrPlus1Max = (UInt128)arrMax + 1UL;
-        UInt128 minDiv = (totalTicks + arrMax) / arrPlus1Max;
-        if (minDiv < 1UL)
-            minDiv = 1UL;
-
-        if (minDiv > 65_536UL)
-        {
-            errorReason = string.Create(
-                CultureInfo.InvariantCulture,
-                $"period {periodNs} ns at {timerClkHz} Hz requires prescaler divider {minDiv}, exceeding 16-bit PSC maximum (65536) for {(is32Bit ? "32-bit" : "16-bit")} timer.");
-            return false;
-        }
-
-        uint solvedPsc = (uint)(minDiv - 1UL);
-        UInt128 arrPlus1 = (totalTicks + (minDiv / 2UL)) / minDiv;
-        if (arrPlus1 < MinCounterSteps)
-            arrPlus1 = MinCounterSteps;
-        if (arrPlus1 > arrPlus1Max)
-            arrPlus1 = arrPlus1Max;
-
-        uint solvedArr = (uint)(arrPlus1 - 1UL);
-        UInt128 actualTicks = (UInt128)(solvedPsc + 1UL) * arrPlus1;
-        UInt128 actualNumerator = actualTicks * 1_000_000_000UL;
-        UInt128 diff = actualNumerator >= numerator
-            ? actualNumerator - numerator
-            : numerator - actualNumerator;
-
-        UInt128 errPpm128 = (diff * 1_000_000UL + (numerator / 2UL)) / numerator;
-        errorPpm = errPpm128 > uint.MaxValue ? uint.MaxValue : (uint)errPpm128;
-        UInt128 actualNs128 = (actualNumerator + (timerClkHz / 2u)) / timerClkHz;
-        actualPeriodNs = actualNs128 > ulong.MaxValue ? ulong.MaxValue : (ulong)actualNs128;
-
-        if (diff * 100UL > numerator * MaxTimingErrorPercent)
-        {
-            errorReason = string.Create(
-                CultureInfo.InvariantCulture,
-                $"period {periodNs} ns at {timerClkHz} Hz solves to actual {actualPeriodNs} ns (PSC={solvedPsc}, ARR={solvedArr}, error {errorPpm} ppm), exceeding {MaxTimingErrorPercent}% tolerance.");
-            return false;
-        }
-
-        psc = solvedPsc;
-        arr = solvedArr;
-        return true;
-    }
+        out string? errorReason) =>
+        Stm32H7TimPeriodSolver.TrySolve(
+            timerClkHz: timerClkHz,
+            periodNs: periodNs,
+            is32Bit: is32Bit,
+            arrMax: is32Bit ? ArrMax32Bit : ArrMax16Bit,
+            minSteps: MinCounterSteps,
+            maxErrorPercent: MaxTimingErrorPercent,
+            out psc,
+            out arr,
+            out actualPeriodNs,
+            out errorPpm,
+            out errorReason);
 
     public static bool TrySolveCapturePrescaler(
         uint timerClkHz,
@@ -534,11 +472,7 @@ public sealed record Timer : TimerNodeBase, IStm32H7ClockConsumer
         // Shared TIM physical ownership namespace with Tim (PWM / ADC_STREAM)
         ctx.Claim(new ResourceKey("tim", Instance.Name), Source, Name, "OSCFG_RESOURCE_CONFLICT");
 
-        if (NvicPriority is < MinNvicPriority or > MaxNvicPriority)
-        {
-            ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"Timer '{Name}' ({Instance.Name}) nvicPriority ({NvicPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"Timer '{Name}' ({Instance.Name}) nvicPriority", NvicPriority);
 
         if (!Enum.IsDefined(Speed))
         {

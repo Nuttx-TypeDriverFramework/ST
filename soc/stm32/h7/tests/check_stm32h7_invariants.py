@@ -8,6 +8,7 @@ Enforces:
      (must check return value; never bare `nxmutex_lock(...);` or `(void)nxmutex_lock(...)`).
   3. Pure LF line endings (zero CR / `\\r` bytes) across native/ and tests/.
   4. Zero parent-relative `#include "../..."` or `..\\` across native/ and tests/.
+  5. Zero `OS_TYPED_HOST_TEST` guards anywhere under modules/ST/soc/stm32/h7/native/.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ RE_MUTEX_CHECKED = re.compile(
 )
 RE_MUTEX_VOID_CAST = re.compile(r"\(\s*void\s*\)\s*nxmutex_lock\s*\(")
 RE_REL_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"][^>"]*\.\.[/\\]')
+RE_HOST_TEST_GUARD = re.compile(r"\bOS_TYPED_HOST_TEST\b")
 
 
 def strip_line_comment(line: str) -> str:
@@ -65,6 +67,11 @@ def main() -> int:
             continue
 
         lines = check_file_common(path, errors)
+        for lineno, raw_line in enumerate(lines, 1):
+            if RE_HOST_TEST_GUARD.search(raw_line):
+                errors.append(
+                    f"OS_TYPED_HOST_TEST forbidden in production native/: {path}:{lineno}: {raw_line.strip()}"
+                )
         if path.suffix != ".c":
             continue
 
@@ -126,7 +133,7 @@ def main() -> int:
         f"(scanned {native_c_count} native .c files, "
         f"{isr_sem_verified} ISR-posted SEM_PRIO_NONE semaphores, "
         f"{mutex_calls_verified} checked nxmutex_lock calls, "
-        f"0 CRLF, 0 '../' includes)"
+        f"0 OS_TYPED_HOST_TEST in native/, 0 CRLF, 0 '../' includes)"
     )
     return 0
 

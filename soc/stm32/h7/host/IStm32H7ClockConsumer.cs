@@ -85,6 +85,12 @@ internal static class Stm32H7AlsoSupportClockRegistry
             [Rng.DriverRef.ConfigSymbol] = Rng.ValidateAlsoSupportClock,
             [Dac.DriverRef.ConfigSymbol] = Dac.ValidateAlsoSupportClock,
             [Timer.DriverRef.ConfigSymbol] = Timer.ValidateAlsoSupportClock,
+            [Jpeg.DriverRef.ConfigSymbol] = Jpeg.ValidateAlsoSupportClock,
+            [Ltdc.DriverRef.ConfigSymbol] = Ltdc.ValidateAlsoSupportClock,
+            [Eth.DriverRef.ConfigSymbol] = Eth.ValidateAlsoSupportClock,
+            [Rtc.DriverRef.ConfigSymbol] = Rtc.ValidateAlsoSupportClock,
+            [Spi.DriverRef.ConfigSymbol] = Spi.ValidateAlsoSupportClock,
+            [Uart.DriverRef.ConfigSymbol] = Uart.ValidateAlsoSupportClock,
         };
 
     public static void Validate(

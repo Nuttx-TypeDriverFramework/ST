@@ -4,6 +4,7 @@ namespace ST.STM32.STM32H7.ConfigDescriptions;
 
 internal sealed class Stm32H7DriversMenu : Menu
 {
+    public Config<int> Stm32h7ExtIrqCount { get; private set; } = null!;
     public Config<bool> Stm32h7Uart { get; private set; } = null!;
     public Config<bool> Stm32h7Spi { get; private set; } = null!;
     public Config<bool> Stm32h7I2c { get; private set; } = null!;
@@ -31,13 +32,12 @@ internal sealed class Stm32H7DriversMenu : Menu
     public Config<bool> Stm32h7Dac { get; private set; } = null!;
     public Config<bool> Stm32h7Timer { get; private set; } = null!;
     public Config<bool> Stm32h7InternalFlash { get; private set; } = null!;
-    public Config<bool> Stm32h7UartDebug { get; private set; } = null!;
-    public Config<bool> Stm32h7SpiDebug { get; private set; } = null!;
-    public Config<bool> Stm32h7SdmmcDebug { get; private set; } = null!;
-    public Config<bool> Stm32h7EthDebug { get; private set; } = null!;
 
     internal Stm32H7DriversMenu()
     {
+        Stm32h7ExtIrqCount = this.Config<int>("STM32H7_EXT_IRQ_COUNT")
+            .Default(163);
+
         if (Symbols.TypedDriverFramework.Value)
         {
             Stm32h7Uart = this.Config<bool>("STM32H7_UART")
@@ -120,38 +120,6 @@ internal sealed class Stm32H7DriversMenu : Menu
 
             Stm32h7InternalFlash = this.Config<bool>("STM32H7_INTERNAL_FLASH")
                 .Default(false);
-
-            if (Stm32h7Uart.Value)
-            {
-                Stm32h7UartDebug = this.Config<bool>("STM32H7_UART_DEBUG")
-                    .Prompt("STM32H7 typed UART diagnostic counters")
-                    .Default(false)
-                    .Help("Optional software tuning flag visible only when STM32H7_UART is included by board.cs.");
-            }
-
-            if (Stm32h7Spi.Value)
-            {
-                Stm32h7SpiDebug = this.Config<bool>("STM32H7_SPI_DEBUG")
-                    .Prompt("STM32H7 typed SPI diagnostic counters")
-                    .Default(false)
-                    .Help("Optional software tuning flag visible only when STM32H7_SPI is included by board.cs.");
-            }
-
-            if (Stm32h7Sdmmc.Value)
-            {
-                Stm32h7SdmmcDebug = this.Config<bool>("STM32H7_SDMMC_DEBUG")
-                    .Prompt("STM32H7 typed SDMMC diagnostic counters")
-                    .Default(false)
-                    .Help("Optional software tuning flag visible only when STM32H7_SDMMC is included by board.cs.");
-            }
-
-            if (Stm32h7Eth.Value)
-            {
-                Stm32h7EthDebug = this.Config<bool>("STM32H7_ETH_DEBUG")
-                    .Prompt("STM32H7 typed ETH diagnostic counters")
-                    .Default(false)
-                    .Help("Optional software tuning flag visible only when STM32H7_ETH is included by board.cs.");
-            }
         }
     }
 }

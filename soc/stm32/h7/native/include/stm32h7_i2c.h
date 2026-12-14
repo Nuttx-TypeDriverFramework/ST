@@ -17,7 +17,6 @@ struct stm32h7_i2c_driver_config
   I2C_TypeDef *instance;
   uint32_t     instance_number; /* 1..5 */
   uint32_t     timingr;         /* Host-solved RM0468 TIMINGR */
-  uint32_t     speed_hz;        /* 100k / 400k / 1M */
   uint8_t      dnf;             /* 0..15 */
   bool         analog_filter;
   bool         fm_plus;
@@ -25,7 +24,7 @@ struct stm32h7_i2c_driver_config
 
 typedef struct stm32h7_i2c_priv_storage
 {
-  _Alignas(8) uint8_t opaque[208];
+  _Alignas(8) uint8_t opaque[224];
 } stm32h7_i2c_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_i2c_driver, struct stm32h7_i2c_driver_config);

@@ -12,7 +12,7 @@ extern "C" {
 
 #ifdef USE_HAL_DRIVER
 
-struct stm32h7_usb_device_hw_config
+struct stm32h7_usb_device_driver_config
 {
   USB_OTG_GlobalTypeDef *instance;            /* USB1_OTG_HS_PERIPH_BASE / USB2_OTG_FS_PERIPH_BASE */
   const uint16_t        *tx_fifo_words;       /* OS_DTB_FIELD_ARRAY (1..9 words) */
@@ -30,7 +30,7 @@ typedef struct stm32h7_usb_device_priv_storage
   _Alignas(32) uint8_t opaque[736];
 } stm32h7_usb_device_priv_storage;
 
-OS_DRIVER_DECLARE(stm32h7_usb_device_driver, struct stm32h7_usb_device_hw_config);
+OS_DRIVER_DECLARE(stm32h7_usb_device_driver, struct stm32h7_usb_device_driver_config);
 
 #endif /* USE_HAL_DRIVER */
 

@@ -29,6 +29,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "stm32h7_res_helpers.h"
 #include <stm32h7_cmsis.h>
 
 #define STM32H7_CRC_WIDTH_MASK \
@@ -44,16 +46,15 @@
 
 typedef struct stm32h7_crc_state
 {
-  os_crc_backend                          backend;
-  const os_device_desc                   *dev;
-  const struct stm32h7_crc_driver_config *cfg;
-  CRC_HandleTypeDef                       hcrc;
-  uint32_t                                last_poly;
-  uint32_t                                last_state;
-  uint8_t                                 last_width;
-  bool                                    last_reflect_in;
-  bool                                    clock_enabled;
-  bool                                    hw_configured;
+  os_crc_backend        backend;
+  const os_device_desc *dev;
+  CRC_HandleTypeDef     hcrc;
+  uint32_t              last_poly;
+  uint32_t              last_state;
+  uint8_t               last_width;
+  bool                  last_reflect_in;
+  bool                  clock_enabled;
+  bool                  hw_configured;
 } stm32h7_crc_state;
 
 _Static_assert(sizeof(stm32h7_crc_state) <= sizeof(stm32h7_crc_priv_storage),
@@ -71,13 +72,29 @@ static inline os_result crc_err(uint16_t code, os_crc_error_detail detail)
   return (os_result){ code, OS_DOMAIN_CRC, 0u, (uint32_t)detail };
 }
 
-static uint32_t stm32h7_crc_bitrev32(uint32_t x)
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_bitreverse32)
+#    define STM32H7_CRC_HAS_BUILTIN_BITREV 1
+#  else
+#    define STM32H7_CRC_HAS_BUILTIN_BITREV 0
+#  endif
+#else
+#  define STM32H7_CRC_HAS_BUILTIN_BITREV 0
+#endif
+
+static inline uint32_t stm32h7_crc_bitrev32(uint32_t x)
 {
+#if defined(__arm__) || defined(__thumb__)
+  return __RBIT(x);
+#elif STM32H7_CRC_HAS_BUILTIN_BITREV
+  return __builtin_bitreverse32(x);
+#else
   x = ((x & UINT32_C(0x55555555)) << 1u) | ((x >> 1u) & UINT32_C(0x55555555));
   x = ((x & UINT32_C(0x33333333)) << 2u) | ((x >> 2u) & UINT32_C(0x33333333));
   x = ((x & UINT32_C(0x0F0F0F0F)) << 4u) | ((x >> 4u) & UINT32_C(0x0F0F0F0F));
   x = ((x & UINT32_C(0x00FF00FF)) << 8u) | ((x >> 8u) & UINT32_C(0x00FF00FF));
   return (x << 16u) | (x >> 16u);
+#endif
 }
 
 static bool stm32h7_crc_map_width(uint8_t width_bits,
@@ -111,14 +128,34 @@ static bool stm32h7_crc_map_width(uint8_t width_bits,
     }
 }
 
+/* Shared handle init keeping REV_OUT strictly DISABLE (canonical LFSR domain). */
+static HAL_StatusTypeDef crc_apply_init(CRC_HandleTypeDef *hcrc,
+                                        uint32_t poly,
+                                        uint32_t poly_len,
+                                        uint32_t init_state,
+                                        bool reflect_in)
+{
+  hcrc->Init.DefaultPolynomialUse    = DEFAULT_POLYNOMIAL_DISABLE;
+  hcrc->Init.DefaultInitValueUse     = DEFAULT_INIT_VALUE_DISABLE;
+  hcrc->Init.GeneratingPolynomial    = poly;
+  hcrc->Init.CRCLength               = poly_len;
+  hcrc->Init.InitValue               = init_state;
+  hcrc->Init.InputDataInversionMode  = reflect_in
+                                         ? CRC_INPUTDATA_INVERSION_BYTE
+                                         : CRC_INPUTDATA_INVERSION_NONE;
+  hcrc->Init.OutputDataInversionMode = CRC_OUTPUTDATA_INVERSION_DISABLE;
+  hcrc->InputDataFormat              = CRC_INPUTDATA_FORMAT_BYTES;
+  return HAL_CRC_Init(hcrc);
+}
+
 static os_result stm32h7_crc_session_open(os_crc_backend *backend)
 {
   stm32h7_crc_state *st =
       OS_CONTAINER_OF(backend, stm32h7_crc_state, backend);
 
   OS_TRY(os_device_clock_enable(st->dev));
-  st->clock_enabled = true;
-  st->hw_configured = false;
+  st->clock_enabled        = true;
+  st->hw_configured        = false;
   __HAL_CRC_RESET_HANDLE_STATE(&st->hcrc);
   st->hcrc.InputDataFormat = CRC_INPUTDATA_FORMAT_BYTES;
   return OS_RESULT_OK;
@@ -149,6 +186,7 @@ static os_result stm32h7_crc_accumulate(os_crc_backend *backend,
   uint32_t poly_len = 0u;
   uint32_t mask = 0u;
   uint32_t dr;
+  bool same_poly;
 
   if (backend == NULL || cfg == NULL || data == NULL ||
       len == 0u || len > (size_t)UINT32_MAX || out_state == NULL)
@@ -179,22 +217,19 @@ static os_result stm32h7_crc_accumulate(os_crc_backend *backend,
     }
 
   init_state &= mask;
+  same_poly = st->hw_configured &&
+              st->last_width == cfg->width_bits &&
+              st->last_poly == cfg->poly &&
+              st->last_reflect_in == cfg->reflect_in;
 
-  if (st->hw_configured &&
-      st->last_width == cfg->width_bits &&
-      st->last_poly == cfg->poly &&
-      st->last_reflect_in == cfg->reflect_in &&
-      st->last_state == init_state)
+  if (same_poly && st->last_state == init_state)
     {
       /* Tier 1: same stream contiguous slice — zero register reconfig/reset */
       dr = HAL_CRC_Accumulate(&st->hcrc,
                               (uint32_t *)(uintptr_t)data,
                               (uint32_t)len);
     }
-  else if (st->hw_configured &&
-           st->last_width == cfg->width_bits &&
-           st->last_poly == cfg->poly &&
-           st->last_reflect_in == cfg->reflect_in)
+  else if (same_poly)
     {
       /* Tier 2: same polynomial/width/REV_IN, switched stream init state */
       st->hcrc.Init.InitValue = init_state;
@@ -205,19 +240,9 @@ static os_result stm32h7_crc_accumulate(os_crc_backend *backend,
     }
   else
     {
-      /* Tier 3: reconfigure polynomial / width / REV_IN; REV_OUT stays DISABLE */
-      st->hcrc.Init.DefaultPolynomialUse    = DEFAULT_POLYNOMIAL_DISABLE;
-      st->hcrc.Init.DefaultInitValueUse     = DEFAULT_INIT_VALUE_DISABLE;
-      st->hcrc.Init.GeneratingPolynomial    = cfg->poly;
-      st->hcrc.Init.CRCLength               = poly_len;
-      st->hcrc.Init.InitValue               = init_state;
-      st->hcrc.Init.InputDataInversionMode  = cfg->reflect_in
-                                                ? CRC_INPUTDATA_INVERSION_BYTE
-                                                : CRC_INPUTDATA_INVERSION_NONE;
-      st->hcrc.Init.OutputDataInversionMode = CRC_OUTPUTDATA_INVERSION_DISABLE;
-      st->hcrc.InputDataFormat              = CRC_INPUTDATA_FORMAT_BYTES;
-
-      if (HAL_CRC_Init(&st->hcrc) != HAL_OK)
+      /* Tier 3: reconfigure polynomial / width / REV_IN */
+      if (crc_apply_init(&st->hcrc, cfg->poly, poly_len,
+                         init_state, cfg->reflect_in) != HAL_OK)
         {
           __HAL_CRC_RESET_HANDLE_STATE(&st->hcrc);
           st->hw_configured = false;
@@ -236,7 +261,7 @@ static os_result stm32h7_crc_accumulate(os_crc_backend *backend,
 
   dr &= mask;
   st->last_state = dr;
-  *out_state = dr;
+  *out_state     = dr;
   return OS_RESULT_OK;
 }
 
@@ -259,16 +284,8 @@ static os_result stm32h7_crc_probe_silicon(stm32h7_crc_state *st)
   OS_TRY(os_device_clock_enable(st->dev));
 
   __HAL_CRC_RESET_HANDLE_STATE(&st->hcrc);
-  st->hcrc.Init.DefaultPolynomialUse    = DEFAULT_POLYNOMIAL_DISABLE;
-  st->hcrc.Init.DefaultInitValueUse     = DEFAULT_INIT_VALUE_DISABLE;
-  st->hcrc.Init.GeneratingPolynomial    = DEFAULT_CRC32_POLY;
-  st->hcrc.Init.CRCLength               = CRC_POLYLENGTH_32B;
-  st->hcrc.Init.InitValue               = DEFAULT_CRC_INITVALUE;
-  st->hcrc.Init.InputDataInversionMode  = CRC_INPUTDATA_INVERSION_BYTE;
-  st->hcrc.Init.OutputDataInversionMode = CRC_OUTPUTDATA_INVERSION_DISABLE;
-  st->hcrc.InputDataFormat              = CRC_INPUTDATA_FORMAT_BYTES;
-
-  hal_rc = HAL_CRC_Init(&st->hcrc);
+  hal_rc = crc_apply_init(&st->hcrc, DEFAULT_CRC32_POLY, CRC_POLYLENGTH_32B,
+                          DEFAULT_CRC_INITVALUE, true);
   if (hal_rc == HAL_OK)
     {
       uint32_t dr = HAL_CRC_Calculate(&st->hcrc,
@@ -298,7 +315,6 @@ static os_result stm32h7_crc_probe(
     const struct stm32h7_crc_driver_config *cfg)
 {
   stm32h7_crc_state *st;
-  uint64_t hz = 0u;
   os_result rc;
 
   if (dev == NULL || cfg == NULL || dev->family != OS_FAMILY_CRC ||
@@ -320,7 +336,6 @@ static os_result stm32h7_crc_probe(
   st = (stm32h7_crc_state *)(uintptr_t)dev->drv_priv;
   memset(st, 0, sizeof(*st));
   st->dev           = dev;
-  st->cfg           = cfg;
   /* Must assign Instance before any HAL_CRC_* call. */
   st->hcrc.Instance = cfg->instance;
 
@@ -331,19 +346,12 @@ static os_result stm32h7_crc_probe(
       return rc;
     }
 
-  if (os_device_clock_rate_hz(dev, 0u, &hz).code != OS_OK || hz == 0u)
-    {
-      hz = (uint64_t)HAL_RCC_GetHCLKFreq();
-    }
-
   st->backend.ops               = &g_stm32h7_crc_ops;
   st->backend.info.width_mask   = STM32H7_CRC_WIDTH_MASK;
   st->backend.info.caps         = STM32H7_CRC_CAPS;
   st->backend.info.default_poly = DEFAULT_CRC32_POLY;
   st->backend.info.default_init = DEFAULT_CRC_INITVALUE;
-  st->backend.info.clock_hz     = (hz > (uint64_t)UINT32_MAX)
-                                    ? UINT32_MAX
-                                    : (uint32_t)hz;
+  st->backend.info.clock_hz     = stm32h7_clock_rate_or_hclk_u32(dev);
 
   rc = os_crc_register_device(dev, &st->backend);
   if (rc.code != OS_OK)

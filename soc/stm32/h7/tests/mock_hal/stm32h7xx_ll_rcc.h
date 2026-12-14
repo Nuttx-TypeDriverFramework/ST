@@ -12,6 +12,7 @@ uint32_t LL_RCC_PLL3_GetR(void);
 void     LL_RCC_PLL3_Disable(void);
 void     LL_RCC_PLL3_SetR(uint32_t r);
 void     LL_RCC_PLL3R_Enable(void);
+extern void LL_RCC_PLL3R_Disable(void);
 void     LL_RCC_PLL3_Enable(void);
 
 uint32_t LL_RCC_LSE_IsReady(void);

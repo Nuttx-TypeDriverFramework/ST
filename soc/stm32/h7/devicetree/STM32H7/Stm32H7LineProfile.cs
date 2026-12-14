@@ -49,10 +49,19 @@ public sealed class Stm32H7LineProfile
         uint maxFmcSdclkHz,
         ulong maxPll3WideVcoHz,
         bool hasQuadspi = false,
+        bool hasOctospi = false,
+        bool hasJpeg = false,
         byte flashBankCount = 1,
         uint flashSectorBytes = 128u * 1024u,
         uint flashWordBytes = 32u,
-        IReadOnlyDictionary<string, DacTimTrgoTrigger>? dac1TimTrgoTriggers = null)
+        IReadOnlyDictionary<string, DacTimTrgoTrigger>? dac1TimTrgoTriggers = null,
+        uint maxSpi123KernelHz = 250_000_000u,
+        uint maxSpi456KernelHz = 125_000_000u,
+        uint maxSdmmcKernelHz = 200_000_000u,
+        uint? maxFmcSdclkVos0Hz = null,
+        uint? maxFmcSdclkVos1Hz = null,
+        uint? maxFmcSdclkVos2Hz = null,
+        uint? maxFmcSdclkVos3Hz = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(lineName);
         ArgumentNullException.ThrowIfNull(adc12TimTrgoExtsel);
@@ -90,8 +99,17 @@ public sealed class Stm32H7LineProfile
         MaxAdcKernelHz = maxAdcKernelHz;
         MaxFdcanKernelHz = maxFdcanKernelHz;
         MaxFmcSdclkHz = maxFmcSdclkHz;
+        MaxFmcSdclkVos0Hz = maxFmcSdclkVos0Hz ?? maxFmcSdclkHz;
+        MaxFmcSdclkVos1Hz = maxFmcSdclkVos1Hz ?? Math.Min(maxFmcSdclkHz, 100_000_000u);
+        MaxFmcSdclkVos2Hz = maxFmcSdclkVos2Hz ?? Math.Min(maxFmcSdclkHz, 75_000_000u);
+        MaxFmcSdclkVos3Hz = maxFmcSdclkVos3Hz ?? Math.Min(maxFmcSdclkHz, 42_500_000u);
+        MaxSpi123KernelHz = maxSpi123KernelHz;
+        MaxSpi456KernelHz = maxSpi456KernelHz;
+        MaxSdmmcKernelHz = maxSdmmcKernelHz;
         MaxPll3WideVcoHz = maxPll3WideVcoHz;
         HasQuadspi = hasQuadspi;
+        HasOctospi = hasOctospi;
+        HasJpeg = hasJpeg;
         FlashBankCount = flashBankCount;
         FlashSectorSizeBytes = flashSectorBytes;
         FlashWordBytes = flashWordBytes;
@@ -105,9 +123,27 @@ public sealed class Stm32H7LineProfile
     public uint MaxAdcClockHz => MaxAdcKernelHz / 2u;
     public uint MaxFdcanKernelHz { get; }
     public uint MaxFmcSdclkHz { get; }
+    public uint MaxFmcSdclkVos0Hz { get; }
+    public uint MaxFmcSdclkVos1Hz { get; }
+    public uint MaxFmcSdclkVos2Hz { get; }
+    public uint MaxFmcSdclkVos3Hz { get; }
+    public uint MaxSpi123KernelHz { get; }
+    public uint MaxSpi456KernelHz { get; }
+    public uint MaxSdmmcKernelHz { get; }
     public ulong MaxPll3WideVcoHz { get; }
     public bool HasQuadspi { get; }
+    public bool HasOctospi { get; }
+    public bool HasJpeg { get; }
     public byte FlashBankCount { get; }
     public uint FlashSectorSizeBytes { get; }
     public uint FlashWordBytes { get; }
+
+    public uint MaxFmcSdclkHzForVos(Stm32H7VosScale vos) => vos switch
+    {
+        Stm32H7VosScale.Scale0 => MaxFmcSdclkVos0Hz,
+        Stm32H7VosScale.Scale1 => MaxFmcSdclkVos1Hz,
+        Stm32H7VosScale.Scale2 => MaxFmcSdclkVos2Hz,
+        Stm32H7VosScale.Scale3 => MaxFmcSdclkVos3Hz,
+        _ => 0u
+    };
 }

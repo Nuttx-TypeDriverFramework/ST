@@ -90,8 +90,8 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
     public const uint MaxBufferedSampleHz = 1_000_000u;
     public const uint MaxUnbufferedSampleHz = 2_000_000u;
     public const uint MaxDmaStreamSamples = 65_535u;
-    public const byte MinNvicPriority = 8;
-    public const byte MaxNvicPriority = 15;
+    public const byte MinNvicPriority = Stm32H7Providers.MinNvicPriority;
+    public const byte MaxNvicPriority = Stm32H7Providers.MaxNvicPriority;
     public const byte DefaultNvicPriority = 10;
 
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
@@ -116,7 +116,7 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
         [
             new CField("instance",      new CInt(0UL, CIntKind.UIntPtr)),
             new CField("trigger_tim",   new CRefNode(null!)),
-            new CField("channels",      new CArray(ChannelHwType, [ChannelHwSchema, ChannelHwSchema])),
+            new CField("channels",      new CArray(ChannelHwType, [ChannelHwSchema, ChannelHwSchema], CountField: "channel_count")),
             new CField("channel_count", new CInt(1UL, CIntKind.U32)),
             new CField("tim_trigger",   new CInt(0UL, CIntKind.Hex32)),
             new CField("has_dma",       new CBool(false))
@@ -333,7 +333,7 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
                 [
                     new CField("instance",      new CIdent(Instance.RegisterBaseMacro, HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
                     new CField("trigger_tim",   HasDmaStream && Trigger?.Tim is { } t ? new CRefNode(t) : CNull.Value),
-                    new CField("channels",      new CArray(ChannelHwType, items)),
+                    new CField("channels",      new CArray(ChannelHwType, items, CountField: "channel_count")),
                     new CField("channel_count", new CInt((ulong)count, CIntKind.U32)),
                     new CField("tim_trigger",   timTriggerVal),
                     new CField("has_dma",       new CBool(HasDmaStream))
@@ -456,11 +456,7 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
                     $"DAC '{Name}' ({Instance.Name}) resides in D2 APB1 domain and requires DMA1 or DMA2 (BDMA is not supported).");
             }
 
-            if (IrqPriority is < MinNvicPriority or > MaxNvicPriority)
-            {
-                ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                    $"DAC '{Name}' IrqPriority ({IrqPriority}) must be within [{MinNvicPriority}..{MaxNvicPriority}].");
-            }
+            Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"DAC '{Name}' IrqPriority", IrqPriority);
 
             if (!Trigger.Tim.TrgoUpdate)
             {
@@ -555,7 +551,13 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
         bool withDma = false,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        DacFamily.Support(DriverRef, maxDevices, withDma, file: file, member: member);
+        DacFamily.Support(
+            DriverRef,
+            maxDevices,
+            withDma,
+            extraConfigSymbols: withDma ? ["STM32H7_TIM"] : null,
+            file: file,
+            member: member);
 
     private bool HasAnyBufferedChannel()
     {

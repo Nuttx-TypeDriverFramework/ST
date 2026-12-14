@@ -8,16 +8,15 @@
  *    read-only inline LL_DMA2D_Get* probe helpers (zero raw register writes).
  *  - Always programs DMA2D_LOM_BYTES so byte-granular line offsets (including
  *    64 B padded RGB888 strides where stride % 3 != 0) execute natively.
- *  - Probe verifies Chrom-ART v2 capabilities (LOM byte mode, MODE[2] fixed
- *    FG blend, and 16-bit 0xFFFF line offset) fail-closed before registration.
+ *  - Probe validates DMA2D_IRQn before verifying Chrom-ART v2 capabilities
+ *    (LOM byte mode, MODE[2] fixed FG blend, 16-bit 0xFFFF line offset).
  *  - AXI INI5 stays at hardware reset QoS 0 (strictly below LTDC INI6 = 15),
  *    optionally throttled via declarative AMTCR dead_time_cycles (0..255).
  *  - Faulted session_close() invokes locked stm32h7_ll_bus_clock_control()
  *    pulse-reset FIRST so HAL_DMA2D_DeInit() never re-stalls for 1000 ms.
  *  - Strict lock hierarchy: family priv->lock < st->lock (released before
  *    calling os_gfx2d_backend_on_done()).
- *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); zero large stack
- *    temporaries (Init and LayerCfg fields written in-place).
+ *  - Zero static g_*[MAX_N] pools (OS_DRIVER_WITH_PRIV); small stack frames.
  */
 #include <nuttx/config.h>
 #include <nuttx/irq.h>
@@ -35,6 +34,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "stm32h7_res_helpers.h"
 #include <stm32h7_cmsis.h>
 #include <stm32h7xx_ll_dma2d.h>
 
@@ -92,6 +93,49 @@ _Static_assert(sizeof(stm32h7_dma2d_state) <= sizeof(stm32h7_dma2d_priv_storage)
 _Static_assert(_Alignof(stm32h7_dma2d_state) <= _Alignof(stm32h7_dma2d_priv_storage),
                "stm32h7_dma2d_priv_storage alignment insufficient");
 
+typedef struct dma2d_fmt_entry
+{
+  os_pixel_format fmt;
+  uint32_t        out_cm;
+  uint32_t        in_cm;
+  bool            has_out;
+} dma2d_fmt_entry;
+
+typedef struct dma2d_op_plan
+{
+  os_pixel_format dst_fmt;
+  os_pixel_format fg_fmt;
+  os_pixel_format bg_fmt;
+  uint32_t        mode;
+  uint32_t        dst_cm;
+  uint32_t        fg_cm;
+  uint32_t        bg_cm;
+  uint32_t        dst_off;
+  uint32_t        fg_off;
+  uint32_t        bg_off;
+  uint32_t        out_rb_swap;
+  uint32_t        color_alpha;
+  uint32_t        src1;
+  uint32_t        src2;
+  bool            cfg_fg;
+  bool            cfg_bg;
+  bool            use_blend;
+} dma2d_op_plan;
+
+static const dma2d_fmt_entry k_dma2d_formats[10] =
+{
+  { OS_PIXEL_FMT_RGB565,   DMA2D_OUTPUT_RGB565,   DMA2D_INPUT_RGB565,   true  },
+  { OS_PIXEL_FMT_RGB888,   DMA2D_OUTPUT_RGB888,   DMA2D_INPUT_RGB888,   true  },
+  { OS_PIXEL_FMT_BGR888,   DMA2D_OUTPUT_RGB888,   DMA2D_INPUT_RGB888,   true  },
+  { OS_PIXEL_FMT_XRGB8888, DMA2D_OUTPUT_ARGB8888, DMA2D_INPUT_ARGB8888, true  },
+  { OS_PIXEL_FMT_ARGB8888, DMA2D_OUTPUT_ARGB8888, DMA2D_INPUT_ARGB8888, true  },
+  { OS_PIXEL_FMT_XBGR8888, DMA2D_OUTPUT_ARGB8888, DMA2D_INPUT_ARGB8888, true  },
+  { OS_PIXEL_FMT_ABGR8888, DMA2D_OUTPUT_ARGB8888, DMA2D_INPUT_ARGB8888, true  },
+  { OS_PIXEL_FMT_ARGB1555, DMA2D_OUTPUT_ARGB1555, DMA2D_INPUT_ARGB1555, true  },
+  { OS_PIXEL_FMT_ARGB4444, DMA2D_OUTPUT_ARGB4444, DMA2D_INPUT_ARGB4444, true  },
+  { OS_PIXEL_FMT_A8,       0u,                    DMA2D_INPUT_A8,       false }
+};
+
 static inline os_result dma2d_res(uint16_t code)
 {
   return (os_result){ code, OS_DOMAIN_GFX2D, 0u, 0u };
@@ -100,16 +144,6 @@ static inline os_result dma2d_res(uint16_t code)
 static inline os_result dma2d_err(uint16_t code, os_gfx2d_error_detail detail)
 {
   return (os_result){ code, OS_DOMAIN_GFX2D, 0u, (uint32_t)detail };
-}
-
-static inline bool dma2d_addr_fits_u32(uintptr_t addr)
-{
-#if UINTPTR_MAX > UINT32_MAX
-  return addr <= (uintptr_t)UINT32_MAX;
-#else
-  (void)addr;
-  return true;
-#endif
 }
 
 static inline bool dma2d_is_xrgb(os_pixel_format fmt)
@@ -122,90 +156,83 @@ static inline uint32_t dma2d_rb_swap(os_pixel_format fmt)
   return os_pixel_format_is_bgr(fmt) ? DMA2D_RB_SWAP : DMA2D_RB_REGULAR;
 }
 
-static bool dma2d_map_output_format(os_pixel_format fmt, uint32_t *out_cm)
+static const dma2d_fmt_entry *dma2d_find_format(os_pixel_format fmt)
 {
-  switch (fmt)
+  size_t i;
+
+  for (i = 0u; i < sizeof(k_dma2d_formats) / sizeof(k_dma2d_formats[0]); i++)
     {
-      case OS_PIXEL_FMT_RGB565:
-        *out_cm = DMA2D_OUTPUT_RGB565;
-        return true;
-      case OS_PIXEL_FMT_RGB888:
-      case OS_PIXEL_FMT_BGR888:
-        *out_cm = DMA2D_OUTPUT_RGB888;
-        return true;
-      case OS_PIXEL_FMT_XRGB8888:
-      case OS_PIXEL_FMT_ARGB8888:
-      case OS_PIXEL_FMT_XBGR8888:
-      case OS_PIXEL_FMT_ABGR8888:
-        *out_cm = DMA2D_OUTPUT_ARGB8888;
-        return true;
-      case OS_PIXEL_FMT_ARGB1555:
-        *out_cm = DMA2D_OUTPUT_ARGB1555;
-        return true;
-      case OS_PIXEL_FMT_ARGB4444:
-        *out_cm = DMA2D_OUTPUT_ARGB4444;
-        return true;
-      default:
-        return false;
+      if (k_dma2d_formats[i].fmt == fmt)
+        {
+          return &k_dma2d_formats[i];
+        }
     }
+
+  return NULL;
 }
 
-static bool dma2d_map_input_color_format(os_pixel_format fmt, uint32_t *out_cm)
+static os_result dma2d_prep_surface(uintptr_t addr,
+                                    uint32_t stride_bytes,
+                                    uint16_t width,
+                                    uint16_t height,
+                                    os_pixel_format fmt,
+                                    bool is_output,
+                                    bool expect_a8,
+                                    uint32_t *out_cm,
+                                    uint32_t *out_off)
 {
-  switch (fmt)
-    {
-      case OS_PIXEL_FMT_RGB565:
-        *out_cm = DMA2D_INPUT_RGB565;
-        return true;
-      case OS_PIXEL_FMT_RGB888:
-      case OS_PIXEL_FMT_BGR888:
-        *out_cm = DMA2D_INPUT_RGB888;
-        return true;
-      case OS_PIXEL_FMT_XRGB8888:
-      case OS_PIXEL_FMT_ARGB8888:
-      case OS_PIXEL_FMT_XBGR8888:
-      case OS_PIXEL_FMT_ABGR8888:
-        *out_cm = DMA2D_INPUT_ARGB8888;
-        return true;
-      case OS_PIXEL_FMT_ARGB1555:
-        *out_cm = DMA2D_INPUT_ARGB1555;
-        return true;
-      case OS_PIXEL_FMT_ARGB4444:
-        *out_cm = DMA2D_INPUT_ARGB4444;
-        return true;
-      default:
-        return false;
-    }
-}
-
-static bool dma2d_calc_line_offset(uint32_t stride_bytes,
-                                   uint16_t width,
-                                   os_pixel_format fmt,
-                                   uint32_t *out_offset)
-{
-  uint32_t bpp = os_pixel_format_bpp(fmt);
+  const dma2d_fmt_entry *entry;
+  uint32_t bpp;
   uint32_t row_bytes;
   uint32_t offset;
+  uint64_t span64;
 
-  if (bpp == 0u)
+  if (!stm32h7_addr_fits_u32(addr, 1u))
     {
-      return false;
+      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_GEOMETRY);
     }
 
-  row_bytes = (uint32_t)width * bpp;
-  if (stride_bytes < row_bytes)
+  entry = dma2d_find_format(fmt);
+  if (expect_a8)
     {
-      return false;
+      if (entry == NULL || entry->has_out)
+        {
+          return dma2d_err(OS_UNSUPPORTED, OS_GFX2D_ERR_FORMAT_MISMATCH);
+        }
+      *out_cm = entry->in_cm;
+    }
+  else
+    {
+      if (entry == NULL || !entry->has_out)
+        {
+          return dma2d_err(OS_UNSUPPORTED, OS_GFX2D_ERR_FORMAT_MISMATCH);
+        }
+      *out_cm = is_output ? entry->out_cm : entry->in_cm;
+    }
+
+  bpp = os_pixel_format_bpp(fmt);
+  row_bytes = (uint32_t)width * bpp;
+  if (bpp == 0u || stride_bytes < row_bytes)
+    {
+      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_STRIDE_OVERFLOW);
     }
 
   offset = stride_bytes - row_bytes;
   if (offset > STM32H7_DMA2D_MAX_LINE_OFFSET)
     {
-      return false;
+      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_STRIDE_OVERFLOW);
     }
 
-  *out_offset = offset;
-  return true;
+  span64 = (uint64_t)stride_bytes * (uint64_t)(height - 1u) +
+           (uint64_t)row_bytes;
+  if (span64 > (uint64_t)SIZE_MAX ||
+      !stm32h7_addr_fits_u32(addr, (size_t)span64))
+    {
+      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_GEOMETRY);
+    }
+
+  *out_off = offset;
+  return OS_RESULT_OK;
 }
 
 /* R2M bypasses the output PFC (OPFCCR.RBS is ignored in R2M per RM0433
@@ -339,57 +366,48 @@ static void dma2d_cfg_mask_layer(DMA2D_LayerCfgTypeDef *layer,
   layer->ChromaSubSampling = DMA2D_NO_CSS;
 }
 
-static void stm32h7_dma2d_on_hal_cplt(DMA2D_HandleTypeDef *hdma2d)
+static void dma2d_finish_xfer(DMA2D_HandleTypeDef *hdma2d, bool is_error)
 {
   stm32h7_dma2d_state *st =
       OS_CONTAINER_OF(hdma2d, stm32h7_dma2d_state, hdma2d);
   irqstate_t flags;
+  os_result status = OS_RESULT_OK;
   bool notify;
 
-  flags = spin_lock_irqsave(&st->lock);
+  flags  = spin_lock_irqsave(&st->lock);
   notify = st->hw_active;
   if (notify)
     {
       st->hw_active = false;
       __HAL_DMA2D_DISABLE_IT(hdma2d, STM32H7_DMA2D_XFER_ITS);
       __HAL_DMA2D_CLEAR_FLAG(hdma2d, STM32H7_DMA2D_ALL_FLAGS);
-    }
-  spin_unlock_irqrestore(&st->lock, flags);
-
-  if (notify)
-    {
-      os_gfx2d_backend_on_done(&st->backend, OS_RESULT_OK);
-    }
-}
-
-static void stm32h7_dma2d_on_hal_error(DMA2D_HandleTypeDef *hdma2d)
-{
-  stm32h7_dma2d_state *st =
-      OS_CONTAINER_OF(hdma2d, stm32h7_dma2d_state, hdma2d);
-  irqstate_t flags;
-  os_gfx2d_error_detail detail = OS_GFX2D_ERR_BUS_ERROR;
-  bool notify;
-
-  flags = spin_lock_irqsave(&st->lock);
-  notify = st->hw_active;
-  if (notify)
-    {
-      uint32_t hal_err = HAL_DMA2D_GetError(hdma2d);
-      st->hw_active = false;
-      __HAL_DMA2D_DISABLE_IT(hdma2d, STM32H7_DMA2D_XFER_ITS);
-      __HAL_DMA2D_CLEAR_FLAG(hdma2d, STM32H7_DMA2D_ALL_FLAGS);
-      if ((hal_err & HAL_DMA2D_ERROR_CE) != 0u &&
-          (hal_err & HAL_DMA2D_ERROR_TE) == 0u)
+      if (is_error)
         {
-          detail = OS_GFX2D_ERR_CONFIG_ERROR;
+          uint32_t hal_err = HAL_DMA2D_GetError(hdma2d);
+          os_gfx2d_error_detail detail =
+              ((hal_err & HAL_DMA2D_ERROR_CE) != 0u &&
+               (hal_err & HAL_DMA2D_ERROR_TE) == 0u)
+                ? OS_GFX2D_ERR_CONFIG_ERROR
+                : OS_GFX2D_ERR_BUS_ERROR;
+          status = dma2d_err(OS_IO_ERROR, detail);
         }
     }
   spin_unlock_irqrestore(&st->lock, flags);
 
   if (notify)
     {
-      os_gfx2d_backend_on_done(&st->backend, dma2d_err(OS_IO_ERROR, detail));
+      os_gfx2d_backend_on_done(&st->backend, status);
     }
+}
+
+static void stm32h7_dma2d_on_hal_cplt(DMA2D_HandleTypeDef *hdma2d)
+{
+  dma2d_finish_xfer(hdma2d, false);
+}
+
+static void stm32h7_dma2d_on_hal_error(DMA2D_HandleTypeDef *hdma2d)
+{
+  dma2d_finish_xfer(hdma2d, true);
 }
 
 static void stm32h7_dma2d_isr(os_irq_listener *listener)
@@ -403,8 +421,7 @@ static void stm32h7_dma2d_isr(os_irq_listener *listener)
     }
 
   HAL_DMA2D_IRQHandler(&st->hdma2d);
-  /* ARM AN321 §4.2: ensure posted IFCR write completes before IRQ exit. */
-  __DSB();
+  /* Trailing AN321 __DSB() is centralized in stm32h7_irq_trampoline(). */
 }
 
 static os_result stm32h7_dma2d_session_open(os_gfx2d_backend *backend)
@@ -447,24 +464,17 @@ static os_result stm32h7_dma2d_session_open(os_gfx2d_backend *backend)
   /* Unconditionally program AMTCR so dead-time state is deterministic across
    * sessions and post-fault RCC resets.
    */
-  if (st->cfg->dead_time_cycles > 0u)
+  hal_rc = HAL_DMA2D_ConfigDeadTime(&st->hdma2d, st->cfg->dead_time_cycles);
+  if (hal_rc == HAL_OK)
     {
-      if (HAL_DMA2D_ConfigDeadTime(&st->hdma2d,
-                                   st->cfg->dead_time_cycles) != HAL_OK ||
-          HAL_DMA2D_EnableDeadTime(&st->hdma2d) != HAL_OK)
-        {
-          rc = dma2d_res(OS_IO_ERROR);
-          goto err_rollback;
-        }
+      hal_rc = (st->cfg->dead_time_cycles > 0u)
+                 ? HAL_DMA2D_EnableDeadTime(&st->hdma2d)
+                 : HAL_DMA2D_DisableDeadTime(&st->hdma2d);
     }
-  else
+  if (hal_rc != HAL_OK)
     {
-      if (HAL_DMA2D_ConfigDeadTime(&st->hdma2d, 0u) != HAL_OK ||
-          HAL_DMA2D_DisableDeadTime(&st->hdma2d) != HAL_OK)
-        {
-          rc = dma2d_res(OS_IO_ERROR);
-          goto err_rollback;
-        }
+      rc = dma2d_res(OS_IO_ERROR);
+      goto err_rollback;
     }
 
   __HAL_DMA2D_CLEAR_FLAG(&st->hdma2d, STM32H7_DMA2D_ALL_FLAGS);
@@ -478,11 +488,11 @@ static os_result stm32h7_dma2d_session_open(os_gfx2d_backend *backend)
 
 err_rollback:
   (void)HAL_DMA2D_DeInit(&st->hdma2d);
-  os_device_clock_disable(st->dev);
   flags = spin_lock_irqsave(&st->lock);
   st->clock_enabled = false;
   st->hw_active     = false;
   spin_unlock_irqrestore(&st->lock, flags);
+  os_device_clock_disable(st->dev);
   return rc;
 }
 
@@ -519,249 +529,168 @@ static void stm32h7_dma2d_session_close(os_gfx2d_backend *backend)
     }
 
   (void)HAL_DMA2D_DeInit(&st->hdma2d);
-  os_device_clock_disable(st->dev);
 
   flags = spin_lock_irqsave(&st->lock);
   st->clock_enabled = false;
   spin_unlock_irqrestore(&st->lock, flags);
+  os_device_clock_disable(st->dev);
 }
 
-static os_result dma2d_prep_input(uintptr_t addr,
-                                  uint32_t stride_bytes,
-                                  uint16_t width,
-                                  os_pixel_format fmt,
-                                  bool expect_a8,
-                                  uint32_t *out_cm,
-                                  uint32_t *out_off)
+static os_result dma2d_plan_blend_op(const os_gfx2d_hw_op *op,
+                                     dma2d_op_plan *plan)
 {
-  if (!dma2d_addr_fits_u32(addr))
-    {
-      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_GEOMETRY);
-    }
-
-  if (expect_a8)
-    {
-      if (fmt != OS_PIXEL_FMT_A8)
-        {
-          return dma2d_err(OS_UNSUPPORTED, OS_GFX2D_ERR_FORMAT_MISMATCH);
-        }
-      *out_cm = DMA2D_INPUT_A8;
-    }
-  else if (!dma2d_map_input_color_format(fmt, out_cm))
-    {
-      return dma2d_err(OS_UNSUPPORTED, OS_GFX2D_ERR_FORMAT_MISMATCH);
-    }
-
-  if (!dma2d_calc_line_offset(stride_bytes, width, fmt, out_off))
-    {
-      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_STRIDE_OVERFLOW);
-    }
-
-  return OS_RESULT_OK;
-}
-
-static os_result stm32h7_dma2d_start(os_gfx2d_backend *backend,
-                                     const os_gfx2d_hw_op *op)
-{
-  stm32h7_dma2d_state *st =
-      OS_CONTAINER_OF(backend, stm32h7_dma2d_state, backend);
-  os_pixel_format dst_fmt;
-  os_pixel_format fg_fmt;
-  os_pixel_format bg_fmt;
-  uint32_t dst_cm = 0u;
-  uint32_t fg_cm = 0u;
-  uint32_t bg_cm = 0u;
-  uint32_t dst_off = 0u;
-  uint32_t fg_off = 0u;
-  uint32_t bg_off = 0u;
-  uint32_t color_alpha;
-  uint32_t mode = DMA2D_R2M;
-  uint32_t out_rb_swap = DMA2D_RB_REGULAR;
-  uint32_t src1 = 0u;
-  uint32_t src2 = 0u;
-  bool cfg_fg = false;
-  bool cfg_bg = false;
-  bool use_blend = false;
-  HAL_StatusTypeDef hal_rc;
-  irqstate_t flags;
-
-  if (op == NULL ||
-      op->width == 0u || op->width > STM32H7_DMA2D_MAX_WIDTH ||
-      op->height == 0u ||
-      !dma2d_addr_fits_u32(op->dst_addr))
-    {
-      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_GEOMETRY);
-    }
-
-  dst_fmt = (os_pixel_format)op->dst_format;
-  fg_fmt  = (os_pixel_format)op->fg_format;
-  bg_fmt  = (os_pixel_format)op->bg_format;
-  if (!dma2d_map_output_format(dst_fmt, &dst_cm))
-    {
-      return dma2d_err(OS_UNSUPPORTED, OS_GFX2D_ERR_FORMAT_MISMATCH);
-    }
-
-  if (!dma2d_calc_line_offset(op->dst_stride_bytes, op->width, dst_fmt,
-                              &dst_off))
-    {
-      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_STRIDE_OVERFLOW);
-    }
-
-  color_alpha = (op->color_argb8888 >> 24u) & UINT32_C(0xFF);
-
   switch ((os_gfx2d_op)op->op)
     {
-      case OS_GFX2D_OP_FILL:
-        src1 = dma2d_pack_r2m_color(op->color_argb8888, dst_fmt);
-        break;
-
       case OS_GFX2D_OP_FILL_BLEND:
-        if (color_alpha == UINT32_C(0xFF))
+        if (plan->color_alpha == UINT32_C(0xFF))
           {
-            /* Fast path: opaque SrcOver equals R2M with zero BG read BW. */
-            src1 = dma2d_pack_r2m_color(op->color_argb8888, dst_fmt);
+            plan->src1 = dma2d_pack_r2m_color(op->color_argb8888, plan->dst_fmt);
+            return OS_RESULT_OK;
           }
-        else
-          {
-            OS_TRY(dma2d_prep_input(op->bg_addr, op->bg_stride_bytes,
-                                    op->width, bg_fmt, false,
-                                    &bg_cm, &bg_off));
-            mode        = DMA2D_M2M_BLEND_FG;
-            out_rb_swap = dma2d_rb_swap(dst_fmt);
-            cfg_fg      = true;
-            cfg_bg      = true;
-            use_blend   = true;
-            src1        = op->color_argb8888 & UINT32_C(0x00FFFFFF);
-            src2        = (uint32_t)op->bg_addr;
-          }
-        break;
-
-      case OS_GFX2D_OP_BLIT:
-        if (op->fg_alpha_mode > (uint8_t)OS_GFX2D_ALPHA_MULTIPLY)
-          {
-            return dma2d_err(OS_INVALID_ARGUMENT,
-                             OS_GFX2D_ERR_CONFIG_ERROR);
-          }
-        OS_TRY(dma2d_prep_input(op->fg_addr, op->fg_stride_bytes,
-                                op->width, fg_fmt, false,
-                                &fg_cm, &fg_off));
-        cfg_fg = true;
-        src1   = (uint32_t)op->fg_addr;
-        if (fg_fmt == dst_fmt &&
-            op->fg_alpha_mode == (uint8_t)OS_GFX2D_ALPHA_PASSTHROUGH)
-          {
-            mode        = DMA2D_M2M;
-            out_rb_swap = DMA2D_RB_REGULAR;
-          }
-        else
-          {
-            mode        = DMA2D_M2M_PFC;
-            out_rb_swap = dma2d_rb_swap(dst_fmt);
-          }
+        OS_TRY(dma2d_prep_surface(op->bg_addr, op->bg_stride_bytes,
+                                  op->width, op->height, plan->bg_fmt,
+                                  false, false, &plan->bg_cm, &plan->bg_off));
+        plan->mode = DMA2D_M2M_BLEND_FG;
+        plan->src1 = op->color_argb8888 & UINT32_C(0x00FFFFFF);
+        plan->src2 = (uint32_t)op->bg_addr;
         break;
 
       case OS_GFX2D_OP_BLEND:
-        if (op->fg_alpha_mode > (uint8_t)OS_GFX2D_ALPHA_MULTIPLY)
+      case OS_GFX2D_OP_MASK_BLEND:
+        if ((os_gfx2d_op)op->op == OS_GFX2D_OP_BLEND &&
+            op->fg_alpha_mode > (uint8_t)OS_GFX2D_ALPHA_MULTIPLY)
           {
-            return dma2d_err(OS_INVALID_ARGUMENT,
-                             OS_GFX2D_ERR_CONFIG_ERROR);
+            return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_CONFIG_ERROR);
           }
-        OS_TRY(dma2d_prep_input(op->fg_addr, op->fg_stride_bytes,
-                                op->width, fg_fmt, false,
-                                &fg_cm, &fg_off));
-        OS_TRY(dma2d_prep_input(op->bg_addr, op->bg_stride_bytes,
-                                op->width, bg_fmt, false,
-                                &bg_cm, &bg_off));
-        mode        = DMA2D_M2M_BLEND;
-        out_rb_swap = dma2d_rb_swap(dst_fmt);
-        cfg_fg      = true;
-        cfg_bg      = true;
-        use_blend   = true;
-        src1        = (uint32_t)op->fg_addr;
-        src2        = (uint32_t)op->bg_addr;
+        OS_TRY(dma2d_prep_surface(
+            op->fg_addr, op->fg_stride_bytes, op->width, op->height,
+            plan->fg_fmt, false,
+            (os_gfx2d_op)op->op == OS_GFX2D_OP_MASK_BLEND,
+            &plan->fg_cm, &plan->fg_off));
+        OS_TRY(dma2d_prep_surface(op->bg_addr, op->bg_stride_bytes,
+                                  op->width, op->height, plan->bg_fmt,
+                                  false, false, &plan->bg_cm, &plan->bg_off));
+        plan->mode = DMA2D_M2M_BLEND;
+        plan->src1 = (uint32_t)op->fg_addr;
+        plan->src2 = (uint32_t)op->bg_addr;
         break;
 
       case OS_GFX2D_OP_BLEND_BG:
         if (op->fg_alpha_mode > (uint8_t)OS_GFX2D_ALPHA_MULTIPLY)
           {
-            return dma2d_err(OS_INVALID_ARGUMENT,
-                             OS_GFX2D_ERR_CONFIG_ERROR);
+            return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_CONFIG_ERROR);
           }
-        OS_TRY(dma2d_prep_input(op->fg_addr, op->fg_stride_bytes,
-                                op->width, fg_fmt, false,
-                                &fg_cm, &fg_off));
-        mode        = DMA2D_M2M_BLEND_BG;
-        out_rb_swap = dma2d_rb_swap(dst_fmt);
-        cfg_fg      = true;
-        cfg_bg      = true;
-        use_blend   = true;
-        src1        = (uint32_t)op->fg_addr;
-        src2        = op->color_argb8888 & UINT32_C(0x00FFFFFF);
-        break;
-
-      case OS_GFX2D_OP_MASK_BLEND:
-        OS_TRY(dma2d_prep_input(op->fg_addr, op->fg_stride_bytes,
-                                op->width, fg_fmt, true,
-                                &fg_cm, &fg_off));
-        OS_TRY(dma2d_prep_input(op->bg_addr, op->bg_stride_bytes,
-                                op->width, bg_fmt, false,
-                                &bg_cm, &bg_off));
-        mode        = DMA2D_M2M_BLEND;
-        out_rb_swap = dma2d_rb_swap(dst_fmt);
-        cfg_fg      = true;
-        cfg_bg      = true;
-        use_blend   = true;
-        src1        = (uint32_t)op->fg_addr;
-        src2        = (uint32_t)op->bg_addr;
+        OS_TRY(dma2d_prep_surface(op->fg_addr, op->fg_stride_bytes,
+                                  op->width, op->height, plan->fg_fmt,
+                                  false, false, &plan->fg_cm, &plan->fg_off));
+        plan->mode = DMA2D_M2M_BLEND_BG;
+        plan->src1 = (uint32_t)op->fg_addr;
+        plan->src2 = op->color_argb8888 & UINT32_C(0x00FFFFFF);
         break;
 
       default:
         return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_OP);
     }
 
-  flags = spin_lock_irqsave(&st->lock);
-  if (!st->clock_enabled)
+  plan->out_rb_swap = dma2d_rb_swap(plan->dst_fmt);
+  plan->cfg_fg      = true;
+  plan->cfg_bg      = true;
+  plan->use_blend   = true;
+  return OS_RESULT_OK;
+}
+
+static os_result dma2d_plan_op(const os_gfx2d_hw_op *op, dma2d_op_plan *plan)
+{
+  if (op == NULL ||
+      op->width == 0u || op->width > STM32H7_DMA2D_MAX_WIDTH ||
+      op->height == 0u)
     {
-      spin_unlock_irqrestore(&st->lock, flags);
-      return dma2d_res(OS_UNAVAILABLE);
+      return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_GEOMETRY);
     }
 
-  if (st->faulted)
-    {
-      spin_unlock_irqrestore(&st->lock, flags);
-      return dma2d_err(OS_IO_ERROR, OS_GFX2D_ERR_ABORT_TIMEOUT);
-    }
+  memset(plan, 0, sizeof(*plan));
+  plan->dst_fmt     = (os_pixel_format)op->dst_format;
+  plan->fg_fmt      = (os_pixel_format)op->fg_format;
+  plan->bg_fmt      = (os_pixel_format)op->bg_format;
+  plan->mode        = DMA2D_R2M;
+  plan->out_rb_swap = DMA2D_RB_REGULAR;
+  plan->color_alpha = (op->color_argb8888 >> 24u) & UINT32_C(0xFF);
 
-  if (st->hw_active)
-    {
-      spin_unlock_irqrestore(&st->lock, flags);
-      return dma2d_res(OS_BUSY);
-    }
+  OS_TRY(dma2d_prep_surface(op->dst_addr, op->dst_stride_bytes,
+                            op->width, op->height, plan->dst_fmt,
+                            true, false, &plan->dst_cm, &plan->dst_off));
 
-  dma2d_set_init_fields(&st->hdma2d, mode, dst_cm, dst_off, out_rb_swap);
+  switch ((os_gfx2d_op)op->op)
+    {
+      case OS_GFX2D_OP_FILL:
+        plan->src1 = dma2d_pack_r2m_color(op->color_argb8888, plan->dst_fmt);
+        return OS_RESULT_OK;
+
+      case OS_GFX2D_OP_BLIT:
+        if (op->fg_alpha_mode > (uint8_t)OS_GFX2D_ALPHA_MULTIPLY)
+          {
+            return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_CONFIG_ERROR);
+          }
+        OS_TRY(dma2d_prep_surface(op->fg_addr, op->fg_stride_bytes,
+                                  op->width, op->height, plan->fg_fmt,
+                                  false, false, &plan->fg_cm, &plan->fg_off));
+        plan->cfg_fg = true;
+        plan->src1   = (uint32_t)op->fg_addr;
+        if (plan->fg_fmt == plan->dst_fmt &&
+            op->fg_alpha_mode == (uint8_t)OS_GFX2D_ALPHA_PASSTHROUGH)
+          {
+            plan->mode = DMA2D_M2M;
+          }
+        else
+          {
+            plan->mode        = DMA2D_M2M_PFC;
+            plan->out_rb_swap = dma2d_rb_swap(plan->dst_fmt);
+          }
+        return OS_RESULT_OK;
+
+      case OS_GFX2D_OP_FILL_BLEND:
+      case OS_GFX2D_OP_BLEND:
+      case OS_GFX2D_OP_MASK_BLEND:
+      case OS_GFX2D_OP_BLEND_BG:
+        return dma2d_plan_blend_op(op, plan);
+
+      default:
+        return dma2d_err(OS_INVALID_ARGUMENT, OS_GFX2D_ERR_INVALID_OP);
+    }
+}
+
+static HAL_StatusTypeDef dma2d_apply_plan_layers(stm32h7_dma2d_state *st,
+                                                 const os_gfx2d_hw_op *op,
+                                                 const dma2d_op_plan *plan)
+{
+  HAL_StatusTypeDef hal_rc;
+
+  dma2d_set_init_fields(&st->hdma2d, plan->mode, plan->dst_cm,
+                        plan->dst_off, plan->out_rb_swap);
   hal_rc = HAL_DMA2D_Init(&st->hdma2d);
 
-  if (hal_rc == HAL_OK && cfg_fg)
+  if (hal_rc == HAL_OK && plan->cfg_fg)
     {
       DMA2D_LayerCfgTypeDef *fg =
           &st->hdma2d.LayerCfg[DMA2D_FOREGROUND_LAYER];
 
-      if (mode == DMA2D_M2M)
+      if (plan->mode == DMA2D_M2M)
         {
-          dma2d_cfg_raw_layer(fg, fg_cm, fg_off);
+          dma2d_cfg_raw_layer(fg, plan->fg_cm, plan->fg_off);
         }
-      else if (mode == DMA2D_M2M_BLEND_FG)
+      else if (plan->mode == DMA2D_M2M_BLEND_FG)
         {
-          dma2d_cfg_fixed_layer(fg, color_alpha);
+          dma2d_cfg_fixed_layer(fg, plan->color_alpha);
         }
       else if ((os_gfx2d_op)op->op == OS_GFX2D_OP_MASK_BLEND)
         {
-          dma2d_cfg_mask_layer(fg, fg_off, op->color_argb8888);
+          dma2d_cfg_mask_layer(fg, plan->fg_off, op->color_argb8888);
         }
       else
         {
-          bool pfc_to_xrgb = (mode == DMA2D_M2M_PFC) && dma2d_is_xrgb(dst_fmt);
-          dma2d_cfg_color_layer(fg, fg_fmt, fg_cm, fg_off,
+          bool pfc_to_xrgb = (plan->mode == DMA2D_M2M_PFC) &&
+                             dma2d_is_xrgb(plan->dst_fmt);
+          dma2d_cfg_color_layer(fg, plan->fg_fmt, plan->fg_cm, plan->fg_off,
                                 (os_gfx2d_alpha_mode)op->fg_alpha_mode,
                                 op->fg_alpha, pfc_to_xrgb);
         }
@@ -769,18 +698,18 @@ static os_result stm32h7_dma2d_start(os_gfx2d_backend *backend,
       hal_rc = HAL_DMA2D_ConfigLayer(&st->hdma2d, DMA2D_FOREGROUND_LAYER);
     }
 
-  if (hal_rc == HAL_OK && cfg_bg)
+  if (hal_rc == HAL_OK && plan->cfg_bg)
     {
       DMA2D_LayerCfgTypeDef *bg =
           &st->hdma2d.LayerCfg[DMA2D_BACKGROUND_LAYER];
 
-      if (mode == DMA2D_M2M_BLEND_BG)
+      if (plan->mode == DMA2D_M2M_BLEND_BG)
         {
-          dma2d_cfg_fixed_layer(bg, color_alpha);
+          dma2d_cfg_fixed_layer(bg, plan->color_alpha);
         }
       else
         {
-          dma2d_cfg_color_layer(bg, bg_fmt, bg_cm, bg_off,
+          dma2d_cfg_color_layer(bg, plan->bg_fmt, plan->bg_cm, plan->bg_off,
                                 OS_GFX2D_ALPHA_PASSTHROUGH,
                                 UINT8_C(0xFF), false);
         }
@@ -788,6 +717,38 @@ static os_result stm32h7_dma2d_start(os_gfx2d_backend *backend,
       hal_rc = HAL_DMA2D_ConfigLayer(&st->hdma2d, DMA2D_BACKGROUND_LAYER);
     }
 
+  return hal_rc;
+}
+
+static os_result stm32h7_dma2d_start(os_gfx2d_backend *backend,
+                                     const os_gfx2d_hw_op *op)
+{
+  stm32h7_dma2d_state *st =
+      OS_CONTAINER_OF(backend, stm32h7_dma2d_state, backend);
+  dma2d_op_plan plan;
+  HAL_StatusTypeDef hal_rc;
+  irqstate_t flags;
+
+  OS_TRY(dma2d_plan_op(op, &plan));
+
+  flags = spin_lock_irqsave(&st->lock);
+  if (!st->clock_enabled)
+    {
+      spin_unlock_irqrestore(&st->lock, flags);
+      return dma2d_res(OS_UNAVAILABLE);
+    }
+  if (st->faulted)
+    {
+      spin_unlock_irqrestore(&st->lock, flags);
+      return dma2d_err(OS_IO_ERROR, OS_GFX2D_ERR_ABORT_TIMEOUT);
+    }
+  if (st->hw_active)
+    {
+      spin_unlock_irqrestore(&st->lock, flags);
+      return dma2d_res(OS_BUSY);
+    }
+
+  hal_rc = dma2d_apply_plan_layers(st, op, &plan);
   if (hal_rc != HAL_OK)
     {
       spin_unlock_irqrestore(&st->lock, flags);
@@ -796,15 +757,15 @@ static os_result stm32h7_dma2d_start(os_gfx2d_backend *backend,
 
   __HAL_DMA2D_CLEAR_FLAG(&st->hdma2d, STM32H7_DMA2D_ALL_FLAGS);
   st->hw_active = true;
-  hal_rc = use_blend
+  hal_rc = plan.use_blend
              ? HAL_DMA2D_BlendingStart_IT(&st->hdma2d,
-                                          src1,
-                                          src2,
+                                          plan.src1,
+                                          plan.src2,
                                           (uint32_t)op->dst_addr,
                                           (uint32_t)op->width,
                                           (uint32_t)op->height)
              : HAL_DMA2D_Start_IT(&st->hdma2d,
-                                  src1,
+                                  plan.src1,
                                   (uint32_t)op->dst_addr,
                                   (uint32_t)op->width,
                                   (uint32_t)op->height);
@@ -909,7 +870,6 @@ static os_result stm32h7_dma2d_probe(
     const struct stm32h7_dma2d_driver_config *cfg)
 {
   stm32h7_dma2d_state *st;
-  uint64_t hz = 0u;
   os_result rc;
 
   if (dev == NULL || cfg == NULL || dev->family != OS_FAMILY_GFX2D ||
@@ -925,14 +885,14 @@ static os_result stm32h7_dma2d_probe(
 
   if (cfg->instance != DMA2D ||
       cfg->dma_master_id != STM32H7_DMA2D_MASTER_ID ||
-      cfg->dma_master_id >= 64u)
+      !stm32h7_probe_check_irq(dev, 0u, DMA2D_IRQn))
     {
       return dma2d_res(OS_CONFIG_CONFLICT);
     }
 
   st = (stm32h7_dma2d_state *)(uintptr_t)dev->drv_priv;
   memset(st, 0, sizeof(*st));
-  st->lock                = SP_UNLOCKED;
+  spin_lock_init(&st->lock);
   st->dev                 = dev;
   st->cfg                 = cfg;
   /* Must assign Instance before any HAL_DMA2D_* call. */
@@ -946,15 +906,6 @@ static os_result stm32h7_dma2d_probe(
       return rc;
     }
 
-  st->hdma2d.XferCpltCallback  = stm32h7_dma2d_on_hal_cplt;
-  st->hdma2d.XferErrorCallback = stm32h7_dma2d_on_hal_error;
-
-  /* Keep AXI INI5 at hardware reset QoS 0 (below LTDC INI6 = 15). */
-  if (os_device_clock_rate_hz(dev, 0u, &hz).code != OS_OK || hz == 0u)
-    {
-      hz = (uint64_t)HAL_RCC_GetHCLKFreq();
-    }
-
   rc = os_device_irq_attach(dev, 0u, &st->irq_listener);
   if (rc.code != OS_OK)
     {
@@ -962,14 +913,13 @@ static os_result stm32h7_dma2d_probe(
       return rc;
     }
 
+  /* Keep AXI INI5 at hardware reset QoS 0 (below LTDC INI6 = 15). */
   st->backend.ops                        = &g_stm32h7_dma2d_ops;
   st->backend.dma_master_id              = (uint8_t)cfg->dma_master_id;
   st->backend.info.caps                  = STM32H7_DMA2D_CAPS;
   st->backend.info.supported_src_formats = STM32H7_DMA2D_SRC_FORMATS;
   st->backend.info.supported_dst_formats = STM32H7_DMA2D_DST_FORMATS;
-  st->backend.info.clock_hz              = (hz > (uint64_t)UINT32_MAX)
-                                             ? UINT32_MAX
-                                             : (uint32_t)hz;
+  st->backend.info.clock_hz              = stm32h7_clock_rate_or_hclk_u32(dev);
   st->backend.info.max_line_offset_bytes = STM32H7_DMA2D_MAX_LINE_OFFSET;
   st->backend.info.max_width             = STM32H7_DMA2D_MAX_WIDTH;
   st->backend.info.max_height            = STM32H7_DMA2D_MAX_HEIGHT;

@@ -41,6 +41,148 @@ public abstract record UsbPhy
         new UlpiHsPhy(ck, stp, dir, nxt, data);
 }
 
+public sealed record Dwc2UsbFifoPlan(
+    ushort RxFifoWords,
+    ushort[] TxFifoWords,
+    ushort TotalAllocatedFifoWords,
+    ushort DmaOverheadWords) : IUsbFifoPlan;
+
+public sealed class Dwc2UsbFifoPlanner(ushort totalFifoWords) : IUsbFifoPlanner
+{
+    public const ushort MinTxFifoWords = 16;
+    public const ushort DmaOverheadWords = 18;
+    public const ushort MinTotalFifoWords = 64;
+
+    public ushort TotalFifoWords { get; } = totalFifoWords;
+
+    public IUsbFifoPlan? Plan(
+        UsbFifoPlanInput input,
+        ValidationContext ctx,
+        SourceRef source,
+        string deviceName)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        if (TotalFifoWords < MinTotalFifoWords)
+        {
+            ctx.Error(source, "OSCFG_VALUE_RANGE",
+                $"USB controller '{deviceName}' TotalFifoWords ({TotalFifoWords}) must be at least {MinTotalFifoWords} words.");
+            return null;
+        }
+
+        bool isHs = input.HsCapable;
+        ushort dmaOverheadWords = input.Transport == TransportMode.Dma
+            ? DmaOverheadWords
+            : (ushort)0;
+
+        byte maxInEp = 0;
+        var outEpNumbers = new HashSet<byte> { 0 };
+        var inEpMeta = new Dictionary<byte, (ushort Mps, UsbFunctionKind Kind, bool IsInt)>();
+
+        ushort bulkMps = isHs ? UsbDescriptorLimits.HsMaxPacketSize : UsbDescriptorLimits.FsMaxPacketSize;
+        foreach (var alloc in input.Allocations.Values)
+        {
+            if (alloc.EpIntIn > 0)
+            {
+                if (alloc.EpIntIn > maxInEp) maxInEp = alloc.EpIntIn;
+                inEpMeta[alloc.EpIntIn] = (UsbDescriptorLimits.IntMaxPacketSize, alloc.Kind, true);
+            }
+            if (alloc.EpBulkIn > 0)
+            {
+                if (alloc.EpBulkIn > maxInEp) maxInEp = alloc.EpBulkIn;
+                inEpMeta[alloc.EpBulkIn] = (bulkMps, alloc.Kind, false);
+            }
+            if (alloc.EpBulkOut > 0)
+            {
+                outEpNumbers.Add(alloc.EpBulkOut);
+            }
+        }
+
+        int txCount = maxInEp + 1;
+        ushort maxOutMps = outEpNumbers.Count > 1 ? bulkMps : UsbDescriptorLimits.FsMaxPacketSize;
+        int maxOutMpsWords = (maxOutMps + 3) / 4;
+        int rxMin = 10 + 1 + 2 * (maxOutMpsWords + 1) + 2 * outEpNumbers.Count;
+
+        int rxPref = isHs
+            ? AlignUp(rxMin, 8)
+            : Math.Max(AlignUp(rxMin, 8), 224);
+
+        var txPref = new ushort[txCount];
+        var txMin = new ushort[txCount];
+
+        // EP0 IN
+        txPref[0] = isHs ? (ushort)32 : (ushort)64;
+        txMin[0] = MinTxFifoWords;
+
+        for (int ep = 1; ep < txCount; ep++)
+        {
+            if (inEpMeta.TryGetValue((byte)ep, out var info))
+            {
+                int mpsWords = (info.Mps + 3) / 4;
+                int minW = Math.Max(MinTxFifoWords, mpsWords);
+                int prefW;
+                if (info.IsInt)
+                {
+                    prefW = MinTxFifoWords;
+                }
+                else if (isHs)
+                {
+                    prefW = Math.Max(MinTxFifoWords, mpsWords); // 128w for 512B
+                }
+                else
+                {
+                    // FS preferred buffering: CDC-ACM 64w, Bulk/NCM/MSC 128w (double/multi-packet buffered).
+                    prefW = info.Kind == UsbFunctionKind.CdcAcm ? 64 : 128;
+                }
+
+                txMin[ep] = checked((ushort)minW);
+                txPref[ep] = checked((ushort)Math.Max(minW, prefW));
+            }
+            else
+            {
+                // Manual gap slot: MUST receive minimum valid DWC2 TxFIFO depth of 16 words and count toward budget.
+                txMin[ep] = MinTxFifoWords;
+                txPref[ep] = MinTxFifoWords;
+            }
+        }
+
+        int availableWords = TotalFifoWords - dmaOverheadWords;
+        int prefSum = rxPref;
+        int minSum = rxMin;
+        for (int i = 0; i < txCount; i++)
+        {
+            prefSum += txPref[i];
+            minSum += txMin[i];
+        }
+
+        if (minSum > availableWords)
+        {
+            ctx.Error(source, "OSCFG_USB_FIFO_OVERFLOW",
+                $"USB controller '{deviceName}' ({input.Phy}, {input.Transport}) minimum FIFO requirement ({minSum} words + {dmaOverheadWords} DMA overhead = {minSum + dmaOverheadWords} words) exceeds chip FIFO budget ({TotalFifoWords} words; tx_fifo_count={txCount}).");
+            return null;
+        }
+
+        if (prefSum <= availableWords)
+        {
+            return new Dwc2UsbFifoPlan(
+                RxFifoWords: checked((ushort)rxPref),
+                TxFifoWords: txPref,
+                TotalAllocatedFifoWords: checked((ushort)prefSum),
+                DmaOverheadWords: dmaOverheadWords);
+        }
+
+        // Preferred exceeds budget, but minimum fits: use minimum legal depths.
+        return new Dwc2UsbFifoPlan(
+            RxFifoWords: checked((ushort)rxMin),
+            TxFifoWords: txMin,
+            TotalAllocatedFifoWords: checked((ushort)minSum),
+            DmaOverheadWords: dmaOverheadWords);
+    }
+
+    private static int AlignUp(int value, int align) => ((value + align - 1) / align) * align;
+}
+
 public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockConsumer
 {
     private const string VariantHeader = Stm32H7Providers.VariantHeader;
@@ -60,7 +202,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
                 new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16),
                 new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16),
                 new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16), new CInt(64u, CIntKind.U16)
-            ])),
+            ], CountField: "tx_fifo_count")),
             new CField("tx_fifo_count", new CInt(9u, CIntKind.U32)),
             new CField("rx_fifo_words", new CInt(224u, CIntKind.U16)),
             new CField("phy_itface", new CInt(0UL, CIntKind.U8)),
@@ -113,11 +255,12 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
     public override TransportMode Transport => Phy?.Transport ?? TransportMode.Irq;
     public override DriverRef Driver => DriverRef;
     public override byte MaxDeviceEndpoints => Instance.MaxDeviceEndpoints;
-    public override ushort TotalFifoWords => Instance.FifoWords;
+    public ushort TotalFifoWords => Instance.FifoWords;
+    public override IUsbFifoPlanner? FifoPlanner => new Dwc2UsbFifoPlanner(Instance.FifoWords);
 
     protected override IChip Chip => Part;
-    protected override uint? TxDmaMasterId => Instance.DmaMasterId > 0u ? Instance.DmaMasterId : null;
-    protected override uint? RxDmaMasterId => Instance.DmaMasterId > 0u ? Instance.DmaMasterId : null;
+    protected override uint? TxDmaMasterId => Transport == TransportMode.Dma && Instance.DmaMasterId > 0u ? Instance.DmaMasterId : null;
+    protected override uint? RxDmaMasterId => Transport == TransportMode.Dma && Instance.DmaMasterId > 0u ? Instance.DmaMasterId : null;
     protected override ushort TxDmaAlignBytes => 4;
     protected override ushort RxDmaAlignBytes => 4;
 
@@ -273,8 +416,9 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
     {
         get
         {
-            ushort rxFifoWords = CompiledTopology?.RxFifoWords ?? 224;
-            ushort[] txWords = CompiledTopology?.TxFifoWords is { Length: > 0 } compiledTx
+            var fifoPlan = CompiledTopology?.FifoPlan as Dwc2UsbFifoPlan;
+            ushort rxFifoWords = fifoPlan?.RxFifoWords ?? 224;
+            ushort[] txWords = fifoPlan?.TxFifoWords is { Length: > 0 } compiledTx
                 ? compiledTx
                 : [64];
 
@@ -296,7 +440,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
                 Driver.ConfigType,
                 [
                     new CField("instance", new CIdent(Instance.RegisterBaseMacro, HalHeader, Instance.RegisterBase, CIntKind.UIntPtr)),
-                    new CField("tx_fifo_words", new CArray(U16Type, txItems)),
+                    new CField("tx_fifo_words", new CArray(U16Type, txItems, CountField: "tx_fifo_count")),
                     new CField("tx_fifo_count", new CInt((ulong)txWords.Length, CIntKind.U32)),
                     new CField("rx_fifo_words", new CInt(rxFifoWords, CIntKind.U16)),
                     new CField("phy_itface", phyIdent),
@@ -494,11 +638,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
             }
         }
 
-        if (IrqPriority is < 8 or > 15)
-        {
-            ctx.Error(Source, "OSCFG_IRQ_CONFLICT",
-                $"USB device '{Name}' ({Instance.Name}) NVIC priority ({IrqPriority}) must be within kernel-safe range 8..15.");
-        }
+        Stm32H7Providers.ValidateNvicPriority(ctx, Source, $"USB device '{Name}' ({Instance.Name}) NVIC priority", IrqPriority);
 
         if (PhyKind == UsbPhyKind.EmbeddedFs)
         {

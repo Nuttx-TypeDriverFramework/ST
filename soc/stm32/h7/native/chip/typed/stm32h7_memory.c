@@ -5,6 +5,7 @@
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <arch/chip/stm32h7_cache.h>
+#include <arch/chip/stm32h7_mpu.h>
 #include <arch/chip/stm32h7_variant.h>
 
 #include <stdbool.h>
@@ -13,6 +14,12 @@
 #include <string.h>
 
 #define MEM_RES(c) ((os_result){ (c), OS_DOMAIN_MEMORY, 0u, 0u })
+
+/* Exact Cortex-M7 tightly-coupled memory ranges on STM32H7 (bypass L1 D-Cache) */
+#define STM32H7_ITCM_BASE ((uintptr_t)0x00000000u)
+#define STM32H7_ITCM_SIZE ((size_t)0x00010000u) /* 64 KB  */
+#define STM32H7_DTCM_BASE ((uintptr_t)0x20000000u)
+#define STM32H7_DTCM_SIZE ((size_t)0x00020000u) /* 128 KB */
 
 /* General-purpose on-chip AXI KRN_HEAP masters:
  * deliberately excludes ETH_DMA (routed exclusively to the D2_SRAM heap)
@@ -43,14 +50,6 @@ _Static_assert(STM32H7_DMA2D_MASTER_ID       == 11u, "DMA2D MasterId mismatch");
 _Static_assert(STM32H7_DCACHE_LINE_BYTES     == 32u, "Cortex-M7 cache line mismatch");
 
 #ifdef CONFIG_OS_DMA
-/* Orthogonal multi-heap architecture (3-tier priority):
- *  - Preference 0: "axi_heap" (NuttX KRN_HEAP on on-chip AXI SRAM) for general
- *    DMA1/DMA2/MDMA/SDMMC/USB bounce without touching specialized small SRAMs.
- *  - Preference 1: External RAM heaps (e.g. "sdram_heap") mounted dynamically
- *    via os_dma_register_heap() by runtime/application policy (Path B).
- *  - Preference 2: Dedicated on-chip SRAM heaps populated by Post-Link ELF
- *    patching in g_os_onchip_heaps (exact free slices after SHF_ALLOC deduction).
- */
 static const os_dma_heap_desc g_stm32h7_axi_heap =
 {
   .name         = "axi_heap",
@@ -58,7 +57,7 @@ static const os_dma_heap_desc g_stm32h7_axi_heap =
   .dma_base     = 0u,
   .size         = 0u,
   .master_mask  = STM32H7_KRN_HEAP_MASTERS_MASK,
-  .preference   = 0u,
+  .preference   = OS_DMA_HEAP_ONCHIP_FAST,
   .use_krn_heap = true
 };
 #endif
@@ -67,152 +66,204 @@ static spinlock_t g_stm32h7_mem_lock = SP_UNLOCKED;
 static const os_onchip_heap_table_header *g_stm32h7_onchip_heaps;
 static bool g_stm32h7_initialized;
 
-static os_result stm32h7_apply_memory_windows(const os_memory_window *windows,
-                                              uint32_t window_count)
+static bool stm32h7_range_within(uintptr_t base,
+                                 size_t size,
+                                 uintptr_t region_base,
+                                 size_t region_size)
 {
-  irqstate_t flags;
-  os_result res = OS_RESULT_OK;
-  bool was_initialized;
+  return size > 0u &&
+         base >= region_base &&
+         size <= region_size &&
+         (base - region_base) <= (region_size - size);
+}
+
+static bool stm32h7_is_tcm_window(uintptr_t cpu_base, size_t size)
+{
+  return stm32h7_range_within(cpu_base, size,
+                              STM32H7_ITCM_BASE, STM32H7_ITCM_SIZE) ||
+         stm32h7_range_within(cpu_base, size,
+                              STM32H7_DTCM_BASE, STM32H7_DTCM_SIZE);
+}
+
+/* Always query live MPU/SCB policy for every non-empty address window so
+ * disabled ITCM (Region 0 NO_ACCESS when CONFIG_ARMV7M_ITCM is off), DTCM
+ * XN=1, Flash sub-windows, and unmapped gaps are strictly enforced. For exact
+ * ITCM/DTCM ranges, override ONLY L1-cache metadata because TCM bypasses the
+ * Cortex-M7 L1 D-Cache.
+ */
+static os_result stm32h7_inspect_window_live(uintptr_t cpu_base,
+                                             size_t size,
+                                             uint8_t desired_access,
+                                             uint8_t *out_access,
+                                             uint8_t *out_policy,
+                                             uint16_t *out_line)
+{
+  uint8_t live_access = desired_access;
+  uint8_t live_policy = OS_CACHE_POLICY_NONE;
+  uint16_t live_line = 0u;
+
+  if (size > 0u)
+    {
+      uint8_t mpu_access = OS_MEMORY_ACCESS_NONE;
+
+      OS_TRY(stm32h7_query_mpu_window_policy(
+          cpu_base, size, &mpu_access, &live_policy, &live_line));
+      live_access = (uint8_t)(desired_access & mpu_access);
+
+      if (stm32h7_is_tcm_window(cpu_base, size))
+        {
+          live_policy = OS_CACHE_POLICY_NONE;
+          live_line   = 0u;
+        }
+    }
+
+  *out_access = live_access;
+  *out_policy = live_policy;
+  *out_line   = live_line;
+  return OS_RESULT_OK;
+}
+
+#ifdef CONFIG_OS_DMA
+static os_result stm32h7_apply_dma_topology(
+    const os_memory_window *windows,
+    uint32_t window_count,
+    const os_onchip_heap_table_header *tbl)
+{
+  os_memory_window *tmp_windows;
+  os_memory_topology topo;
+  os_result res;
   uint32_t i;
 
-  if (windows == NULL || window_count == 0u)
+  tmp_windows = kmm_zalloc((size_t)window_count * sizeof(os_memory_window));
+  if (tmp_windows == NULL)
+    {
+      return MEM_RES(OS_NO_MEMORY);
+    }
+
+  for (i = 0u; i < window_count; i++)
+    {
+      tmp_windows[i] = windows[i];
+      res = stm32h7_inspect_window_live(windows[i].cpu_base,
+                                        windows[i].size,
+                                        windows[i].access,
+                                        &tmp_windows[i].access,
+                                        &tmp_windows[i].cache_policy,
+                                        &tmp_windows[i].cache_line_bytes);
+      if (res.code != OS_OK)
+        {
+          kmm_free(tmp_windows);
+          return res;
+        }
+    }
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows      = tmp_windows;
+  topo.window_count = window_count;
+  topo.cache_ops    = &g_stm32h7_cache_ops;
+  topo.heaps        = &g_stm32h7_axi_heap;
+  topo.heap_count   = 1u;
+
+  res = os_dma_set_memory_topology(&topo);
+  kmm_free(tmp_windows);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return os_dma_apply_onchip_heaps(tbl);
+}
+#endif
+
+static os_result stm32h7_validate_windows(const os_memory_window *windows,
+                                          uint32_t window_count)
+{
+  uint32_t i;
+
+  if (windows == NULL || window_count == 0u ||
+      (size_t)window_count > (SIZE_MAX / sizeof(os_memory_window)))
     {
       return MEM_RES(OS_CONFIG_CONFLICT);
     }
 
-  /* On DTB fallback or reboot re-sync, retire dynamic external-RAM MPU regions
-   * (R10/R11) before inspecting live MPU policies so stale SDRAM mappings from
-   * an aborted boot cannot leak into the fallback DTB's memory topology.
+  for (i = 0u; i < window_count; i++)
+    {
+      if (windows[i].name == NULL || windows[i].name[0] == '\0' ||
+          windows[i].size == 0u ||
+          windows[i].cpu_base > UINTPTR_MAX - (windows[i].size - 1u) ||
+          windows[i].dma_base > UINTPTR_MAX - (windows[i].size - 1u))
+        {
+          return MEM_RES(OS_INVALID_ARGUMENT);
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result stm32h7_apply_memory_windows(const os_memory_window *windows,
+                                              uint32_t window_count)
+{
+  irqstate_t flags;
+  os_result res;
+  bool was_initialized;
+#ifdef CONFIG_OS_DMA
+  const os_onchip_heap_table_header *tbl;
+#endif
+
+  /* Validate all incoming descriptors (and on-chip heap table under DMA)
+   * strictly before retiring live external MPU regions (R10..R13).
    */
+  OS_TRY(stm32h7_validate_windows(windows, window_count));
+
   flags = spin_lock_irqsave(&g_stm32h7_mem_lock);
   was_initialized = g_stm32h7_initialized;
+#ifdef CONFIG_OS_DMA
+  tbl = g_stm32h7_onchip_heaps;
+#endif
   spin_unlock_irqrestore(&g_stm32h7_mem_lock, flags);
+
+#ifdef CONFIG_OS_DMA
+  if (tbl == NULL)
+    {
+      return MEM_RES(OS_CONFIG_CONFLICT);
+    }
+
+  OS_TRY(os_dma_validate_onchip_heap_table(tbl));
+#endif
+
+  /* On DTB fallback or reboot re-sync, retire dynamic external MPU regions
+   * (R10..R13) before inspecting live policies so stale mappings from an
+   * aborted boot cannot leak into the fallback DTB's memory topology.
+   */
   if (was_initialized)
     {
-      stm32h7_mpu_reset_external_ram_regions();
+      stm32h7_mpu_reset_external_regions();
     }
 
 #ifdef CONFIG_OS_DMA
+  res = stm32h7_apply_dma_topology(windows, window_count, tbl);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+#else
   {
-    os_memory_window *tmp_windows;
-    const os_onchip_heap_table_header *tbl;
-    os_memory_topology topo;
-
-    if ((size_t)window_count > (SIZE_MAX / sizeof(os_memory_window)))
-      {
-        return MEM_RES(OS_CONFIG_CONFLICT);
-      }
-
-    tmp_windows = kmm_zalloc((size_t)window_count * sizeof(os_memory_window));
-    if (tmp_windows == NULL)
-      {
-        return MEM_RES(OS_NO_MEMORY);
-      }
+    uint32_t i;
 
     for (i = 0u; i < window_count; i++)
       {
-        const os_memory_window *src = &windows[i];
-        os_memory_window *dst = &tmp_windows[i];
-        uint8_t live_access = src->access;
-        uint8_t live_policy = OS_CACHE_POLICY_NONE;
+        uint8_t live_access = 0u;
+        uint8_t live_policy = 0u;
         uint16_t live_line = 0u;
 
-        /* Cortex-M7 ITCM (0x00000000) & DTCM (0x20000000) bypass L1 D-Cache.
-         * Flash (0x08000000), on-chip SRAMs (>= 0x24000000), and any declared
-         * external memory windows (e.g. OCTOSPI1 0x90000000 / FMC 0xC0000000..0xD1FFFFFF)
-         * are inspected purely via SCB & MPU control registers without touching
-         * the window's address space, so uninitialized external controllers
-         * guarded by MPU Region 0 (AP == 0 / NO_ACCESS) cleanly report
-         * OS_MEMORY_ACCESS_NONE + OS_CACHE_POLICY_NONE and never fault.
-         */
-        if (src->size > 0u &&
-            (src->cpu_base == 0x08000000u || src->cpu_base >= 0x24000000u))
-          {
-            uint8_t mpu_access = OS_MEMORY_ACCESS_NONE;
-            res = stm32h7_query_mpu_window_policy(
-                src->cpu_base, src->size, &mpu_access, &live_policy, &live_line);
-            if (res.code != OS_OK)
-              {
-                kmm_free(tmp_windows);
-                return res;
-              }
-
-            if (mpu_access == OS_MEMORY_ACCESS_NONE)
-              {
-                live_access = OS_MEMORY_ACCESS_NONE;
-              }
-            else
-              {
-                live_access = (uint8_t)(src->access & mpu_access);
-              }
-          }
-
-        *dst = *src;
-        dst->access = live_access;
-        dst->cache_policy = live_policy;
-        dst->cache_line_bytes = live_line;
+        OS_TRY(stm32h7_inspect_window_live(windows[i].cpu_base,
+                                           windows[i].size,
+                                           windows[i].access,
+                                           &live_access,
+                                           &live_policy,
+                                           &live_line));
       }
-
-    flags = spin_lock_irqsave(&g_stm32h7_mem_lock);
-    tbl = g_stm32h7_onchip_heaps;
-    spin_unlock_irqrestore(&g_stm32h7_mem_lock, flags);
-
-    if (tbl == NULL)
-      {
-        kmm_free(tmp_windows);
-        return MEM_RES(OS_CONFIG_CONFLICT);
-      }
-
-    /* Fail fast before mutating topology if Post-Link patch_onchip_heaps.py
-     * did not stamp a valid v3 table.
-     */
-    res = os_dma_validate_onchip_heap_table(tbl);
-    if (res.code != OS_OK)
-      {
-        kmm_free(tmp_windows);
-        return res;
-      }
-
-    memset(&topo, 0, sizeof(topo));
-    topo.windows      = tmp_windows;
-    topo.window_count = window_count;
-    topo.cache_ops    = &g_stm32h7_cache_ops;
-    topo.heaps        = &g_stm32h7_axi_heap;
-    topo.heap_count   = 1u;
-
-    res = os_dma_set_memory_topology(&topo);
-    kmm_free(tmp_windows);
-
-    if (res.code != OS_OK)
-      {
-        return res;
-      }
-
-    /* Register all Post-Link derived on-chip SRAM heaps, deriving each heap's
-     * name directly from its enclosing /memory-windows Resource Tree window.
-     */
-    res = os_dma_apply_onchip_heaps(tbl);
-    if (res.code != OS_OK)
-      {
-        return res;
-      }
+    res = OS_RESULT_OK;
   }
-#else
-  for (i = 0u; i < window_count; i++)
-    {
-      const os_memory_window *src = &windows[i];
-
-      if (src->size > 0u &&
-          (src->cpu_base == 0x08000000u || src->cpu_base >= 0x24000000u))
-        {
-          uint8_t mpu_access = OS_MEMORY_ACCESS_NONE;
-          uint8_t live_policy = OS_CACHE_POLICY_NONE;
-          uint16_t live_line = 0u;
-
-          OS_TRY(stm32h7_query_mpu_window_policy(
-              src->cpu_base, src->size, &mpu_access, &live_policy, &live_line));
-        }
-    }
 #endif
 
   flags = spin_lock_irqsave(&g_stm32h7_mem_lock);
@@ -225,7 +276,7 @@ os_result stm32h7_memory_refresh_window(uintptr_t cpu_base,
                                         size_t size,
                                         uint8_t desired_access)
 {
-  uint8_t live_access = desired_access;
+  uint8_t live_access = OS_MEMORY_ACCESS_NONE;
   uint8_t live_policy = OS_CACHE_POLICY_NONE;
   uint16_t live_line = 0u;
   irqstate_t flags;
@@ -245,20 +296,8 @@ os_result stm32h7_memory_refresh_window(uintptr_t cpu_base,
       return MEM_RES(OS_INVALID_ARGUMENT);
     }
 
-  if (cpu_base == 0x08000000u || cpu_base >= 0x24000000u)
-    {
-      uint8_t mpu_access = OS_MEMORY_ACCESS_NONE;
-      OS_TRY(stm32h7_query_mpu_window_policy(
-          cpu_base, size, &mpu_access, &live_policy, &live_line));
-      if (mpu_access == OS_MEMORY_ACCESS_NONE)
-        {
-          live_access = OS_MEMORY_ACCESS_NONE;
-        }
-      else
-        {
-          live_access = (uint8_t)(desired_access & mpu_access);
-        }
-    }
+  OS_TRY(stm32h7_inspect_window_live(cpu_base, size, desired_access,
+                                     &live_access, &live_policy, &live_line));
 
 #ifdef CONFIG_OS_DMA
   return os_dma_update_window_policy(cpu_base,

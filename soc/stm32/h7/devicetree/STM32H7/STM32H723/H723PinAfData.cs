@@ -2,7 +2,7 @@ using System.Collections.Frozen;
 
 namespace ST.STM32.STM32H7.STM32H723;
 
-// STM32H723 alternate-function deltas (133 entries) merged over Stm32H7BasePinAfData.CommonSignals (333 entries).
+// STM32H723 alternate-function deltas (151 entries) merged over Stm32H7BasePinAfData.CommonSignals (403 entries).
 // Imported from ST STM32_open_pin_data, mcu/IP/GPIO-STM32H72_gpio_v1_0_Modes.xml
 // SHA256 3589056b6537a909d273b6cd2a3acc3fe3faf8c07139ab02f95309ca0ee4c0bd
 public static class H723PinAfData
@@ -95,6 +95,26 @@ public static class H723PinAfData
             // ===== ETH MII/RMII =====
             new(("PB2", "ETH_TX_ER"), 11),
             new(("PA9", "ETH_TX_ER"), 11),
+
+            // ===== LTDC RGB (STM32H723-only deltas over CommonSignals; DS13313) =====
+            new(("PA7", "LTDC_VSYNC"), 14),
+            new(("PA15", "LTDC_B6"), 14),
+            new(("PA15", "LTDC_R3"), 9),
+            new(("PB5", "LTDC_B5"), 3),
+            new(("PB14", "LTDC_CLK"), 14),
+            new(("PB15", "LTDC_G7"), 14),
+            new(("PC0", "LTDC_G2"), 11),
+            new(("PC1", "LTDC_G5"), 14),
+            new(("PC4", "LTDC_R7"), 14),
+            new(("PC5", "LTDC_DE"), 14),
+            new(("PC10", "LTDC_B1"), 10),
+            new(("PC11", "LTDC_B4"), 14),
+            new(("PC12", "LTDC_R6"), 14),
+            new(("PD0", "LTDC_B1"), 14),
+            new(("PD2", "LTDC_B2"), 14),
+            new(("PD2", "LTDC_B7"), 9),
+            new(("PE0", "LTDC_R0"), 14),
+            new(("PE1", "LTDC_R6"), 14),
 
             // ===== OCTOSPIM =====
             new(("PG6", "OCTOSPIM_P1_NCS"), 10),

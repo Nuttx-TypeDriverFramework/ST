@@ -51,4 +51,40 @@ void     LL_SPI_DisableDMAReq_RX(SPI_TypeDef *spix);
 uintptr_t LL_SPI_DMA_GetTxRegAddr(const SPI_TypeDef *spix);
 uintptr_t LL_SPI_DMA_GetRxRegAddr(const SPI_TypeDef *spix);
 
+#ifndef SPI_CR1_CSTART
+#  define SPI_CR1_CSTART UINT32_C(0x00000200)
+#endif
+#ifndef SPI_CR1_CSUSP
+#  define SPI_CR1_CSUSP  UINT32_C(0x00000400)
+#endif
+#ifndef SPI_SR_SUSP
+#  define SPI_SR_SUSP    UINT32_C(0x00000800)
+#endif
+
+#ifndef LL_SPI_IsActiveFlag_SUSP
+static inline uint32_t LL_SPI_IsActiveFlag_SUSP(const SPI_TypeDef *spix)
+{
+  return (spix != NULL && (spix->SR & SPI_SR_SUSP) != 0u) ? 1u : 0u;
+}
+#endif
+
+#ifndef LL_SPI_IsActiveMasterTransfer
+static inline uint32_t LL_SPI_IsActiveMasterTransfer(const SPI_TypeDef *spix)
+{
+  return (spix != NULL && (spix->CR1 & SPI_CR1_CSTART) != 0u) ? 1u : 0u;
+}
+#endif
+
+#ifndef LL_SPI_SuspendMasterTransfer
+static inline void LL_SPI_SuspendMasterTransfer(SPI_TypeDef *spix)
+{
+  if (spix != NULL)
+    {
+      spix->CR1 |= SPI_CR1_CSUSP;
+      spix->CR1 &= ~SPI_CR1_CSTART;
+      spix->SR  |= SPI_SR_SUSP;
+    }
+}
+#endif
+
 #endif /* __H7_MOCK_STM32H7XX_LL_SPI_H */
