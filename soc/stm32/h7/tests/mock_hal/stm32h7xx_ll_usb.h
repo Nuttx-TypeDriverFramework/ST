@@ -13,7 +13,15 @@ extern "C" {
 #define USBD_FS_SPEED                     2U
 #define USB_OTG_MAX_EP0_SIZE              64U
 
-#define USB_DEVICE_MODE                   0U
+typedef enum
+{
+  USB_DEVICE_MODE = 0,
+  USB_HOST_MODE   = 1,
+  USB_DRD_MODE    = 2
+} USB_ModeTypeDef;
+
+typedef USB_ModeTypeDef USB_OTG_ModeTypeDef;
+
 #define USB_OTG_MODE_DEVICE               0U
 
 #define EP_TYPE_CTRL                      0U
@@ -26,11 +34,15 @@ extern "C" {
 #define STS_SETUP_UPDT                    6U
 
 #ifndef PWR_FLAG_USB33RDY
-#  define PWR_FLAG_USB33RDY               UINT32_C(0x04000000)
+#  define PWR_FLAG_USB33RDY               0x13U
 #endif
 
+#define USB_OTG_GAHBCFG_GINT              UINT32_C(0x00000001)
 #define USB_OTG_GAHBCFG_DMAEN             UINT32_C(0x00000020)
 #define USB_OTG_GAHBCFG_TXFELVL           UINT32_C(0x00000080)
+#define USB_OTG_GUSBCFG_FDMOD             UINT32_C(0x40000000)
+#define USB_OTG_GCCFG_PWRDWN              UINT32_C(0x00010000)
+#define USB_OTG_GCCFG_VBDEN               UINT32_C(0x00200000)
 #define USB_OTG_GRSTCTL_CSRST             UINT32_C(0x00000001)
 #define USB_OTG_GRSTCTL_RXFFLSH           UINT32_C(0x00000010)
 #define USB_OTG_GRSTCTL_TXFFLSH           UINT32_C(0x00000020)
@@ -49,8 +61,19 @@ extern "C" {
 #define USB_OTG_GINTSTS_SRQINT            UINT32_C(0x40000000)
 #define USB_OTG_GINTSTS_WKUINT            UINT32_C(0x80000000)
 
+#define USB_OTG_GINTMSK_OTGINT            UINT32_C(0x00000004)
+#define USB_OTG_GINTMSK_RXFLVLM           UINT32_C(0x00000010)
+#define USB_OTG_GINTMSK_USBSUSPM          UINT32_C(0x00000800)
+#define USB_OTG_GINTMSK_USBRST            UINT32_C(0x00001000)
+#define USB_OTG_GINTMSK_ENUMDNEM          UINT32_C(0x00002000)
+#define USB_OTG_GINTMSK_IEPINT            UINT32_C(0x00040000)
+#define USB_OTG_GINTMSK_OEPINT            UINT32_C(0x00080000)
 #define USB_OTG_GINTMSK_IISOIXFRM         UINT32_C(0x00100000)
 #define USB_OTG_GINTMSK_PXFRM_IISOOXFRM   UINT32_C(0x00200000)
+#define USB_OTG_GINTMSK_SRQIM             UINT32_C(0x40000000)
+#define USB_OTG_GINTMSK_WUIM              UINT32_C(0x80000000)
+
+#define USB_OTG_DIEPTXF_INEPTXFD_Pos      16U
 
 #define USB_OTG_GOTGINT_SEDET             UINT32_C(0x00000004)
 
@@ -61,12 +84,24 @@ extern "C" {
 #define USB_OTG_GRXSTSP_PKTSTS            UINT32_C(0x001E0000)
 
 #define USB_OTG_DCTL_SDIS                 UINT32_C(0x00000002)
+#define USB_OTG_DCTL_CGINAK               UINT32_C(0x00000100)
 #define USB_OTG_DCTL_SGONAK               UINT32_C(0x00000200)
 #define USB_OTG_DCTL_CGONAK               UINT32_C(0x00000400)
+#define USB_OTG_DCFG_DAD_Pos              4U
+#define USB_OTG_DCFG_DAD                  UINT32_C(0x000007F0)
 #define USB_OTG_DSTS_SUSPSTS              UINT32_C(0x00000001)
+#define USB_OTG_DSTS_FNSOF_Pos            8U
 
+#define USB_OTG_DIEPCTL_MPSIZ             UINT32_C(0x000007FF)
+#define USB_OTG_DIEPCTL_USBAEP            UINT32_C(0x00008000)
+#define USB_OTG_DIEPCTL_NAKSTS            UINT32_C(0x00020000)
+#define USB_OTG_DIEPCTL_EPTYP             UINT32_C(0x000C0000)
 #define USB_OTG_DIEPCTL_STALL             UINT32_C(0x00200000)
+#define USB_OTG_DIEPCTL_TXFNUM            UINT32_C(0x03C00000)
+#define USB_OTG_DIEPCTL_CNAK              UINT32_C(0x04000000)
 #define USB_OTG_DIEPCTL_SNAK              UINT32_C(0x08000000)
+#define USB_OTG_DIEPCTL_SD0PID_SEVNFRM    UINT32_C(0x10000000)
+#define USB_OTG_DIEPCTL_SODDFRM           UINT32_C(0x20000000)
 #define USB_OTG_DIEPCTL_EPDIS             UINT32_C(0x40000000)
 #define USB_OTG_DIEPCTL_EPENA             UINT32_C(0x80000000)
 
@@ -80,14 +115,25 @@ extern "C" {
 
 #define USB_OTG_DIEPMSK_XFRCM             UINT32_C(0x00000001)
 #define USB_OTG_DIEPMSK_EPDM              UINT32_C(0x00000002)
-#define USB_OTG_DIEPMSK_AHBERRM           UINT32_C(0x00000004)
 #define USB_OTG_DIEPMSK_TOM               UINT32_C(0x00000008)
+
+#define USB_OTG_DIEPTSIZ_XFRSIZ           UINT32_C(0x0007FFFF)
+#define USB_OTG_DIEPTSIZ_PKTCNT_Pos       19U
+#define USB_OTG_DIEPTSIZ_PKTCNT           UINT32_C(0x1FF80000)
+#define USB_OTG_DIEPTSIZ_MULCNT_Pos       29U
+#define USB_OTG_DIEPTSIZ_MULCNT           UINT32_C(0x60000000)
 
 #define USB_OTG_DTXFSTS_INEPTFSAV         UINT32_C(0x0000FFFF)
 
+#define USB_OTG_DOEPCTL_MPSIZ             UINT32_C(0x000007FF)
 #define USB_OTG_DOEPCTL_USBAEP            UINT32_C(0x00008000)
+#define USB_OTG_DOEPCTL_NAKSTS            UINT32_C(0x00020000)
+#define USB_OTG_DOEPCTL_EPTYP             UINT32_C(0x000C0000)
 #define USB_OTG_DOEPCTL_STALL             UINT32_C(0x00200000)
+#define USB_OTG_DOEPCTL_CNAK              UINT32_C(0x04000000)
 #define USB_OTG_DOEPCTL_SNAK              UINT32_C(0x08000000)
+#define USB_OTG_DOEPCTL_SD0PID_SEVNFRM    UINT32_C(0x10000000)
+#define USB_OTG_DOEPCTL_SODDFRM           UINT32_C(0x20000000)
 #define USB_OTG_DOEPCTL_EPDIS             UINT32_C(0x40000000)
 #define USB_OTG_DOEPCTL_EPENA             UINT32_C(0x80000000)
 
@@ -107,8 +153,9 @@ extern "C" {
 #define USB_OTG_DOEPMSK_OTEPSPRM          UINT32_C(0x00000020)
 
 #define USB_OTG_DOEPTSIZ_XFRSIZ           UINT32_C(0x0007FFFF)
+#define USB_OTG_DOEPTSIZ_PKTCNT_Pos       19U
 #define USB_OTG_DOEPTSIZ_PKTCNT           UINT32_C(0x1FF80000)
-#define USB_OTG_DOEPTSIZ_STUPCNT_Pos      29u
+#define USB_OTG_DOEPTSIZ_STUPCNT_Pos      29U
 #define USB_OTG_DOEPTSIZ_STUPCNT          UINT32_C(0x60000000)
 
 #define USBx_DEVICE                       (&(((USB_OTG_GlobalTypeDef *)USBx_BASE)->mock_dev))
@@ -122,36 +169,33 @@ extern "C" {
 
 #ifndef H7_MOCK_CUSTOM_LL_USB
 void              HAL_PWREx_EnableUSBVoltageDetector(void);
-HAL_StatusTypeDef USB_CoreInit(USB_OTG_GlobalTypeDef *usbx, USB_OTG_CfgTypeDef cfg);
-HAL_StatusTypeDef USB_EnableGlobalInt(USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_DisableGlobalInt(USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_SetCurrentMode(USB_OTG_GlobalTypeDef *usbx, uint32_t mode);
-uint32_t          USB_GetMode(const USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_DevInit(USB_OTG_GlobalTypeDef *usbx, USB_OTG_CfgTypeDef cfg);
-HAL_StatusTypeDef USB_DevConnect(USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_DevDisconnect(USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_StopDevice(USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_SetDevAddress(USB_OTG_GlobalTypeDef *usbx, uint8_t address);
-HAL_StatusTypeDef USB_SetTurnaroundTime(USB_OTG_GlobalTypeDef *usbx, uint32_t hclk, uint8_t speed);
-uint8_t           USB_GetDevSpeed(const USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_ActivateSetup(USB_OTG_GlobalTypeDef *usbx);
-HAL_StatusTypeDef USB_EP0_OutStart(USB_OTG_GlobalTypeDef *usbx, uint8_t dma, const uint8_t *psetup);
-HAL_StatusTypeDef USB_ActivateEndpoint(USB_OTG_GlobalTypeDef *usbx, USB_OTG_EPTypeDef *ep);
-HAL_StatusTypeDef USB_DeactivateEndpoint(USB_OTG_GlobalTypeDef *usbx, USB_OTG_EPTypeDef *ep);
-HAL_StatusTypeDef USB_EPStartXfer(USB_OTG_GlobalTypeDef *usbx, USB_OTG_EPTypeDef *ep, uint8_t dma);
-HAL_StatusTypeDef USB_EPStopXfer(USB_OTG_GlobalTypeDef *usbx, USB_OTG_EPTypeDef *ep);
-HAL_StatusTypeDef USB_EPSetStall(USB_OTG_GlobalTypeDef *usbx, USB_OTG_EPTypeDef *ep);
-HAL_StatusTypeDef USB_EPClearStall(USB_OTG_GlobalTypeDef *usbx, USB_OTG_EPTypeDef *ep);
-HAL_StatusTypeDef USB_FlushTxFifo(USB_OTG_GlobalTypeDef *usbx, uint32_t num);
-HAL_StatusTypeDef USB_WritePacket(USB_OTG_GlobalTypeDef *usbx, uint8_t *src, uint8_t ch_ep_num, uint16_t len, uint8_t dma);
-uint8_t          *USB_ReadPacket(const USB_OTG_GlobalTypeDef *usbx, uint8_t *dest, uint16_t len);
-uint32_t          USB_ReadInterrupts(const USB_OTG_GlobalTypeDef *usbx);
-void              USB_ClearInterrupts(USB_OTG_GlobalTypeDef *usbx, uint32_t flags);
-uint32_t          USB_ReadDevAllOutEpInterrupt(const USB_OTG_GlobalTypeDef *usbx);
-uint32_t          USB_ReadDevOutEPInterrupt(const USB_OTG_GlobalTypeDef *usbx, uint8_t epnum);
-uint32_t          USB_ReadDevAllInEpInterrupt(const USB_OTG_GlobalTypeDef *usbx);
-uint32_t          USB_ReadDevInEPInterrupt(const USB_OTG_GlobalTypeDef *usbx, uint8_t epnum);
-void              USB_DeActivateRemoteWakeup(USB_OTG_GlobalTypeDef *usbx);
+HAL_StatusTypeDef USB_CoreInit(USB_OTG_GlobalTypeDef *USBx, USB_OTG_CfgTypeDef cfg);
+HAL_StatusTypeDef USB_EnableGlobalInt(USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_DisableGlobalInt(USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_SetCurrentMode(USB_OTG_GlobalTypeDef *USBx, USB_OTG_ModeTypeDef mode);
+uint32_t          USB_GetMode(const USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_DevInit(USB_OTG_GlobalTypeDef *USBx, USB_OTG_CfgTypeDef cfg);
+HAL_StatusTypeDef USB_DevConnect(const USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_DevDisconnect(const USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_SetDevAddress(const USB_OTG_GlobalTypeDef *USBx, uint8_t address);
+HAL_StatusTypeDef USB_SetTurnaroundTime(USB_OTG_GlobalTypeDef *USBx, uint32_t hclk, uint8_t speed);
+uint8_t           USB_GetDevSpeed(const USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_ActivateSetup(const USB_OTG_GlobalTypeDef *USBx);
+HAL_StatusTypeDef USB_EP0_OutStart(const USB_OTG_GlobalTypeDef *USBx, uint8_t dma, const uint8_t *psetup);
+HAL_StatusTypeDef USB_ActivateEndpoint(const USB_OTG_GlobalTypeDef *USBx, const USB_OTG_EPTypeDef *ep);
+HAL_StatusTypeDef USB_DeactivateEndpoint(const USB_OTG_GlobalTypeDef *USBx, const USB_OTG_EPTypeDef *ep);
+HAL_StatusTypeDef USB_EPStartXfer(USB_OTG_GlobalTypeDef *USBx, USB_OTG_EPTypeDef *ep, uint8_t dma);
+HAL_StatusTypeDef USB_EPSetStall(const USB_OTG_GlobalTypeDef *USBx, const USB_OTG_EPTypeDef *ep);
+HAL_StatusTypeDef USB_EPClearStall(const USB_OTG_GlobalTypeDef *USBx, const USB_OTG_EPTypeDef *ep);
+HAL_StatusTypeDef USB_WritePacket(const USB_OTG_GlobalTypeDef *USBx, uint8_t *src, uint8_t ch_ep_num, uint16_t len, uint8_t dma);
+void             *USB_ReadPacket(const USB_OTG_GlobalTypeDef *USBx, uint8_t *dest, uint16_t len);
+uint32_t          USB_ReadInterrupts(const USB_OTG_GlobalTypeDef *USBx);
+void              USB_ClearInterrupts(USB_OTG_GlobalTypeDef *USBx, uint32_t interrupt);
+uint32_t          USB_ReadDevAllOutEpInterrupt(const USB_OTG_GlobalTypeDef *USBx);
+uint32_t          USB_ReadDevOutEPInterrupt(const USB_OTG_GlobalTypeDef *USBx, uint8_t epnum);
+uint32_t          USB_ReadDevAllInEpInterrupt(const USB_OTG_GlobalTypeDef *USBx);
+uint32_t          USB_ReadDevInEPInterrupt(const USB_OTG_GlobalTypeDef *USBx, uint8_t epnum);
+HAL_StatusTypeDef USB_DeActivateRemoteWakeup(const USB_OTG_GlobalTypeDef *USBx);
 #endif /* H7_MOCK_CUSTOM_LL_USB */
 
 #ifdef __cplusplus

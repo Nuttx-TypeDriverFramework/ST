@@ -37,12 +37,16 @@ typedef enum
   FDCAN2_IT0_IRQn = 20,
   RTC_Alarm_IRQn  = 41,
   TIM6_DAC_IRQn   = 54,
+  OTG_HS_IRQn     = 77,
   LTDC_IRQn       = 88,
   LTDC_ER_IRQn    = 89,
+  OTG_FS_IRQn     = 101,
   MDMA_IRQn       = 122,
   ADC3_IRQn       = 127,
   FDCAN3_IT0_IRQn = 159
 } IRQn_Type;
+
+void NVIC_SetPendingIRQ(IRQn_Type irqn);
 
 typedef enum
 {

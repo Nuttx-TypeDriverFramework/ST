@@ -33,10 +33,13 @@
 #include <arch/chip/stm32h7_ospi_flash.h>
 #include <arch/chip/stm32h7_qspi_flash.h>
 #include <arch/chip/stm32h7_rcc.h>
+#define H7_MOCK_CUSTOM_LL_SDMMC
 #include <arch/chip/stm32h7_sdmmc.h>
+#undef H7_MOCK_CUSTOM_LL_SDMMC
 #include <arch/chip/stm32h7_syscfg.h>
 #include <arch/chip/stm32h7_variant.h>
 
+#include <stm32h7xx_ll_bus.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -65,6 +68,7 @@ static uint32_t              g_w2_clk_en_calls = 0u;
 static uint32_t              g_w2_clk_dis_calls = 0u;
 static uint32_t              g_w2_irq_en_calls = 0u;
 static uint32_t              g_w2_irq_dis_calls = 0u;
+static uint32_t              g_w2_irq_sync_calls = 0u;
 static uint32_t              g_w2_irq_att_calls = 0u;
 static uint32_t              g_w2_irq_det_calls = 0u;
 static bool                  g_w2_fail_irq_en = false;
@@ -76,6 +80,7 @@ static uint8_t               g_w2_last_rcc_group = 0u;
 static uint32_t              g_w2_last_rcc_periph = 0u;
 static uint32_t              g_w2_rcc_reset_calls = 0u;
 static bool                  g_w2_fail_rcc_reset = false;
+static void                (*g_w2_on_rcc_reset)(uint8_t grp, uint32_t periph) = NULL;
 static uint32_t              g_w2_mpu_dis_at_rcc_reset = 0u;
 static uint32_t              g_w2_gpio_od_calls = 0u;
 static uint64_t              g_w2_clk_rate_hz = UINT64_C(200000000);
@@ -92,6 +97,7 @@ static void w2_reset_common(void)
   g_w2_clk_dis_calls          = 0u;
   g_w2_irq_en_calls           = 0u;
   g_w2_irq_dis_calls          = 0u;
+  g_w2_irq_sync_calls         = 0u;
   g_w2_irq_att_calls          = 0u;
   g_w2_irq_det_calls          = 0u;
   g_w2_fail_irq_en            = false;
@@ -103,6 +109,7 @@ static void w2_reset_common(void)
   g_w2_last_rcc_periph        = 0u;
   g_w2_rcc_reset_calls        = 0u;
   g_w2_fail_rcc_reset         = false;
+  g_w2_on_rcc_reset           = NULL;
   g_w2_mpu_dis_at_rcc_reset   = 0u;
   g_w2_gpio_od_calls          = 0u;
   g_w2_clk_rate_hz            = UINT64_C(200000000);
@@ -183,6 +190,13 @@ static void w2_dev_irq_disable(const os_device_desc *dev)
 {
   (void)dev;
   g_w2_irq_dis_calls++;
+}
+
+static os_result w2_dev_irq_sync_all(const os_device_desc *dev)
+{
+  (void)dev;
+  g_w2_irq_sync_calls++;
+  return OS_RESULT_OK;
 }
 
 static bool w2_mtd_is_closing(const os_mtd_port *port)
@@ -270,6 +284,10 @@ static bool w2_ll_bus_clk_ctrl(uint8_t grp, uint32_t periph,
         {
           return false;
         }
+      if (g_w2_on_rcc_reset != NULL)
+        {
+          g_w2_on_rcc_reset(grp, periph);
+        }
     }
   return true;
 }
@@ -320,6 +338,7 @@ static os_result w2_sdmmc_slot_init(os_sdmmc_slot *slot,
 #define os_device_irq_detach                  w2_dev_irq_detach
 #define os_device_irq_enable                  w2_dev_irq_enable
 #define os_device_irq_disable                 w2_dev_irq_disable
+#define os_device_irq_synchronize_all         w2_dev_irq_sync_all
 #define os_mtd_backend_is_closing             w2_mtd_is_closing
 #define up_invalidate_dcache(s, e) \
   do { (void)(s); (void)(e); g_w2_inv_dcache_calls++; } while (0)
@@ -1440,11 +1459,13 @@ static void test_xspi_qspi_and_ospi_regressions(void)
 
 static SDMMC_TypeDef g_mock_sdmmc1;
 static SDMMC_TypeDef g_mock_sdmmc2;
+static GPIO_TypeDef  g_sd_dummy_gpio;
 
-#define SDMMC1             (&g_mock_sdmmc1)
-#define SDMMC2             (&g_mock_sdmmc2)
-#define SDMMC1_IRQn        ((IRQn_Type)49)
-#define SDMMC2_IRQn        ((IRQn_Type)124)
+#define SDMMC1                (&g_mock_sdmmc1)
+#define SDMMC2                (&g_mock_sdmmc2)
+#define SDMMC1_IRQn           ((IRQn_Type)49)
+#define SDMMC2_IRQn           ((IRQn_Type)124)
+#define W2_SDMMC1_RCC_PERIPH  LL_AHB3_GRP1_PERIPH_SDMMC1
 #ifndef RCC_PERIPHCLK_SDMMC
 #  define RCC_PERIPHCLK_SDMMC UINT64_C(0x1000)
 #endif
@@ -1453,7 +1474,9 @@ typedef enum w2_sd_evt
 {
   SD_EVT_DCTRL_ZERO  = 1,
   SD_EVT_IDMA_OFF    = 2,
-  SD_EVT_FIFORST_SET = 3
+  SD_EVT_FIFORST_SET = 3,
+  SD_EVT_CMD12_STOP  = 4,
+  SD_EVT_RCC_RESET   = 5
 } w2_sd_evt;
 
 static w2_sd_evt g_sd_trace[32];
@@ -1467,36 +1490,681 @@ static void w2_sd_trace_push(w2_sd_evt e)
     }
 }
 
+typedef struct w2_sd_sim
+{
+  bool     stuck_dpsmact;
+  bool     stuck_after_rcc_reset;
+  bool     cmd_timeout;
+  bool     cmd_crcfail;
+  bool     cmd_leave_cmdact_stuck;
+  bool     cmd_stall_cpsmen_only;
+  bool     cmd12_leave_cmdact_stuck;
+  bool     cmd12_stall_silent;
+  bool     cdc_armed;
+  bool     cdc_saw_active;
+  uint32_t cdc_idle_reads;
+  uint32_t cdc_active_reads;
+  uint32_t cdc_complete_flags;
+  volatile bool *abort_flag_on_cmd;
+  bool     set_busyd0end_on_cmd;
+  bool     inject_late_idmate_on_idma_off;
+  uint32_t cmdact_clear_after_reads;
+  uint32_t next_resp[4];
+  uint8_t  next_respcmd;
+  bool     start_dpsm_on_cmdtrans;
+  bool     auto_complete_poll_rx;
+  bool     auto_complete_poll_tx;
+  uint32_t poll_end_err_flags;
+
+  uint32_t rx_fifo_words[256];
+  uint32_t rx_fifo_pos;
+  uint32_t rx_fifo_len;
+  uint32_t tx_fifo_words[256];
+  uint32_t tx_fifo_len;
+
+  uint32_t reserved_mask27_writes;
+  uint32_t ignored_active_writes;
+  uint32_t invalid_fiforst_writes;
+  uint32_t valid_fiforst_writes;
+  uint32_t clkcr_active_violations;
+  uint32_t cmd_active_violations;
+  uint32_t cmd12_stop_cmds;
+  uint32_t isr_inject_sta;
+  uint32_t isr_cleared_busyd0end;
+  uint32_t last_cmd_reg;
+  uint32_t last_cmd_index;
+  uint32_t last_cmd_arg;
+  uint32_t last_clkcr_init;
+
+  bool     cd_pin_high;
+  bool     wp_pin_high;
+  uint32_t exti_attach_calls;
+  uint32_t exti_detach_calls;
+  uint32_t irq_detach_calls;
+  uint32_t work_queue_calls;
+  uint32_t work_cancel_calls;
+  uint32_t cd_notify_calls;
+  bool     cd_notify_last_inserted;
+  stm32h7_exti_listener *attached_exti;
+} w2_sd_sim;
+
+static w2_sd_sim g_sd_sim;
+static _Thread_local bool g_sd_in_isr = false;
+
+static void w2_sd_sim_reset(void)
+{
+  memset(&g_sd_sim, 0, sizeof(g_sd_sim));
+  g_sd_sim.next_respcmd = 0xFFu;
+  g_sd_trace_len        = 0u;
+}
+
+static void w2_sd_on_rcc_reset(uint8_t grp, uint32_t periph)
+{
+  if (grp == (uint8_t)STM32H7_LL_BUS_AHB3_GRP1 &&
+      periph == W2_SDMMC1_RCC_PERIPH)
+    {
+      w2_sd_trace_push(SD_EVT_RCC_RESET);
+      if (!g_sd_sim.stuck_after_rcc_reset)
+        {
+          memset(&g_mock_sdmmc1, 0, sizeof(g_mock_sdmmc1));
+        }
+    }
+}
+
+/* Silicon-faithful RM0468 register write model for SDMMC1:
+ *  - Rejects any write setting reserved MASKR[27] (SDMMC_STA_IDMATE).
+ *  - Rejects any write to CMD while CMDACT == 1 || CMD.CPSMEN == 1 (RM0468 §55.9.5).
+ *  - Rejects any write to CLKCR while CMDACT == 1 || CMD.CPSMEN == 1 || DPSMACT == 1.
+ *  - Enforces RM0468 §55.9.8/§55.9.9/§55.9.16 write-ignore on DLEN,
+ *    DCTRL (DTEN/DTDIR/DTMODE/DBLOCKSIZE), and IDMACTRL while DPSMACT == 1.
+ *  - Enforces RM0468 §55.9.9 FIFORST validity strictly when
+ *    POWER == Power-On (0b11) && DPSMACT == 1 && IDMAEN == 0.
+ */
+static void w2_sd_write_reg(volatile uint32_t *reg, uint32_t val)
+{
+  const uint32_t active_ro = SDMMC_DCTRL_DTEN | SDMMC_DCTRL_DTDIR |
+                             SDMMC_DCTRL_DTMODE | SDMMC_DCTRL_DBLOCKSIZE;
+  uint32_t sta   = __atomic_load_n(&g_mock_sdmmc1.STA, __ATOMIC_ACQUIRE);
+  uint32_t cmd_r = __atomic_load_n(&g_mock_sdmmc1.CMD, __ATOMIC_ACQUIRE);
+  bool dpsm_act  = (sta & SDMMC_FLAG_DPSMACT) != 0u;
+  bool cmd_act   = (sta & SDMMC_FLAG_CMDACT)  != 0u ||
+                   (cmd_r & SDMMC_CMD_CPSMEN) != 0u;
+
+  if (reg == &g_mock_sdmmc1.MASK)
+    {
+      if ((val & SDMMC_STA_IDMATE) != 0u)
+        {
+          g_sd_sim.reserved_mask27_writes++;
+          W2_ASSERT((val & SDMMC_STA_IDMATE) == 0u);
+        }
+      __atomic_store_n(reg, val, __ATOMIC_RELEASE);
+      return;
+    }
+
+  if (reg == &g_mock_sdmmc1.CMD)
+    {
+      if (cmd_act)
+        {
+          g_sd_sim.cmd_active_violations++;
+          W2_ASSERT(false);
+        }
+      __atomic_store_n(reg, val, __ATOMIC_RELEASE);
+      return;
+    }
+
+  if (reg == &g_mock_sdmmc1.CLKCR)
+    {
+      if (cmd_act || dpsm_act)
+        {
+          g_sd_sim.clkcr_active_violations++;
+          W2_ASSERT(false);
+        }
+      *reg = val;
+      return;
+    }
+
+  if (reg == &g_mock_sdmmc1.DLEN)
+    {
+      if (dpsm_act)
+        {
+          g_sd_sim.ignored_active_writes++;
+          return;
+        }
+      *reg = val;
+      return;
+    }
+
+  if (reg == &g_mock_sdmmc1.DCTRL)
+    {
+      if ((val & SDMMC_DCTRL_FIFORST) != 0u)
+        {
+          bool powered = (g_mock_sdmmc1.POWER & SDMMC_POWER_PWRCTRL) ==
+                         SDMMC_POWER_PWRCTRL;
+          if (powered && dpsm_act &&
+              (g_mock_sdmmc1.IDMACTRL & SDMMC_IDMA_IDMAEN) == 0u)
+            {
+              g_sd_sim.valid_fiforst_writes++;
+              w2_sd_trace_push(SD_EVT_FIFORST_SET);
+              g_sd_sim.rx_fifo_pos = 0u;
+              g_sd_sim.rx_fifo_len = 0u;
+              val &= ~SDMMC_DCTRL_FIFORST;
+            }
+          else
+            {
+              g_sd_sim.invalid_fiforst_writes++;
+              W2_ASSERT(false);
+            }
+        }
+      if (dpsm_act)
+        {
+          if ((val & active_ro) != (*reg & active_ro))
+            {
+              g_sd_sim.ignored_active_writes++;
+            }
+          *reg = (*reg & active_ro) | (val & ~active_ro);
+          return;
+        }
+      *reg = val;
+      if (val == 0u)
+        {
+          w2_sd_trace_push(SD_EVT_DCTRL_ZERO);
+        }
+      return;
+    }
+
+  if (reg == &g_mock_sdmmc1.IDMACTRL)
+    {
+      if (dpsm_act)
+        {
+          g_sd_sim.ignored_active_writes++;
+          return;
+        }
+      *reg = val;
+      if (val == SDMMC_DISABLE_IDMA)
+        {
+          w2_sd_trace_push(SD_EVT_IDMA_OFF);
+          if (g_sd_sim.inject_late_idmate_on_idma_off)
+            {
+              g_sd_sim.inject_late_idmate_on_idma_off = false;
+              __atomic_fetch_or(&g_mock_sdmmc1.STA, SDMMC_FLAG_IDMATE,
+                                __ATOMIC_ACQ_REL);
+            }
+        }
+      return;
+    }
+
+  *reg = val;
+}
+
+static inline void w2_sd_enable_it(SDMMC_TypeDef *s, uint32_t it)
+{
+  if ((it & SDMMC_STA_IDMATE) != 0u)
+    {
+      g_sd_sim.reserved_mask27_writes++;
+      W2_ASSERT((it & SDMMC_STA_IDMATE) == 0u);
+    }
+  __atomic_fetch_or(&s->MASK, it, __ATOMIC_ACQ_REL);
+}
+
+static inline uint32_t w2_sd_read_reg(const volatile uint32_t *reg)
+{
+  uint32_t val = __atomic_load_n(reg, __ATOMIC_ACQUIRE);
+
+  if (reg == &g_mock_sdmmc1.STA)
+    {
+      if (g_sd_in_isr)
+        {
+          uint32_t inject = __atomic_exchange_n(&g_sd_sim.isr_inject_sta, 0u,
+                                                __ATOMIC_ACQ_REL);
+          if (inject != 0u)
+            {
+              __atomic_store_n(&g_mock_sdmmc1.STA, inject, __ATOMIC_RELEASE);
+              val = inject;
+            }
+        }
+      if (g_sd_sim.cdc_armed)
+        {
+          if (g_sd_sim.cdc_idle_reads > 0u)
+            {
+              g_sd_sim.cdc_idle_reads--;
+              if (g_sd_sim.cdc_idle_reads == 0u &&
+                  g_sd_sim.cdc_active_reads > 0u)
+                {
+                  __atomic_fetch_or(&g_mock_sdmmc1.STA, SDMMC_FLAG_CMDACT,
+                                    __ATOMIC_ACQ_REL);
+                }
+            }
+          else if (g_sd_sim.cdc_active_reads > 0u)
+            {
+              g_sd_sim.cdc_saw_active = true;
+              g_sd_sim.cdc_active_reads--;
+              if (g_sd_sim.cdc_active_reads == 0u)
+                {
+                  __atomic_fetch_and(&g_mock_sdmmc1.STA, ~SDMMC_FLAG_CMDACT,
+                                     __ATOMIC_ACQ_REL);
+                  __atomic_fetch_and(&g_mock_sdmmc1.CMD, ~SDMMC_CMD_CPSMEN,
+                                     __ATOMIC_ACQ_REL);
+                  __atomic_fetch_or(&g_mock_sdmmc1.STA,
+                                    g_sd_sim.cdc_complete_flags,
+                                    __ATOMIC_ACQ_REL);
+                  g_sd_sim.cdc_armed = false;
+                }
+            }
+        }
+      else if ((val & SDMMC_FLAG_CMDACT) != 0u &&
+               g_sd_sim.cmdact_clear_after_reads > 0u)
+        {
+          g_sd_sim.cmdact_clear_after_reads--;
+          if (g_sd_sim.cmdact_clear_after_reads == 0u)
+            {
+              __atomic_fetch_and(&g_mock_sdmmc1.STA, ~SDMMC_FLAG_CMDACT,
+                                 __ATOMIC_ACQ_REL);
+              val &= ~SDMMC_FLAG_CMDACT;
+            }
+        }
+    }
+
+  return val;
+}
+
+static inline bool w2_sd_get_flag(const SDMMC_TypeDef *s, uint32_t f)
+{
+  return (w2_sd_read_reg(&s->STA) & f) != 0u;
+}
+
+#define __SDMMC_GET_FLAG(inst, f)     w2_sd_get_flag((inst), (f))
+#define __SDMMC_CLEAR_FLAG(inst, f) \
+  do \
+    { \
+      if (g_sd_in_isr && (((f) & SDMMC_FLAG_BUSYD0END) != 0u)) \
+        { \
+          __atomic_fetch_add(&g_sd_sim.isr_cleared_busyd0end, 1u, __ATOMIC_ACQ_REL); \
+        } \
+      __atomic_fetch_or(&(inst)->ICR, (f), __ATOMIC_ACQ_REL); \
+      __atomic_fetch_and(&(inst)->STA, ~(f), __ATOMIC_ACQ_REL); \
+    } \
+  while (0)
+#define __SDMMC_ENABLE_IT(inst, it)   w2_sd_enable_it((inst), (it))
+#define __SDMMC_DISABLE_IT(inst, it)  __atomic_fetch_and(&(inst)->MASK, ~(it), __ATOMIC_ACQ_REL)
+#define __SDMMC_CMDTRANS_ENABLE(inst)  w2_sd_write_reg(&(inst)->CMD, (inst)->CMD | SDMMC_CMD_CMDTRANS)
+#define __SDMMC_CMDTRANS_DISABLE(inst) w2_sd_write_reg(&(inst)->CMD, (inst)->CMD & ~SDMMC_CMD_CMDTRANS)
+#define __SDMMC_CMDSTOP_ENABLE(inst)   w2_sd_write_reg(&(inst)->CMD, (inst)->CMD | SDMMC_CMD_CMDSTOP)
+#define __SDMMC_CMDSTOP_DISABLE(inst)  w2_sd_write_reg(&(inst)->CMD, (inst)->CMD & ~SDMMC_CMD_CMDSTOP)
+
+static inline uint32_t SDMMC_Init(SDMMC_TypeDef *s, SDMMC_InitTypeDef i)
+{
+  uint32_t clkcr = (i.ClockDiv & UINT32_C(0x3FF)) |
+                   (i.ClockPowerSave << 12u) |
+                   (i.BusWide << 14u) |
+                   (i.HardwareFlowControl << 17u);
+
+  w2_sd_write_reg(&s->CLKCR, clkcr);
+  g_sd_sim.last_clkcr_init = s->CLKCR;
+  return 0u;
+}
+
+static inline uint32_t SDMMC_PowerState_ON(SDMMC_TypeDef *s)
+{
+  s->POWER = 3u;
+  return 0u;
+}
+
+static inline uint32_t SDMMC_PowerState_OFF(SDMMC_TypeDef *s)
+{
+  s->POWER = 0u;
+  return 0u;
+}
+
+static inline uint32_t SDMMC_ConfigData(SDMMC_TypeDef *s,
+                                        SDMMC_DataInitTypeDef *d)
+{
+  w2_sd_write_reg(&s->DTIMER, d->DataTimeOut);
+  w2_sd_write_reg(&s->DLEN, d->DataLength);
+  w2_sd_write_reg(&s->DCTRL,
+                  (d->DataBlockSize << 4u) |
+                  (d->TransferDir << 1u) |
+                  (d->TransferMode << 2u) |
+                  d->DPSM);
+  return 0u;
+}
+
+static inline uint32_t SDMMC_SendCommand(SDMMC_TypeDef *s,
+                                         SDMMC_CmdInitTypeDef *c)
+{
+  uint32_t cmd_val;
+
+  s->ARG = c->Argument;
+  cmd_val = (s->CMD & (SDMMC_CMD_CMDTRANS | SDMMC_CMD_CMDSTOP)) |
+            (c->CmdIndex & UINT32_C(0x3F)) |
+            (c->Response << 8u) |
+            (c->CPSM << 12u);
+  w2_sd_write_reg(&s->CMD, cmd_val);
+  g_sd_sim.last_cmd_reg   = cmd_val;
+  g_sd_sim.last_cmd_index = c->CmdIndex;
+  g_sd_sim.last_cmd_arg   = c->Argument;
+
+  if (c->CmdIndex == SDMMC_CMD_STOP_TRANSMISSION &&
+      (cmd_val & SDMMC_CMD_CMDSTOP) != 0u)
+    {
+      g_sd_sim.cmd12_stop_cmds++;
+      w2_sd_trace_push(SD_EVT_CMD12_STOP);
+      if (g_sd_sim.cmd12_stall_silent)
+        {
+          __atomic_fetch_and(&s->STA,
+                             ~(SDMMC_FLAG_DPSMACT | SDMMC_FLAG_CMDACT |
+                               SDMMC_FLAG_CMDREND | SDMMC_FLAG_CCRCFAIL |
+                               SDMMC_FLAG_CTIMEOUT),
+                             __ATOMIC_ACQ_REL);
+          return 0u;
+        }
+      if (g_sd_sim.cdc_idle_reads > 0u ||
+          g_sd_sim.cdc_active_reads > 0u)
+        {
+          __atomic_fetch_and(&s->STA,
+                             ~(SDMMC_FLAG_DPSMACT | SDMMC_FLAG_CMDACT |
+                               SDMMC_FLAG_CMDREND | SDMMC_FLAG_CCRCFAIL |
+                               SDMMC_FLAG_CTIMEOUT),
+                             __ATOMIC_ACQ_REL);
+          g_sd_sim.cdc_complete_flags = SDMMC_FLAG_CMDREND | SDMMC_FLAG_DABORT;
+          g_sd_sim.cdc_armed          = true;
+          g_sd_sim.cdc_saw_active     = false;
+          return 0u;
+        }
+      if (g_sd_sim.cmd12_leave_cmdact_stuck)
+        {
+          __atomic_fetch_or(&s->STA, SDMMC_FLAG_CMDACT, __ATOMIC_ACQ_REL);
+          return 0u;
+        }
+      if (!g_sd_sim.stuck_dpsmact)
+        {
+          __atomic_fetch_and(&s->STA,
+                             ~(SDMMC_FLAG_DPSMACT | SDMMC_FLAG_CMDACT),
+                             __ATOMIC_ACQ_REL);
+          __atomic_fetch_or(&s->STA, SDMMC_FLAG_DABORT, __ATOMIC_ACQ_REL);
+        }
+    }
+
+  if (g_sd_sim.cmd_stall_cpsmen_only)
+    {
+      /* Hold CMD.CPSMEN == 1 with STA.CMDACT == 0 (mid-CDC stall) */
+      __atomic_fetch_and(&s->STA,
+                         ~(SDMMC_FLAG_CMDACT | SDMMC_FLAG_CMDREND |
+                           SDMMC_FLAG_CMDSENT | SDMMC_FLAG_CCRCFAIL |
+                           SDMMC_FLAG_CTIMEOUT),
+                         __ATOMIC_ACQ_REL);
+      if (g_sd_sim.abort_flag_on_cmd != NULL)
+        {
+          __atomic_store_n(g_sd_sim.abort_flag_on_cmd, true, __ATOMIC_RELEASE);
+        }
+      return 0u;
+    }
+
+  if (g_sd_sim.cdc_idle_reads > 0u || g_sd_sim.cdc_active_reads > 0u)
+    {
+      __atomic_fetch_and(&s->STA,
+                         ~(SDMMC_FLAG_CMDACT | SDMMC_FLAG_CMDREND |
+                           SDMMC_FLAG_CMDSENT | SDMMC_FLAG_CCRCFAIL |
+                           SDMMC_FLAG_CTIMEOUT),
+                         __ATOMIC_ACQ_REL);
+      g_sd_sim.cdc_complete_flags = (c->Response == SDMMC_RESPONSE_NO) ?
+                                    SDMMC_FLAG_CMDSENT : SDMMC_FLAG_CMDREND;
+      g_sd_sim.cdc_armed          = true;
+      g_sd_sim.cdc_saw_active     = false;
+      if (g_sd_sim.abort_flag_on_cmd != NULL)
+        {
+          __atomic_store_n(g_sd_sim.abort_flag_on_cmd, true, __ATOMIC_RELEASE);
+        }
+      return 0u;
+    }
+
+  if (g_sd_sim.cmd_leave_cmdact_stuck)
+    {
+      __atomic_fetch_or(&s->STA, SDMMC_FLAG_CMDACT, __ATOMIC_ACQ_REL);
+      if (g_sd_sim.abort_flag_on_cmd != NULL)
+        {
+          __atomic_store_n(g_sd_sim.abort_flag_on_cmd, true, __ATOMIC_RELEASE);
+        }
+      return 0u;
+    }
+
+  /* RM0468 §55.9.5: hardware clears CPSMEN when CPSM returns to Idle */
+  __atomic_fetch_and(&s->CMD, ~SDMMC_CMD_CPSMEN, __ATOMIC_ACQ_REL);
+
+  s->RESP1   = g_sd_sim.next_resp[0];
+  s->RESP2   = g_sd_sim.next_resp[1];
+  s->RESP3   = g_sd_sim.next_resp[2];
+  s->RESP4   = g_sd_sim.next_resp[3];
+  s->RESPCMD = (g_sd_sim.next_respcmd == 0xFFu) ?
+               c->CmdIndex : g_sd_sim.next_respcmd;
+
+  if (g_sd_sim.cmd_timeout)
+    {
+      __atomic_fetch_or(&s->STA, SDMMC_FLAG_CTIMEOUT, __ATOMIC_ACQ_REL);
+      return 0u;
+    }
+  if (g_sd_sim.cmd_crcfail)
+    {
+      __atomic_fetch_or(&s->STA, SDMMC_FLAG_CCRCFAIL, __ATOMIC_ACQ_REL);
+      return 0u;
+    }
+
+  __atomic_fetch_or(&s->STA,
+                    (c->Response == SDMMC_RESPONSE_NO ?
+                     SDMMC_FLAG_CMDSENT : SDMMC_FLAG_CMDREND) |
+                    (g_sd_sim.set_busyd0end_on_cmd ? SDMMC_FLAG_BUSYD0END : 0u),
+                    __ATOMIC_ACQ_REL);
+
+  if ((cmd_val & SDMMC_CMD_CMDTRANS) != 0u && g_sd_sim.start_dpsm_on_cmdtrans)
+    {
+      uint32_t dsta = SDMMC_FLAG_DPSMACT | g_sd_sim.poll_end_err_flags;
+
+      if (g_sd_sim.poll_end_err_flags != 0u)
+        {
+          dsta |= SDMMC_FLAG_RXFIFOE;
+        }
+      else if (g_sd_sim.auto_complete_poll_rx)
+        {
+          uint32_t rem = g_sd_sim.rx_fifo_len - g_sd_sim.rx_fifo_pos;
+          if (rem >= 8u)
+            {
+              dsta |= SDMMC_FLAG_RXFIFOHF;
+            }
+          if (rem == 0u)
+            {
+              dsta |= SDMMC_FLAG_RXFIFOE;
+            }
+        }
+      else if (g_sd_sim.auto_complete_poll_tx &&
+               g_sd_sim.poll_end_err_flags == 0u)
+        {
+          dsta |= SDMMC_FLAG_TXFIFOHE;
+        }
+      __atomic_fetch_or(&s->STA, dsta, __ATOMIC_ACQ_REL);
+    }
+
+  return 0u;
+}
+
+static inline uint32_t SDMMC_ReadFIFO(SDMMC_TypeDef *s)
+{
+  if (g_sd_sim.rx_fifo_len > 0u)
+    {
+      uint32_t word = 0u;
+      uint32_t rem;
+
+      if (g_sd_sim.rx_fifo_pos < g_sd_sim.rx_fifo_len)
+        {
+          word = g_sd_sim.rx_fifo_words[g_sd_sim.rx_fifo_pos++];
+        }
+      rem = g_sd_sim.rx_fifo_len - g_sd_sim.rx_fifo_pos;
+      if (rem < 8u)
+        {
+          __atomic_fetch_and(&s->STA, ~SDMMC_FLAG_RXFIFOHF, __ATOMIC_ACQ_REL);
+        }
+      if (rem == 0u)
+        {
+          if (g_sd_sim.auto_complete_poll_rx)
+            {
+              /* Real STM32H7 SDMMC v2: FIFO fully drained -> DATAEND and Idle
+               * (DPSMACT == 0, RXFIFOE == 0).
+               */
+              __atomic_fetch_and(&s->STA,
+                                 ~(SDMMC_FLAG_DPSMACT | SDMMC_FLAG_RXFIFOHF |
+                                   SDMMC_FLAG_RXFIFOE),
+                                 __ATOMIC_ACQ_REL);
+              __atomic_fetch_or(&s->STA, SDMMC_FLAG_DATAEND, __ATOMIC_ACQ_REL);
+            }
+          else
+            {
+              __atomic_fetch_or(&s->STA, SDMMC_FLAG_RXFIFOE, __ATOMIC_ACQ_REL);
+            }
+        }
+      return word;
+    }
+
+  return s->FIFO;
+}
+
+static inline uint32_t SDMMC_WriteFIFO(SDMMC_TypeDef *s, uint32_t *w)
+{
+  s->FIFO = *w;
+  if (g_sd_sim.auto_complete_poll_tx && g_sd_sim.tx_fifo_len < 256u)
+    {
+      g_sd_sim.tx_fifo_words[g_sd_sim.tx_fifo_len++] = *w;
+      if (g_sd_sim.tx_fifo_len * 4u >= s->DLEN)
+        {
+          __atomic_fetch_and(&s->STA,
+                             ~(SDMMC_FLAG_DPSMACT | SDMMC_FLAG_TXFIFOHE),
+                             __ATOMIC_ACQ_REL);
+          __atomic_fetch_or(&s->STA, SDMMC_FLAG_DATAEND, __ATOMIC_ACQ_REL);
+        }
+    }
+  return 0u;
+}
+
+static inline uint32_t SDMMC_GetResponse(const SDMMC_TypeDef *s, uint32_t r)
+{
+  switch (r)
+    {
+      case SDMMC_RESP1: return s->RESP1;
+      case SDMMC_RESP2: return s->RESP2;
+      case SDMMC_RESP3: return s->RESP3;
+      default:          return s->RESP4;
+    }
+}
+
+static inline uint8_t SDMMC_GetCommandResponse(const SDMMC_TypeDef *s)
+{
+  return (uint8_t)s->RESPCMD;
+}
+
+#define CONFIG_SCHED_LPWORK 1
+#include <nuttx/wqueue.h>
+
+static bool w2_sd_pin_spec_valid(stm32h7_pin_spec spec)
+{
+  return (spec & STM32H7_PIN_SPEC_RESERVED_MASK) == 0u &&
+         stm32h7_pin_port(spec) < STM32H7_GPIO_PORT_COUNT &&
+         stm32h7_pin_mode(spec) <= STM32H7_PIN_MODE_ANALOG;
+}
+
+static GPIO_TypeDef *w2_sd_gpio_port_by_index(uint32_t port_index)
+{
+  return port_index < STM32H7_GPIO_PORT_COUNT ? &g_sd_dummy_gpio : NULL;
+}
+
+static os_result w2_sd_gpio_read_pin(uint32_t port_index,
+                                     uint32_t line,
+                                     bool *out_high)
+{
+  if (out_high == NULL)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  /* CD mock pin is port 3 line 7; WP mock pin is port 3 line 8 */
+  *out_high = (port_index == 3u && line == 8u) ?
+              g_sd_sim.wp_pin_high : g_sd_sim.cd_pin_high;
+  return OS_RESULT_OK;
+}
+
+static os_result w2_sd_exti_attach(uint32_t port_index,
+                                   uint32_t line,
+                                   stm32h7_exti_edge edge,
+                                   uint8_t irq_priority,
+                                   stm32h7_exti_listener *listener)
+{
+  (void)port_index;
+  (void)line;
+  (void)edge;
+  (void)irq_priority;
+  g_sd_sim.exti_attach_calls++;
+  g_sd_sim.attached_exti = listener;
+  return OS_RESULT_OK;
+}
+
+static void w2_sd_exti_detach(uint32_t port_index, uint32_t line)
+{
+  (void)port_index;
+  (void)line;
+  g_sd_sim.exti_detach_calls++;
+  g_sd_sim.attached_exti = NULL;
+}
+
+static void w2_sd_irq_detach(IRQn_Type irqn)
+{
+  (void)irqn;
+  g_sd_sim.irq_detach_calls++;
+}
+
+static void w2_sd_notify_cd(os_sdmmc_slot *slot, bool inserted)
+{
+  (void)slot;
+  g_sd_sim.cd_notify_calls++;
+  g_sd_sim.cd_notify_last_inserted = inserted;
+}
+
+static int w2_sd_work_queue(int qid, struct work_s *work, worker_t worker,
+                            void *arg, clock_t delay)
+{
+  (void)delay;
+  if (work != NULL)
+    {
+      work->qid    = qid;
+      work->worker = worker;
+      work->arg    = arg;
+      work->queued = true;
+    }
+  g_sd_sim.work_queue_calls++;
+  return 0;
+}
+
+static int w2_sd_work_cancel_sync(int qid, struct work_s *work)
+{
+  (void)qid;
+  if (work != NULL)
+    {
+      work->queued = false;
+    }
+  g_sd_sim.work_cancel_calls++;
+  return 0;
+}
+
+#undef READ_REG
 #undef WRITE_REG
 #undef SET_BIT
-#define WRITE_REG(REG, VAL) \
-  do \
-    { \
-      uint32_t _w2v = (uint32_t)(VAL); \
-      (REG) = _w2v; \
-      if (&(REG) == &g_mock_sdmmc1.DCTRL && _w2v == 0u) \
-        { w2_sd_trace_push(SD_EVT_DCTRL_ZERO); } \
-      else if (&(REG) == &g_mock_sdmmc1.IDMACTRL && _w2v == SDMMC_DISABLE_IDMA) \
-        { w2_sd_trace_push(SD_EVT_IDMA_OFF); } \
-    } \
-  while (0)
+#define READ_REG(REG)       w2_sd_read_reg(&(REG))
+#define WRITE_REG(REG, VAL) w2_sd_write_reg(&(REG), (uint32_t)(VAL))
+#define SET_BIT(REG, BIT)   w2_sd_write_reg(&(REG), (uint32_t)((REG) | (uint32_t)(BIT)))
 
-#define SET_BIT(REG, BIT) \
-  do \
-    { \
-      uint32_t _w2b = (uint32_t)(BIT); \
-      if (&(REG) == &g_mock_sdmmc1.DCTRL && _w2b == SDMMC_DCTRL_FIFORST) \
-        { \
-          w2_sd_trace_push(SD_EVT_FIFORST_SET); \
-          /* Hardware self-clears FIFORST after sync */ \
-          (REG) &= ~_w2b; \
-        } \
-      else \
-        { \
-          (REG) |= _w2b; \
-        } \
-    } \
-  while (0)
+#define stm32h7_pin_spec_valid         w2_sd_pin_spec_valid
+#define stm32h7_gpio_port_by_index     w2_sd_gpio_port_by_index
+#define stm32h7_gpio_read_claimed_pin  w2_sd_gpio_read_pin
+#define stm32h7_gpio_exti_attach       w2_sd_exti_attach
+#define stm32h7_gpio_exti_detach       w2_sd_exti_detach
+#define stm32h7_irq_detach             w2_sd_irq_detach
+#define os_sdmmc_hc_notify_card_detect w2_sd_notify_cd
+#define work_queue                     w2_sd_work_queue
+#define work_cancel_sync               w2_sd_work_cancel_sync
 
 OS_DRIVER_DECLARE(w2_sdmmc_driver, struct stm32h7_sdmmc_driver_config);
 #define stm32h7_sdmmc_driver w2_sdmmc_driver
@@ -1505,10 +2173,94 @@ OS_DRIVER_DECLARE(w2_sdmmc_driver, struct stm32h7_sdmmc_driver_config);
 #include <stm32h7_sdmmc.c>
 #undef validate_hw_config
 #undef stm32h7_sdmmc_driver
+#undef work_cancel_sync
+#undef work_queue
+#undef os_sdmmc_hc_notify_card_detect
+#undef stm32h7_irq_detach
+#undef stm32h7_gpio_exti_detach
+#undef stm32h7_gpio_exti_attach
+#undef stm32h7_gpio_read_claimed_pin
+#undef stm32h7_gpio_port_by_index
+#undef stm32h7_pin_spec_valid
+#undef CONFIG_SCHED_LPWORK
+#undef READ_REG
+#undef WRITE_REG
+#undef SET_BIT
+
+typedef struct w2_sd_busy_helper_ctx
+{
+  stm32h7_sdmmc_port *port;
+  bool                fire_irq;
+  bool                isr_handled_busyd0end;
+  uint32_t            delay_ms;
+} w2_sd_busy_helper_ctx;
+
+static void w2_sd_busy_helper_thread(void *arg)
+{
+  w2_sd_busy_helper_ctx *ctx = (w2_sd_busy_helper_ctx *)arg;
+  uint32_t spins = 0u;
+
+  while ((__atomic_load_n(&g_mock_sdmmc1.MASK, __ATOMIC_ACQUIRE) &
+          SDMMC_IT_BUSYD0END) == 0u && spins < 200u)
+    {
+      h7_sleep_ms(1u);
+      spins++;
+    }
+  if (ctx->delay_ms > 0u)
+    {
+      h7_sleep_ms(ctx->delay_ms);
+    }
+  if (ctx->fire_irq)
+    {
+      /* Serialize strictly AFTER sdmmc_wait_busy_irq() unlocks port->lock
+       * past its pre-sleep sdmmc_d0_is_ready() check, then verify pre-ISR
+       * MASK/ICR state before injecting BUSYD0END into the ISR.
+       */
+      irqstate_t flags = spin_lock_irqsave(&ctx->port->lock);
+      bool armed_waiting = (ctx->port->busy_state == SDMMC_BUSY_WAITING);
+      spin_unlock_irqrestore(&ctx->port->lock, flags);
+
+      bool pre_ok = armed_waiting &&
+          ((__atomic_load_n(&g_mock_sdmmc1.MASK, __ATOMIC_ACQUIRE) &
+            SDMMC_IT_BUSYD0END) != 0u) &&
+          ((__atomic_load_n(&g_mock_sdmmc1.ICR, __ATOMIC_ACQUIRE) &
+            SDMMC_FLAG_BUSYD0END) == 0u);
+      __atomic_store_n(&g_sd_sim.isr_inject_sta, SDMMC_FLAG_BUSYD0END,
+                       __ATOMIC_RELEASE);
+      g_sd_in_isr = true;
+      stm32h7_sdmmc_irq_handler(&ctx->port->irq_listener);
+      g_sd_in_isr = false;
+      ctx->isr_handled_busyd0end = pre_ok &&
+          ((__atomic_load_n(&g_mock_sdmmc1.ICR, __ATOMIC_ACQUIRE) &
+            SDMMC_FLAG_BUSYD0END) != 0u) &&
+          ((__atomic_load_n(&g_mock_sdmmc1.MASK, __ATOMIC_ACQUIRE) &
+            SDMMC_IT_BUSYD0END) == 0u);
+    }
+  else
+    {
+      /* Non-R1b busy drop (CMD24 / sync): D0 goes ready WITHOUT BUSYD0END */
+      __atomic_store_n(&g_mock_sdmmc1.STA, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 static void test_sdmmc_regressions(void)
 {
   static _Alignas(64) stm32h7_sdmmc_priv_storage sd_priv;
+  static uint8_t s_rx_buf[512];
+  static uint8_t s_tx_buf[512];
+  static const stm32h7_pin_spec k_sd_pins[6] =
+  {
+    STM32H7_PIN_SPEC(2u, 12u, STM32H7_PIN_MODE_AF_PP, 0u, 3u, 12u, false, false),
+    STM32H7_PIN_SPEC(3u,  2u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
+    STM32H7_PIN_SPEC(2u,  8u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
+    STM32H7_PIN_SPEC(2u,  9u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
+    STM32H7_PIN_SPEC(2u, 10u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
+    STM32H7_PIN_SPEC(2u, 11u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false)
+  };
+  struct stm32h7_rcc_config rcc_cfg;
+  struct stm32h7_gpio_config pin_cfg;
+  struct stm32h7_irq_config irq_cfg;
+  os_resource res_list[3];
   struct stm32h7_sdmmc_driver_config hw_cfg;
   os_block_family_config_t fam_cfg;
   os_device_desc dev;
@@ -1518,77 +2270,1004 @@ static void test_sdmmc_regressions(void)
   os_result rc;
 
   w2_reset_common();
+  w2_sd_sim_reset();
+  g_w2_on_rcc_reset = w2_sd_on_rcc_reset;
   memset(&g_mock_sdmmc1, 0, sizeof(g_mock_sdmmc1));
   memset(&sd_priv, 0, sizeof(sd_priv));
   memset(&hw_cfg, 0, sizeof(hw_cfg));
   memset(&fam_cfg, 0, sizeof(fam_cfg));
   memset(&dev, 0, sizeof(dev));
 
+  rcc_cfg.bus_group      = STM32H7_LL_BUS_AHB3_GRP1;
+  rcc_cfg.ll_bus_periph  = W2_SDMMC1_RCC_PERIPH;
+  rcc_cfg.hal_periph_clk = RCC_PERIPHCLK_SDMMC;
+
+  pin_cfg.pins      = k_sd_pins;
+  pin_cfg.pin_count = 6u;
+
+  irq_cfg.irqn     = SDMMC1_IRQn;
+  irq_cfg.priority = 10u;
+
+  res_list[0].kind        = OS_RESOURCE_CLOCK;
+  res_list[0].provider    = NULL;
+  res_list[0].config      = (const uint8_t *)&rcc_cfg;
+  res_list[0].config_size = (uint32_t)sizeof(rcc_cfg);
+
+  res_list[1].kind        = OS_RESOURCE_PIN;
+  res_list[1].provider    = NULL;
+  res_list[1].config      = (const uint8_t *)&pin_cfg;
+  res_list[1].config_size = (uint32_t)sizeof(pin_cfg);
+
+  res_list[2].kind        = OS_RESOURCE_IRQ;
+  res_list[2].provider    = NULL;
+  res_list[2].config      = (const uint8_t *)&irq_cfg;
+  res_list[2].config_size = (uint32_t)sizeof(irq_cfg);
+
   hw_cfg.instance        = SDMMC1;
   hw_cfg.instance_number = 1u;
   hw_cfg.idma_master_id  = STM32H7_SDMMC1_IDMA_MASTER_ID;
   hw_cfg.bus_width       = (uint8_t)OS_SDMMC_BUS_WIDTH_4B;
+  hw_cfg.media_policy    = (uint8_t)OS_SDMMC_MEDIA_SD_ONLY;
   hw_cfg.irq_priority    = 10u;
+  hw_cfg.removable       = true;
+  hw_cfg.cd_active_low   = true;
+  hw_cfg.wp_active_low   = false;
+  hw_cfg.cd_pin          = STM32H7_PIN_SPEC(3u, 7u, STM32H7_PIN_MODE_INPUT,
+                                            1u, 0u, 0u, false, false);
+  hw_cfg.wp_pin          = STM32H7_PIN_SPEC(3u, 8u, STM32H7_PIN_MODE_INPUT,
+                                            1u, 0u, 0u, false, false);
 
+  fam_cfg.max_hz           = UINT32_C(50000000);
+  fam_cfg.dma.tx_mode      = OS_TRANSPORT_DMA;
+  fam_cfg.dma.rx_mode      = OS_TRANSPORT_DMA;
+  fam_cfg.dma.tx_master_id = STM32H7_SDMMC1_IDMA_MASTER_ID;
+  fam_cfg.dma.rx_master_id = STM32H7_SDMMC1_IDMA_MASTER_ID;
+
+  dev.name           = "sdmmc1";
+  dev.family         = OS_FAMILY_BLOCK;
+  dev.driver         = &w2_sdmmc_driver;
+  dev.resources      = res_list;
+  dev.resource_count = 3u;
+  dev.hw_config      = (uint8_t *)&hw_cfg;
+  dev.family_config  = (uint8_t *)&fam_cfg;
+  dev.drv_priv       = (uintptr_t)&sd_priv;
+
+  /* F-4 / F-9: validate_hw_config() & probe() negative checks */
+  {
+    struct stm32h7_sdmmc_driver_config bad_cfg = hw_cfg;
+
+    bad_cfg.instance_number = 3u;
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &bad_cfg).code == OS_CONFIG_CONFLICT);
+
+    bad_cfg = hw_cfg;
+    bad_cfg.bus_width = (uint8_t)OS_SDMMC_BUS_WIDTH_8B; /* SD_ONLY forbids 8B */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &bad_cfg).code == OS_CONFIG_CONFLICT);
+
+    rcc_cfg.bus_group = 0u; /* Missing RCC bus_group rejected */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    rcc_cfg.bus_group = (stm32h7_ll_bus_group)0x103u; /* Out-of-range uint8 truncation rejected (F-4) */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    rcc_cfg.bus_group = STM32H7_LL_BUS_AHB2_GRP1; /* Wrong bus_group on SDMMC1 rejected (F2) */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    rcc_cfg.bus_group = STM32H7_LL_BUS_AHB3_GRP1;
+
+    /* F2: Forged RCC ll_bus_periph on SDMMC1 (e.g. 0xFFFFFFFF or SDMMC2 bit) rejected */
+    rcc_cfg.ll_bus_periph = UINT32_C(0xFFFFFFFF);
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    rcc_cfg.ll_bus_periph = LL_AHB2_GRP1_PERIPH_SDMMC2;
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    rcc_cfg.ll_bus_periph = LL_AHB3_GRP1_PERIPH_SDMMC1;
+
+    irq_cfg.irqn = SDMMC2_IRQn; /* Mismatched IRQn rejected */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    irq_cfg.irqn = SDMMC1_IRQn;
+
+    fam_cfg.dma.rx_master_id = STM32H7_SDMMC2_IDMA_MASTER_ID;
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    fam_cfg.dma.rx_master_id = STM32H7_SDMMC1_IDMA_MASTER_ID;
+
+    /* F-A3: Out-of-range transport mode rejected BEFORE touching hardware */
+    fam_cfg.dma.tx_mode = 99u;
+    fam_cfg.dma.rx_mode = 99u;
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    fam_cfg.dma.tx_mode = OS_TRANSPORT_DMA;
+    fam_cfg.dma.rx_mode = OS_TRANSPORT_DMA;
+  }
+
+  /* F-4 / F-8 / F-9 / F2: Real probe() clears bootloader-residual MASKR bits
+   * (e.g. CMDRENDIE | DBCKENDIE) to 0 -> idle deinit_hw() SMP sync + cleanup.
+   */
+  g_mock_sdmmc1.MASK   = (UINT32_C(1) << 6) | (UINT32_C(1) << 10);
+  g_sd_sim.cd_pin_high = false; /* Active-low CD -> card initially present */
+  g_sd_sim.wp_pin_high = false;
+  W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_OK);
+  W2_ASSERT(g_mock_sdmmc1.MASK == 0u);
   port = (stm32h7_sdmmc_port *)(uintptr_t)&sd_priv;
-  spin_lock_init(&port->lock);
-  port->dev            = &dev;
-  port->hw_cfg         = &hw_cfg;
-  port->sdmmcx         = SDMMC1;
-  port->hc.ops         = &g_stm32h7_sdmmc_ops;
-  port->transport_mode = OS_TRANSPORT_DMA;
-  sdmmc_flag_set(port, SDMMC_PF_BUS_ACQUIRED, true);
+  W2_ASSERT(port->dev == &dev);
+  W2_ASSERT(port->rcc_bus_group == (uint8_t)STM32H7_LL_BUS_AHB3_GRP1);
+  W2_ASSERT(port->rcc_bus_periph == W2_SDMMC1_RCC_PERIPH);
+  W2_ASSERT(port->cd_state == SDMMC_CD_READY);
+  W2_ASSERT(port->cd_last_present);
+  W2_ASSERT(g_sd_sim.exti_attach_calls == 1u);
 
-  /* P1-SDMMC-1 (a): IDMA RX DATAEND with RXFIFOE stuck 0 -> OS_TIMEOUT (NEVER OS_OK!) */
-  port->xfer_mode   = SDMMC_XFER_DMA_RX;
-  port->xfer_len    = 512u;
-  port->xfer_offset = 0u;
-  g_mock_sdmmc1.STA = SDMMC_FLAG_DATAEND; /* RXFIFOE == 0 */
-  g_w2_sdmmc_done_calls = 0u;
-  stm32h7_sdmmc_irq_handler(&port->irq_listener);
-  W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
-  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_TIMEOUT);
-  W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+  /* Idle-slot deinit_hw() MUST still invoke os_device_irq_synchronize_all() */
+  g_w2_irq_sync_calls = 0u;
+  g_w2_irq_dis_calls  = 0u;
+  stm32h7_sdmmc_deinit_hw(&port->hc);
+  W2_ASSERT(g_w2_irq_sync_calls >= 1u);
+  W2_ASSERT(g_w2_irq_dis_calls >= 1u);
+  W2_ASSERT(g_sd_sim.irq_detach_calls == 1u);
+  W2_ASSERT(g_sd_sim.exti_detach_calls == 1u);
+  W2_ASSERT(g_sd_sim.work_cancel_calls == 1u);
+  W2_ASSERT(port->dev == NULL);
 
-  /* P1-SDMMC-1 (b): IDMA RX DATAEND with RXFIFOE==1 & DPSMACT==0 -> OS_OK */
-  port->xfer_mode   = SDMMC_XFER_DMA_RX;
-  port->xfer_len    = 512u;
-  g_mock_sdmmc1.STA = SDMMC_FLAG_DATAEND | SDMMC_FLAG_RXFIFOE;
+  /* Re-probe real device (initializes live busy_sem — zero -EINVAL on drain) */
+  w2_sd_sim_reset();
+  g_sd_sim.cd_pin_high = false; /* card present */
+  g_sd_sim.wp_pin_high = true;  /* write protected */
+  W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_OK);
+  W2_ASSERT(stm32h7_sdmmc_acquire_bus_hw(&port->hc).code == OS_OK);
+
+  /* F-2: CD EXTI debounce & race-free cd_last_present isolation from port->flags */
+  {
+    bool present = false;
+    bool wp = false;
+    uint8_t flags_before = port->flags;
+
+    W2_ASSERT(stm32h7_sdmmc_get_slot_signals(&port->hc, &present, &wp).code == OS_OK);
+    W2_ASSERT(present && wp);
+
+    W2_ASSERT(g_sd_sim.attached_exti != NULL);
+    g_sd_sim.work_queue_calls = 0u;
+    g_sd_sim.cd_notify_calls  = 0u;
+    g_sd_sim.attached_exti->on_exti(g_sd_sim.attached_exti, 7u);
+    W2_ASSERT(g_sd_sim.work_queue_calls == 1u);
+    W2_ASSERT(port->cd_debounce_work.queued);
+
+    /* Simulate card removal (active-low -> high = absent) and run LPWORK */
+    g_sd_sim.cd_pin_high = true;
+    port->cd_debounce_work.worker(port->cd_debounce_work.arg);
+    W2_ASSERT(!port->cd_last_present);
+    W2_ASSERT(g_sd_sim.cd_notify_calls == 1u);
+    W2_ASSERT(!g_sd_sim.cd_notify_last_inserted);
+    W2_ASSERT(port->flags == flags_before); /* port->flags NEVER mutated by LPWORK */
+
+    /* Re-running debounce worker without state change emits zero duplicate */
+    port->cd_debounce_work.worker(port->cd_debounce_work.arg);
+    W2_ASSERT(g_sd_sim.cd_notify_calls == 1u);
+  }
+
+  /* F-9: power_up_clocks() & set_bus() happy paths + clkdiv overflow guard */
+  {
+    uint32_t actual_hz = 0u;
+
+    g_w2_clk_rate_hz = UINT64_C(200000000);
+    W2_ASSERT(stm32h7_sdmmc_power_up_clocks(&port->hc).code == OS_OK);
+    W2_ASSERT(g_mock_sdmmc1.POWER == 3u);
+    W2_ASSERT(port->bus_powered);
+    W2_ASSERT(port->bus_hz <= STM32H7_SDMMC_IDENT_MAX_HZ);
+    W2_ASSERT(port->saved_clkcr == g_mock_sdmmc1.CLKCR);
+
+    /* 400 kHz ident */
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.width     = OS_SDMMC_BUS_WIDTH_1B;
+    bcfg.timing    = OS_SDMMC_TIMING_IDENT;
+    bcfg.target_hz = 400000u;
+    W2_ASSERT(stm32h7_sdmmc_set_bus(&port->hc, &bcfg, &actual_hz).code == OS_OK);
+    W2_ASSERT(actual_hz == 400000u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & SDMMC_CLKCR_BUSSPEED) == 0u);
+
+    /* 240 MHz -> 24 MHz (4B): rejected under H723 200 MHz ceiling, accepted on H743 240 MHz */
+    g_w2_clk_rate_hz      = UINT64_C(240000000);
+    g_w2_max_sdmmc_ker_hz = UINT32_C(200000000);
+    bcfg.width     = OS_SDMMC_BUS_WIDTH_4B;
+    bcfg.timing    = OS_SDMMC_TIMING_DS;
+    bcfg.target_hz = 25000000u;
+    W2_ASSERT(stm32h7_sdmmc_set_bus(&port->hc, &bcfg, &actual_hz).code == OS_CONFIG_CONFLICT);
+    g_w2_max_sdmmc_ker_hz = UINT32_C(240000000);
+    W2_ASSERT(stm32h7_sdmmc_set_bus(&port->hc, &bcfg, &actual_hz).code == OS_OK);
+    W2_ASSERT(actual_hz == 24000000u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & UINT32_C(0x3FF)) == 5u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & SDMMC_CLKCR_BUSSPEED) == 0u);
+
+    /* 200 MHz -> 50 MHz (HS) */
+    g_w2_clk_rate_hz = UINT64_C(200000000);
+    bcfg.timing    = OS_SDMMC_TIMING_HS;
+    bcfg.target_hz = 50000000u;
+    W2_ASSERT(stm32h7_sdmmc_set_bus(&port->hc, &bcfg, &actual_hz).code == OS_OK);
+    W2_ASSERT(actual_hz == 50000000u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & UINT32_C(0x3FF)) == 2u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & SDMMC_CLKCR_BUSSPEED) == 0u);
+
+    /* > 50 MHz sets CLKCR.BUSSPEED */
+    bcfg.target_hz = 100000000u;
+    W2_ASSERT(stm32h7_sdmmc_set_bus(&port->hc, &bcfg, &actual_hz).code == OS_OK);
+    W2_ASSERT(actual_hz == 100000000u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & SDMMC_CLKCR_BUSSPEED) != 0u);
+    W2_ASSERT(port->saved_clkcr == g_mock_sdmmc1.CLKCR);
+
+    /* B-2: Step back down from > 50 MHz to <= 50 MHz clears CLKCR.BUSSPEED */
+    bcfg.target_hz = 25000000u;
+    W2_ASSERT(stm32h7_sdmmc_set_bus(&port->hc, &bcfg, &actual_hz).code == OS_OK);
+    W2_ASSERT(actual_hz == 25000000u);
+    W2_ASSERT((g_mock_sdmmc1.CLKCR & SDMMC_CLKCR_BUSSPEED) == 0u);
+    W2_ASSERT(port->saved_clkcr == g_mock_sdmmc1.CLKCR);
+
+    /* P2-SDMMC-2: set_bus() fails clkdiv BEFORE toggling CMD pin open-drain */
+    bcfg.target_hz      = 1000u;
+    bcfg.open_drain_cmd = true;
+    g_w2_gpio_od_calls  = 0u;
+    rc = stm32h7_sdmmc_set_bus(&port->hc, &bcfg, NULL);
+    W2_ASSERT(rc.code == OS_CONFIG_CONFLICT);
+    W2_ASSERT(g_w2_gpio_od_calls == 0u);
+
+    /* F-2 (c): set_bus() while DPSMACT==1 returns OS_BUSY before mutating CMD/CLKCR */
+    bcfg.target_hz      = 25000000u;
+    bcfg.open_drain_cmd = true;
+    g_w2_gpio_od_calls  = 0u;
+    g_mock_sdmmc1.STA   = SDMMC_FLAG_DPSMACT;
+    rc = stm32h7_sdmmc_set_bus(&port->hc, &bcfg, NULL);
+    W2_ASSERT(rc.code == OS_BUSY);
+    W2_ASSERT(g_w2_gpio_od_calls == 0u);
+    W2_ASSERT(g_sd_sim.clkcr_active_violations == 0u);
+    g_mock_sdmmc1.STA   = 0u;
+  }
+
+  /* F-9: exec_cmd() across NONE, R1, R1B (preserves BUSYD0END), R2, R3, CMD12 */
+  {
+    /* CMD0 (RESP_NONE) */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index = 0u;
+    cmd.resp_kind = OS_SDMMC_RESP_NONE;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+
+    /* CMD13 (R1) */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index       = 13u;
+    cmd.arg             = UINT32_C(0x12340000);
+    cmd.resp_kind       = OS_SDMMC_RESP_R1;
+    g_sd_sim.next_resp[0] = UINT32_C(0x00000900);
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+    W2_ASSERT(cmd.resp[0] == UINT32_C(0x00000900));
+
+    /* CMD7 (R1B): BUSYD0END asserted during response MUST NOT be cleared */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index = 7u;
+    cmd.resp_kind = OS_SDMMC_RESP_R1B;
+    g_mock_sdmmc1.STA = 0u;
+    g_sd_sim.set_busyd0end_on_cmd = true;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+    W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_BUSYD0END) != 0u);
+    g_sd_sim.set_busyd0end_on_cmd = false;
+    g_mock_sdmmc1.STA = 0u;
+
+    /* CMD2 (R2 128-bit response) */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index         = 2u;
+    cmd.resp_kind         = OS_SDMMC_RESP_R2;
+    g_sd_sim.next_resp[0] = UINT32_C(0x11111111);
+    g_sd_sim.next_resp[1] = UINT32_C(0x22222222);
+    g_sd_sim.next_resp[2] = UINT32_C(0x33333333);
+    g_sd_sim.next_resp[3] = UINT32_C(0x44444444);
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+    W2_ASSERT(cmd.resp[0] == UINT32_C(0x11111111) &&
+              cmd.resp[3] == UINT32_C(0x44444444));
+
+    /* ACMD41 (R3): ignores CCRCFAIL and RESPCMD=0x3F */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index         = 41u;
+    cmd.resp_kind         = OS_SDMMC_RESP_R3;
+    g_sd_sim.cmd_crcfail  = true;
+    g_sd_sim.next_respcmd = 0x3Fu;
+    g_sd_sim.next_resp[0] = UINT32_C(0xC0FF8000);
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+    W2_ASSERT(cmd.resp[0] == UINT32_C(0xC0FF8000));
+    g_sd_sim.cmd_crcfail  = false;
+    g_sd_sim.next_respcmd = 0xFFu;
+
+    /* CMD12 with ABORT_XFER sets CMDSTOP during send and clears it after */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index = 12u;
+    cmd.resp_kind = OS_SDMMC_RESP_R1B;
+    cmd.flags     = OS_SDMMC_CMD_FLAG_ABORT_XFER;
+    g_sd_sim.next_resp[0] = UINT32_C(0x00000B00);
+    g_sd_sim.cmd12_stop_cmds = 0u;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+    W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+    W2_ASSERT((g_sd_sim.last_cmd_reg & SDMMC_CMD_CMDSTOP) != 0u);
+    W2_ASSERT((g_mock_sdmmc1.CMD & SDMMC_CMD_CMDSTOP) == 0u);
+
+    /* CTIMEOUT -> OS_TIMEOUT */
+    g_sd_sim.cmd_timeout = true;
+    cmd.flags = 0u;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), NULL).code == OS_TIMEOUT);
+    g_sd_sim.cmd_timeout = false;
+    g_sd_sim.next_resp[0] = 0u;
+  }
+
+  /* F-3 / F-9: xfer_poll() clean RX & TX (ZERO invalid FIFORST) + active error FIFORST */
+  {
+    uint32_t i;
+
+    /* Clean 64B poll RX (F2/F-3: masks ALL stale bits incl. CMDRENDIE on IRQ/DMA slot) */
+    g_sd_sim.rx_fifo_pos            = 0u;
+    g_sd_sim.rx_fifo_len            = 16u;
+    g_sd_sim.start_dpsm_on_cmdtrans = true;
+    g_sd_sim.auto_complete_poll_rx  = true;
+    g_sd_sim.auto_complete_poll_tx  = false;
+    g_sd_sim.poll_end_err_flags     = 0u;
+    g_mock_sdmmc1.MASK              = STM32H7_SDMMC_DATA_XFER_IT |
+                                      SDMMC_FLAG_CMDREND | SDMMC_FLAG_DBCKEND;
+    for (i = 0u; i < 16u; i++)
+      {
+        g_sd_sim.rx_fifo_words[i] = UINT32_C(0xA5000000) | i;
+      }
+    memset(s_rx_buf, 0, 64u);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index = 13u;
+    cmd.resp_kind = OS_SDMMC_RESP_R1;
+    W2_ASSERT(stm32h7_sdmmc_xfer_poll(&port->hc, &cmd, NULL, s_rx_buf, 64u, 6u,
+                                      100u, OS_DEADLINE_MS(100u), NULL).code == OS_OK);
+    W2_ASSERT(g_mock_sdmmc1.MASK == 0u);
+    for (i = 0u; i < 16u; i++)
+      {
+        uint32_t w = 0u;
+        memcpy(&w, &s_rx_buf[i * 4u], 4u);
+        W2_ASSERT(w == (UINT32_C(0xA5000000) | i));
+      }
+    W2_ASSERT(g_sd_sim.invalid_fiforst_writes == 0u);
+    W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+    W2_ASSERT(g_mock_sdmmc1.CMD == 0u && g_mock_sdmmc1.DLEN == 0u &&
+              g_mock_sdmmc1.DCTRL == 0u);
+
+    /* B-2: Sub-32B 8-byte poll RX (matching real ACMD51 SCR read via tail path) */
+    g_sd_sim.rx_fifo_pos            = 0u;
+    g_sd_sim.rx_fifo_len            = 2u;
+    g_sd_sim.rx_fifo_words[0]       = UINT32_C(0x02358000);
+    g_sd_sim.rx_fifo_words[1]       = UINT32_C(0x11223344);
+    memset(s_rx_buf, 0, 8u);
+    cmd.cmd_index = 51u;
+    W2_ASSERT(stm32h7_sdmmc_xfer_poll(&port->hc, &cmd, NULL, s_rx_buf, 8u, 3u,
+                                      100u, OS_DEADLINE_MS(100u), NULL).code == OS_OK);
+    {
+      uint32_t w0 = 0u;
+      uint32_t w1 = 0u;
+      memcpy(&w0, &s_rx_buf[0], 4u);
+      memcpy(&w1, &s_rx_buf[4], 4u);
+      W2_ASSERT(w0 == UINT32_C(0x02358000) && w1 == UINT32_C(0x11223344));
+    }
+    W2_ASSERT(g_sd_sim.invalid_fiforst_writes == 0u);
+    W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+
+    /* Clean 64B poll TX */
+    g_sd_sim.rx_fifo_len           = 0u;
+    g_sd_sim.tx_fifo_len           = 0u;
+    g_sd_sim.auto_complete_poll_rx = false;
+    g_sd_sim.auto_complete_poll_tx = true;
+    for (i = 0u; i < 16u; i++)
+      {
+        uint32_t w = UINT32_C(0x5A000000) | i;
+        memcpy(&s_tx_buf[i * 4u], &w, 4u);
+      }
+    cmd.cmd_index = 24u;
+    W2_ASSERT(stm32h7_sdmmc_xfer_poll(&port->hc, &cmd, s_tx_buf, NULL, 64u, 6u,
+                                      100u, OS_DEADLINE_MS(100u), NULL).code == OS_OK);
+    W2_ASSERT(g_sd_sim.tx_fifo_len == 16u);
+    W2_ASSERT(g_sd_sim.tx_fifo_words[15] == UINT32_C(0x5A00000F));
+    W2_ASSERT(g_sd_sim.invalid_fiforst_writes == 0u);
+
+    /* Poll RX error with active DPSMACT -> abort_halt sets valid FIFORST
+     * (IDMAEN==0 && DPSMACT==1) and issues CMD12 (CMDSTOP=1)!
+     */
+    g_sd_sim.auto_complete_poll_tx = false;
+    g_sd_sim.poll_end_err_flags    = SDMMC_FLAG_DCRCFAIL;
+    g_sd_sim.valid_fiforst_writes  = 0u;
+    g_sd_sim.cmd12_stop_cmds       = 0u;
+    rc = stm32h7_sdmmc_xfer_poll(&port->hc, &cmd, NULL, s_rx_buf, 64u, 6u,
+                                 100u, OS_DEADLINE_MS(100u), NULL);
+    W2_ASSERT(rc.code == OS_IO_ERROR);
+    W2_ASSERT(g_sd_sim.valid_fiforst_writes == 1u);
+    W2_ASSERT(g_sd_sim.invalid_fiforst_writes == 0u);
+    W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+    W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+    W2_ASSERT(!port->hw_fault);
+
+    g_sd_sim.start_dpsm_on_cmdtrans = false;
+    g_sd_sim.poll_end_err_flags     = 0u;
+  }
+
+  /* F-5 / F-7 / F-9: xfer_irq() non-32B RX rejection + happy 512B RX & TX */
+  {
+    uint32_t i;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index = 17u;
+    cmd.resp_kind = OS_SDMMC_RESP_R1;
+
+    /* F-5: IRQ RX rejects non-32B-multiple byte_len (prevents RXFIFOHF stall) */
+    rc = stm32h7_sdmmc_xfer_irq(&port->hc, &cmd, NULL, s_rx_buf, 16u, 4u,
+                                100u, OS_DEADLINE_MS(100u));
+    W2_ASSERT(rc.code == OS_INVALID_ARGUMENT);
+
+    /* Happy 512B IRQ RX */
+    g_sd_sim.rx_fifo_pos            = 0u;
+    g_sd_sim.rx_fifo_len            = 128u;
+    g_sd_sim.start_dpsm_on_cmdtrans = true;
+    g_sd_sim.auto_complete_poll_rx  = true;
+    g_sd_sim.auto_complete_poll_tx  = false;
+    for (i = 0u; i < 128u; i++)
+      {
+        g_sd_sim.rx_fifo_words[i] = UINT32_C(0xC0DE0000) | i;
+      }
+    memset(s_rx_buf, 0, sizeof(s_rx_buf));
+    g_w2_sdmmc_done_calls = 0u;
+    W2_ASSERT(stm32h7_sdmmc_xfer_irq(&port->hc, &cmd, NULL, s_rx_buf, 512u, 9u,
+                                     100u, OS_DEADLINE_MS(100u)).code == OS_OK);
+    W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_STA_IDMATE) == 0u);
+    W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_RXFIFOHF) != 0u);
+    stm32h7_sdmmc_irq_handler(&port->irq_listener);
+    W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+    W2_ASSERT(g_w2_sdmmc_last_done.code == OS_OK);
+    W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+    for (i = 0u; i < 128u; i++)
+      {
+        uint32_t w = 0u;
+        memcpy(&w, &s_rx_buf[i * 4u], 4u);
+        W2_ASSERT(w == (UINT32_C(0xC0DE0000) | i));
+      }
+
+    /* Happy 512B IRQ TX */
+    g_sd_sim.rx_fifo_len           = 0u;
+    g_sd_sim.tx_fifo_len           = 0u;
+    g_sd_sim.auto_complete_poll_rx = false;
+    g_sd_sim.auto_complete_poll_tx = true;
+    for (i = 0u; i < 128u; i++)
+      {
+        uint32_t w = UINT32_C(0xBEEF0000) | i;
+        memcpy(&s_tx_buf[i * 4u], &w, 4u);
+      }
+    cmd.cmd_index = 24u;
+    g_w2_sdmmc_done_calls = 0u;
+    W2_ASSERT(stm32h7_sdmmc_xfer_irq(&port->hc, &cmd, s_tx_buf, NULL, 512u, 9u,
+                                     100u, OS_DEADLINE_MS(100u)).code == OS_OK);
+    W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_TXFIFOHE) != 0u);
+    stm32h7_sdmmc_irq_handler(&port->irq_listener);
+    W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+    W2_ASSERT(g_w2_sdmmc_last_done.code == OS_OK);
+    W2_ASSERT(g_sd_sim.tx_fifo_len == 128u);
+    W2_ASSERT(g_sd_sim.tx_fifo_words[127] == UINT32_C(0xBEEF007F));
+
+    g_sd_sim.start_dpsm_on_cmdtrans = false;
+    g_sd_sim.auto_complete_poll_tx  = false;
+  }
+
+  /* P1-SDMMC-1 (a): Full xfer_dma() RX start + clean DATAEND on STM32H7 v2
+   * (RM0468 §55.6.3 / §55.9.10: RXFIFOE == 0, DPSMACT == 0, reserved MASK[27] == 0)
+   */
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.cmd_index = 17u;
+  cmd.resp_kind = OS_SDMMC_RESP_R1;
+  W2_ASSERT(stm32h7_sdmmc_xfer_dma(&port->hc, &cmd, UINT32_C(0x24000000),
+                                   true, 512u, 9u, 100u,
+                                   OS_DEADLINE_MS(100u)).code == OS_OK);
+  W2_ASSERT(g_mock_sdmmc1.IDMABASE0 == UINT32_C(0x24000000));
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_ENABLE_IDMA_SINGLE_BUFF);
+  W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_STA_IDMATE) == 0u);
+  W2_ASSERT(g_sd_sim.reserved_mask27_writes == 0u);
+  g_mock_sdmmc1.STA     = SDMMC_FLAG_DATAEND; /* RXFIFOE == 0, DPSMACT == 0 */
   g_w2_sdmmc_done_calls = 0u;
   stm32h7_sdmmc_irq_handler(&port->irq_listener);
   W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
   W2_ASSERT(g_w2_sdmmc_last_done.code == OS_OK);
+  W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+  W2_ASSERT(!port->hw_fault);
+  W2_ASSERT(g_mock_sdmmc1.CMD == 0u && g_mock_sdmmc1.DLEN == 0u &&
+            g_mock_sdmmc1.DCTRL == 0u &&
+            g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+  W2_ASSERT((g_mock_sdmmc1.MASK & STM32H7_SDMMC_DATA_XFER_IT) == 0u);
+  W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_DATAEND) == 0u);
 
-  /* P1-SDMMC-1 (c): IDMA RX DATAEND with DPSMACT stuck 1 -> OS_TIMEOUT */
-  port->xfer_mode   = SDMMC_XFER_DMA_RX;
-  port->xfer_len    = 512u;
-  g_mock_sdmmc1.STA = SDMMC_FLAG_DATAEND | SDMMC_FLAG_RXFIFOE | SDMMC_FLAG_DPSMACT;
+  /* P1-SDMMC-1 (b): Full xfer_dma() TX start + clean DATAEND -> OS_OK */
+  cmd.cmd_index = 24u;
+  W2_ASSERT(stm32h7_sdmmc_xfer_dma(&port->hc, &cmd, UINT32_C(0x24000200),
+                                   false, 512u, 9u, 100u,
+                                   OS_DEADLINE_MS(100u)).code == OS_OK);
+  g_mock_sdmmc1.STA     = SDMMC_FLAG_DATAEND;
   g_w2_sdmmc_done_calls = 0u;
   stm32h7_sdmmc_irq_handler(&port->irq_listener);
   W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
-  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_TIMEOUT);
+  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_OK);
+  W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+  W2_ASSERT(!port->hw_fault);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
 
-  /* P2-SDMMC-1: exact FIFORST sequence DCTRL=0 -> IDMACTRL=0 -> FIFORST */
-  g_mock_sdmmc1.STA = 0u;
-  g_sd_trace_len    = 0u;
-  W2_ASSERT(stm32h7_sdmmc_abort_halt_hw_locked(SDMMC1));
-  port->hw_fault = false;
-  W2_ASSERT(g_sd_trace_len == 3u);
-  W2_ASSERT(g_sd_trace[0] == SD_EVT_DCTRL_ZERO);
-  W2_ASSERT(g_sd_trace[1] == SD_EVT_IDMA_OFF);
-  W2_ASSERT(g_sd_trace[2] == SD_EVT_FIFORST_SET);
+  /* P1-SDMMC-1 (c): Simultaneous DATAEND | <ERR> (incl. TXUNDERR) -> non-blocking
+   * ISR fail-closed + thread-context abort_halt() cleanup.
+   */
+  {
+    static const struct
+    {
+      uint32_t err_flag;
+      uint16_t exp_code;
+    } k_err_cases[] =
+    {
+      { SDMMC_FLAG_IDMATE,   OS_IO_ERROR },
+      { SDMMC_FLAG_RXOVERR,  OS_IO_ERROR },
+      { SDMMC_FLAG_TXUNDERR, OS_IO_ERROR },
+      { SDMMC_FLAG_DCRCFAIL, OS_IO_ERROR },
+      { SDMMC_FLAG_DTIMEOUT, OS_TIMEOUT  }
+    };
+    size_t i;
 
-  /* P2-SDMMC-2: set_bus() fails clkdiv BEFORE toggling CMD pin open-drain */
-  memset(&bcfg, 0, sizeof(bcfg));
-  bcfg.width          = OS_SDMMC_BUS_WIDTH_4B;
-  bcfg.target_hz      = 1000u; /* 200 MHz / (2*1023) > 1000 Hz -> clkdiv overflow */
-  bcfg.open_drain_cmd = true;
-  g_w2_gpio_od_calls  = 0u;
-  rc = stm32h7_sdmmc_set_bus(&port->hc, &bcfg, NULL);
-  W2_ASSERT(rc.code == OS_CONFIG_CONFLICT);
-  W2_ASSERT(g_w2_gpio_od_calls == 0u);
+    for (i = 0u; i < sizeof(k_err_cases) / sizeof(k_err_cases[0]); i++)
+      {
+        uint32_t sta_in = SDMMC_FLAG_DATAEND | k_err_cases[i].err_flag;
+        port->hw_fault         = false;
+        port->xfer_mode        = SDMMC_XFER_DMA_RX;
+        port->xfer_len         = 512u;
+        g_mock_sdmmc1.IDMACTRL = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+        g_mock_sdmmc1.MASK     = STM32H7_SDMMC_DATA_XFER_IT;
+        g_mock_sdmmc1.STA      = sta_in;
+        g_w2_sdmmc_done_calls  = 0u;
+        stm32h7_sdmmc_irq_handler(&port->irq_listener);
+        W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+        W2_ASSERT(g_w2_sdmmc_last_done.code == k_err_cases[i].exp_code);
+        W2_ASSERT(g_w2_sdmmc_last_done.detail == sta_in);
+        W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+        W2_ASSERT((g_mock_sdmmc1.MASK & STM32H7_SDMMC_DATA_XFER_IT) == 0u);
+        W2_ASSERT(!port->hw_fault);
 
-  /* P2-SDMMC-3: xfer_dma rejects non-word-aligned byte_len (e.g. 6 bytes) */
+        /* Thread-context abort_halt() synchronizes IRQs & disables IDMA */
+        g_w2_irq_sync_calls = 0u;
+        W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+        W2_ASSERT(g_w2_irq_sync_calls == 1u);
+        W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+        W2_ASSERT(!port->hw_fault);
+      }
+  }
+
+  /* F-1 (a): Active-DPSM DMA error -> non-spinning ISR -> abort_halt() issues
+   * CMD12 (CMDSTOP=1), does NOT write FIFORST (IDMAEN==1), clears DPSMACT,
+   * then disables IDMA with ZERO RM0468 ignored writes!
+   */
+  g_sd_sim.stuck_dpsmact         = false;
+  g_sd_sim.stuck_after_rcc_reset = false;
+  g_sd_sim.cmd12_stop_cmds       = 0u;
+  g_sd_sim.valid_fiforst_writes  = 0u;
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  g_sd_trace_len                 = 0u;
+  port->hw_fault         = false;
+  port->xfer_mode        = SDMMC_XFER_DMA_RX;
+  port->xfer_len         = 512u;
+  g_mock_sdmmc1.POWER    = 3u;
+  g_mock_sdmmc1.DLEN     = 512u;
+  g_mock_sdmmc1.DCTRL    = UINT32_C(0x92);
+  g_mock_sdmmc1.IDMACTRL = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.MASK     = STM32H7_SDMMC_DATA_XFER_IT;
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_IDMATE | SDMMC_FLAG_DPSMACT;
+  g_w2_sdmmc_done_calls  = 0u;
+  stm32h7_sdmmc_irq_handler(&port->irq_listener);
+  W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_IO_ERROR);
+  W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  /* Now thread-context abort_halt() quiesces via CMD12/CMDSTOP */
+  g_w2_irq_sync_calls = 0u;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_w2_irq_sync_calls == 1u);
+  W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+  W2_ASSERT(g_sd_sim.valid_fiforst_writes == 0u); /* IDMAEN was 1 -> no FIFORST */
+  W2_ASSERT(g_sd_sim.invalid_fiforst_writes == 0u);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+  W2_ASSERT(g_mock_sdmmc1.DLEN == 0u && g_mock_sdmmc1.DCTRL == 0u);
+  W2_ASSERT(!port->hw_fault);
+  W2_ASSERT(g_sd_trace_len >= 3u &&
+            g_sd_trace[0] == SD_EVT_CMD12_STOP &&
+            g_sd_trace[1] == SD_EVT_DCTRL_ZERO &&
+            g_sd_trace[2] == SD_EVT_IDMA_OFF);
+
+  /* F-1 (b): Stuck DPSMACT after CMD12 -> RCC peripheral reset fallback
+   * restores saved CLKCR + POWER and returns true (session stays healthy)!
+   */
+  g_sd_sim.stuck_dpsmact         = true;
+  g_sd_sim.stuck_after_rcc_reset = false;
+  g_w2_rcc_reset_calls           = 0u;
+  g_sd_sim.cmd12_stop_cmds       = 0u;
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  port->bus_powered      = true;
+  port->saved_clkcr      = UINT32_C(0x00024002);
+  g_mock_sdmmc1.CLKCR    = port->saved_clkcr;
+  g_mock_sdmmc1.POWER    = 3u;
+  g_mock_sdmmc1.IDMACTRL = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_DPSMACT;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+  W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+  W2_ASSERT(g_w2_last_rcc_group == (uint8_t)STM32H7_LL_BUS_AHB3_GRP1);
+  W2_ASSERT(g_w2_last_rcc_periph == W2_SDMMC1_RCC_PERIPH);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  W2_ASSERT(g_mock_sdmmc1.CLKCR == UINT32_C(0x00024002));
+  W2_ASSERT(g_mock_sdmmc1.POWER == 3u);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+  W2_ASSERT(!port->hw_fault);
+
+  /* F-1 (c): Unrecoverable DPSMACT even after RCC reset -> abort_halt()
+   * returns false (caller withholds DMA mapping release) & latches hw_fault!
+   */
+  g_sd_sim.stuck_dpsmact         = true;
+  g_sd_sim.stuck_after_rcc_reset = true;
+  g_w2_rcc_reset_calls           = 0u;
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  g_mock_sdmmc1.POWER    = 3u;
+  g_mock_sdmmc1.IDMACTRL = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_DPSMACT;
+  W2_ASSERT(!stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+  W2_ASSERT(port->hw_fault);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_ENABLE_IDMA_SINGLE_BUFF);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  /* Faulted session rejects exec_cmd() immediately */
+  W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                   OS_DEADLINE_MS(10u), NULL).code == OS_IO_ERROR);
+  g_sd_sim.stuck_dpsmact         = false;
+  g_sd_sim.stuck_after_rcc_reset = false;
+  g_mock_sdmmc1.STA              = 0u;
+  g_mock_sdmmc1.IDMACTRL         = 0u;
+  port->hw_fault                 = false;
+
+  /* F-1 (d) / A-1 / B-1 / F1: Unexpected DATAEND while DPSMACT==1 OR CMDACT==1
+   * in ISR fails closed non-blockingly with ZERO writes to CMD/DLEN/DCTRL/IDMACTRL!
+   */
+  port->xfer_mode        = SDMMC_XFER_DMA_RX;
+  port->xfer_len         = 512u;
+  g_mock_sdmmc1.DLEN     = 512u;
+  g_mock_sdmmc1.DCTRL    = UINT32_C(0x92);
+  g_mock_sdmmc1.IDMACTRL = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_DATAEND | SDMMC_FLAG_DPSMACT;
+  g_w2_sdmmc_done_calls  = 0u;
+  stm32h7_sdmmc_irq_handler(&port->irq_listener);
+  W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_IO_ERROR);
+  W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+
+  port->xfer_mode        = SDMMC_XFER_DMA_RX;
+  port->xfer_len         = 512u;
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_DATAEND | SDMMC_FLAG_CMDACT;
+  g_w2_sdmmc_done_calls  = 0u;
+  stm32h7_sdmmc_irq_handler(&port->irq_listener);
+  W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_IO_ERROR);
+  W2_ASSERT(port->xfer_mode == SDMMC_XFER_IDLE);
+  W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  g_mock_sdmmc1.STA      = 0u;
+  g_mock_sdmmc1.DLEN     = 0u;
+  g_mock_sdmmc1.DCTRL    = 0u;
+  g_mock_sdmmc1.IDMACTRL = 0u;
+
+  /* A-1 (b) / B-1: Late IDMATE latching during DATAEND teardown (between
+   * initial STA read and IDMACTRL=0) MUST be caught BEFORE ICR clears it.
+   */
+  port->hw_fault         = false;
+  port->xfer_mode        = SDMMC_XFER_DMA_RX;
+  port->xfer_len         = 512u;
+  g_mock_sdmmc1.DLEN     = 512u;
+  g_mock_sdmmc1.DCTRL    = UINT32_C(0x92);
+  g_mock_sdmmc1.IDMACTRL = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.MASK     = STM32H7_SDMMC_DATA_XFER_IT;
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_DATAEND;
+  g_sd_sim.inject_late_idmate_on_idma_off = true;
+  g_w2_sdmmc_done_calls  = 0u;
+  stm32h7_sdmmc_irq_handler(&port->irq_listener);
+  W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+  W2_ASSERT(g_w2_sdmmc_last_done.code == OS_IO_ERROR);
+  W2_ASSERT((g_w2_sdmmc_last_done.detail & SDMMC_FLAG_IDMATE) != 0u);
+  W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_IDMATE) == 0u);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+
+  /* A-2 / B-2: CMDACT == 1 quiesce (transient clear + wedged RCC reset fallback)
+   * and exec_cmd() pre-send CMDACT wait / timeout without violating CMD write guard.
+   */
+  g_w2_rcc_reset_calls               = 0u;
+  g_sd_sim.cmd12_stop_cmds           = 0u;
+  g_mock_sdmmc1.POWER                = 3u;
+  g_mock_sdmmc1.STA                  = SDMMC_FLAG_CMDACT;
+  g_sd_sim.cmdact_clear_after_reads  = 3u;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_w2_rcc_reset_calls == 0u);
+  W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_CMDACT) == 0u);
+  W2_ASSERT(!port->hw_fault);
+
+  /* Wedged CMDACT==1 + DPSMACT==1 skips CMD12 (zero cmd_active_violations) and
+   * falls through to RCC peripheral reset, restoring saved CLKCR + POWER.
+   */
+  g_w2_rcc_reset_calls               = 0u;
+  g_sd_sim.cmd12_stop_cmds           = 0u;
+  g_sd_sim.cmdact_clear_after_reads  = 0u;
+  port->bus_powered                  = true;
+  port->saved_clkcr                  = UINT32_C(0x00024004);
+  g_mock_sdmmc1.CLKCR                = port->saved_clkcr;
+  g_mock_sdmmc1.POWER                = 3u;
+  g_mock_sdmmc1.STA                  = SDMMC_FLAG_CMDACT | SDMMC_FLAG_DPSMACT;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 0u);
+  W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+  W2_ASSERT(g_mock_sdmmc1.CLKCR == UINT32_C(0x00024004));
+  W2_ASSERT(g_mock_sdmmc1.POWER == 3u);
+  W2_ASSERT(!port->hw_fault);
+
+  /* exec_cmd() waits for transient CMDACT==1 before SendCommand, and returns
+   * OS_TIMEOUT cleanly if CMDACT remains wedged (zero CMD writes while active).
+   */
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.cmd_index                      = 13u;
+  cmd.resp_kind                      = OS_SDMMC_RESP_R1;
+  g_mock_sdmmc1.STA                  = SDMMC_FLAG_CMDACT;
+  g_sd_sim.cmdact_clear_after_reads  = 2u;
+  W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                   OS_DEADLINE_MS(50u), NULL).code == OS_OK);
+  g_mock_sdmmc1.STA                  = SDMMC_FLAG_CMDACT;
+  g_sd_sim.cmdact_clear_after_reads  = 0u;
+  W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                   OS_DEADLINE_MS(2u), NULL).code == OS_TIMEOUT);
+  g_mock_sdmmc1.STA                  = 0u;
+
+  /* F1 / F3 (a): Mid-command timeout & cancel while CMDACT==1 stays latched
+   * after SDMMC_SendCommand MUST NOT write SDMMC_CMDR (cmd_active_violations==0).
+   */
+  {
+    volatile bool abort_now = false;
+    g_sd_sim.cmd_leave_cmdact_stuck = true;
+    g_sd_sim.abort_flag_on_cmd      = NULL;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(2u), &abort_now).code == OS_TIMEOUT);
+    W2_ASSERT(g_mock_sdmmc1.CMD == g_sd_sim.last_cmd_reg);
+    W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+    g_mock_sdmmc1.STA = 0u;
+    g_mock_sdmmc1.CMD = 0u;
+
+    /* Mid-command cancellation while CMDACT==1 stays latched */
+    abort_now                  = false;
+    g_sd_sim.abort_flag_on_cmd = &abort_now;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), &abort_now).code == OS_CANCELLED);
+    W2_ASSERT(g_mock_sdmmc1.CMD == g_sd_sim.last_cmd_reg);
+    W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+    g_sd_sim.abort_flag_on_cmd      = NULL;
+    g_sd_sim.cmd_leave_cmdact_stuck = false;
+    g_mock_sdmmc1.STA               = 0u;
+    g_mock_sdmmc1.CMD               = 0u;
+
+    /* F-A1 / F-B1: Mid-CDC cancel (CMD.CPSMEN==1, STA.CMDACT==0) MUST NOT write
+     * CMD=0 in exec_cmd; subsequent abort_halt() waits for CDC settle -> clean
+     * exit with 0 cmd_active_violations and 0 RCC resets!
+     */
+    abort_now                  = false;
+    g_w2_rcc_reset_calls       = 0u;
+    g_sd_sim.abort_flag_on_cmd = &abort_now;
+    g_sd_sim.cdc_idle_reads    = 4u;
+    g_sd_sim.cdc_active_reads  = 2u;
+    g_sd_sim.cdc_saw_active    = false;
+    port->bus_powered          = true;
+    g_mock_sdmmc1.POWER        = 3u;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(50u), &abort_now).code == OS_CANCELLED);
+    W2_ASSERT((g_mock_sdmmc1.CMD & SDMMC_CMD_CPSMEN) != 0u);
+    W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_CMDACT) == 0u);
+    W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+    g_sd_sim.abort_flag_on_cmd = NULL;
+    W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+    W2_ASSERT(g_sd_sim.cdc_saw_active && !g_sd_sim.cdc_armed);
+    W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+    W2_ASSERT(g_w2_rcc_reset_calls == 0u);
+    W2_ASSERT(g_mock_sdmmc1.CMD == 0u);
+
+    /* F-A1 / F-B1: Mid-CDC timeout with permanently stalled CMD.CPSMEN==1,
+     * STA.CMDACT==0 -> exec_cmd() skips CMD=0, abort_halt() skips fast-exit
+     * and falls through to RCC reset fallback with 0 cmd_active_violations!
+     */
+    g_w2_rcc_reset_calls           = 0u;
+    g_sd_sim.cmd_stall_cpsmen_only = true;
+    port->bus_powered              = true;
+    port->saved_clkcr              = UINT32_C(0x0002400A);
+    g_mock_sdmmc1.CLKCR            = port->saved_clkcr;
+    g_mock_sdmmc1.POWER            = 3u;
+    W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                     OS_DEADLINE_MS(2u), NULL).code == OS_TIMEOUT);
+    W2_ASSERT((g_mock_sdmmc1.CMD & SDMMC_CMD_CPSMEN) != 0u);
+    W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_CMDACT) == 0u);
+    W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+    g_sd_sim.cmd_stall_cpsmen_only = false;
+    W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+    W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+    W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+    W2_ASSERT(g_mock_sdmmc1.CLKCR == UINT32_C(0x0002400A));
+    W2_ASSERT(g_mock_sdmmc1.POWER == 3u);
+    W2_ASSERT(g_mock_sdmmc1.CMD == 0u);
+    W2_ASSERT(!port->hw_fault);
+  }
+
+  /* F1 / F3 (b): CMD12 leaving CMDACT==1 wedged inside quiesce_hw_sync()
+   * skips __SDMMC_CMDSTOP_DISABLE (zero cmd_active_violations) -> RCC reset.
+   */
+  g_w2_rcc_reset_calls              = 0u;
+  g_sd_sim.cmd12_stop_cmds          = 0u;
+  g_sd_sim.cmd12_leave_cmdact_stuck = true;
+  port->bus_powered                 = true;
+  port->saved_clkcr                 = UINT32_C(0x00024006);
+  g_mock_sdmmc1.CLKCR               = port->saved_clkcr;
+  g_mock_sdmmc1.POWER               = 3u;
+  g_mock_sdmmc1.STA                 = SDMMC_FLAG_DPSMACT;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+  W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+  W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+  W2_ASSERT(g_mock_sdmmc1.CLKCR == UINT32_C(0x00024006));
+  W2_ASSERT(g_mock_sdmmc1.POWER == 3u);
+  W2_ASSERT(!port->hw_fault);
+  g_sd_sim.cmd12_leave_cmdact_stuck = false;
+
+  /* F-1 / F-2 (a): RM0468 CMD12 CDC propagation window (STA==0 for N reads ->
+   * CMDACT==1 -> CMDACT==0, CMDREND|DABORT): MUST wait through CDC window,
+   * exit cleanly with ZERO cmd_active_violations and ZERO RCC resets!
+   */
+  g_w2_rcc_reset_calls      = 0u;
+  g_sd_sim.cmd12_stop_cmds  = 0u;
+  g_sd_sim.cdc_idle_reads   = 3u;
+  g_sd_sim.cdc_active_reads = 2u;
+  g_sd_sim.cdc_saw_active   = false;
+  port->bus_powered         = true;
+  g_mock_sdmmc1.POWER       = 3u;
+  g_mock_sdmmc1.IDMACTRL    = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.STA         = SDMMC_FLAG_DPSMACT;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+  W2_ASSERT(g_sd_sim.cdc_saw_active && !g_sd_sim.cdc_armed);
+  W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+  W2_ASSERT(g_w2_rcc_reset_calls == 0u);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+  W2_ASSERT(!port->hw_fault);
+
+  /* F-1 / F-2 (b): Stalled CMD12 (DPSMACT=0, CMDACT=0, CMDREND=0 forever) ->
+   * stop_settled==false skips CMDSTOP_DISABLE & fast-exit -> RCC reset fallback!
+   */
+  g_w2_rcc_reset_calls        = 0u;
+  g_sd_sim.cmd12_stop_cmds    = 0u;
+  g_sd_sim.cmd12_stall_silent = true;
+  port->bus_powered           = true;
+  port->saved_clkcr           = UINT32_C(0x00024008);
+  g_mock_sdmmc1.CLKCR         = port->saved_clkcr;
+  g_mock_sdmmc1.POWER         = 3u;
+  g_mock_sdmmc1.IDMACTRL      = SDMMC_ENABLE_IDMA_SINGLE_BUFF;
+  g_mock_sdmmc1.STA           = SDMMC_FLAG_DPSMACT;
+  W2_ASSERT(stm32h7_sdmmc_abort_halt(&port->hc));
+  W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 1u);
+  W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+  W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+  W2_ASSERT(g_mock_sdmmc1.CLKCR == UINT32_C(0x00024008));
+  W2_ASSERT(g_mock_sdmmc1.POWER == 3u);
+  W2_ASSERT(g_mock_sdmmc1.IDMACTRL == SDMMC_DISABLE_IDMA);
+  W2_ASSERT(!port->hw_fault);
+  g_sd_sim.cmd12_stall_silent = false;
+
+  /* F3 (c) / F4 / F-1: Powered-off (POWER==0) AND Power-Cycle (POWER==0b10)
+   * with wedged DPSMACT|CMDACT skip FIFORST & CMD12, pulse RCC reset, leave POWER==0.
+   */
+  {
+    static const uint32_t k_off_modes[2] = { 0u, UINT32_C(2) };
+    size_t m;
+    for (m = 0u; m < 2u; m++)
+      {
+        g_w2_rcc_reset_calls          = 0u;
+        g_sd_sim.cmd12_stop_cmds      = 0u;
+        g_sd_sim.valid_fiforst_writes = 0u;
+        port->bus_powered             = false;
+        g_mock_sdmmc1.POWER           = k_off_modes[m];
+        g_mock_sdmmc1.STA             = SDMMC_FLAG_DPSMACT | SDMMC_FLAG_CMDACT;
+        W2_ASSERT(stm32h7_sdmmc_abort_halt_internal(port, false));
+        W2_ASSERT(g_sd_sim.cmd12_stop_cmds == 0u);
+        W2_ASSERT(g_sd_sim.valid_fiforst_writes == 0u);
+        W2_ASSERT(g_w2_rcc_reset_calls == 1u);
+        W2_ASSERT(g_mock_sdmmc1.POWER == 0u);
+        W2_ASSERT(!port->hw_fault);
+      }
+  }
+
+  /* F4: Simultaneous OS_SDMMC_CMD_FLAG_DATA_XFER | ABORT_XFER rejected */
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.cmd_index = 12u;
+  cmd.resp_kind = OS_SDMMC_RESP_R1B;
+  cmd.flags     = OS_SDMMC_CMD_FLAG_DATA_XFER | OS_SDMMC_CMD_FLAG_ABORT_XFER;
+  W2_ASSERT(stm32h7_sdmmc_exec_cmd(&port->hc, &cmd,
+                                   OS_DEADLINE_MS(10u), NULL).code == OS_INVALID_ARGUMENT);
+
+  /* P1-SDMMC-1 (e): IRQ RX short transfer at Idle DATAEND (DPSMACT == 0,
+   * RXFIFOE == 0) must NOT read idle FIFO garbage or mask short xfer_offset.
+   */
+  {
+    uint8_t rx_buf[32];
+    memset(rx_buf, 0xCC, sizeof(rx_buf));
+    port->hw_fault        = false;
+    port->xfer_mode       = SDMMC_XFER_IRQ_RX;
+    port->rx_buf          = rx_buf;
+    port->xfer_len        = sizeof(rx_buf);
+    port->xfer_offset     = 0u;
+    g_sd_sim.rx_fifo_len  = 0u;
+    g_mock_sdmmc1.FIFO    = UINT32_C(0x11223344);
+    g_mock_sdmmc1.STA     = SDMMC_FLAG_DATAEND;
+    g_w2_sdmmc_done_calls = 0u;
+    stm32h7_sdmmc_irq_handler(&port->irq_listener);
+    W2_ASSERT(g_w2_sdmmc_done_calls == 1u);
+    W2_ASSERT(g_w2_sdmmc_last_done.code == OS_IO_ERROR);
+    W2_ASSERT(!port->hw_fault);
+    W2_ASSERT(rx_buf[0] == 0xCCu && rx_buf[31] == 0xCCu);
+  }
+
+  /* F-10 / F2 / F3 (d): Idle ISR quenches stray/bootloader MASKR bits
+   * (CMDRENDIE | DBCKENDIE | DATAENDIE) while preserving BUSYD0END when
+   * busy_state == SDMMC_BUSY_WAITING.
+   */
+  port->xfer_mode        = SDMMC_XFER_IDLE;
+  port->busy_state       = SDMMC_BUSY_WAITING;
+  g_mock_sdmmc1.MASK     = SDMMC_IT_BUSYD0END | (UINT32_C(1) << 6) | (UINT32_C(1) << 10);
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_BUSYD0 | SDMMC_FLAG_CMDREND;
+  g_w2_sdmmc_done_calls  = 0u;
+  stm32h7_sdmmc_irq_handler(&port->irq_listener);
+  W2_ASSERT(g_w2_sdmmc_done_calls == 0u);
+  W2_ASSERT(g_mock_sdmmc1.MASK == SDMMC_IT_BUSYD0END);
+  W2_ASSERT((g_mock_sdmmc1.STA & SDMMC_FLAG_CMDREND) == 0u);
+  W2_ASSERT(port->busy_state == SDMMC_BUSY_WAITING);
+
+  port->busy_state       = SDMMC_BUSY_IDLE;
+  g_mock_sdmmc1.MASK     = SDMMC_IT_DATAEND | SDMMC_IT_RXFIFOHF | (UINT32_C(1) << 6);
+  g_mock_sdmmc1.STA      = SDMMC_FLAG_DATAEND | SDMMC_FLAG_CMDREND;
+  g_w2_sdmmc_done_calls  = 0u;
+  stm32h7_sdmmc_irq_handler(&port->irq_listener);
+  W2_ASSERT(g_w2_sdmmc_done_calls == 0u);
+  W2_ASSERT(g_mock_sdmmc1.MASK == 0u);
+  W2_ASSERT((g_mock_sdmmc1.STA & (SDMMC_FLAG_DATAEND | SDMMC_FLAG_CMDREND)) == 0u);
+
+  /* P1-SDMMC-1 (f): Tail FIFO helpers require DPSMACT == 1 when checking
+   * inverted RXFIFOE / TXFIFOF flags (0 at Idle per RM0468 §55.9.10).
+   */
+  {
+    uint8_t rx_buf[8] = { 0u };
+    uint8_t tx_buf[8] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u };
+    uint32_t off = 0u;
+
+    g_sd_sim.rx_fifo_len           = 0u;
+    g_sd_sim.auto_complete_poll_tx = false;
+    g_mock_sdmmc1.FIFO = UINT32_C(0xAABBCCDD);
+    g_mock_sdmmc1.STA  = 0u; /* Idle: DPSMACT == 0 */
+    W2_ASSERT(!sdmmc_fifo_read_tail(SDMMC1, rx_buf, sizeof(rx_buf), &off));
+    W2_ASSERT(off == 0u);
+    W2_ASSERT(!sdmmc_fifo_write_tail(SDMMC1, tx_buf, sizeof(tx_buf), &off, false));
+    W2_ASSERT(off == 0u);
+    W2_ASSERT(g_mock_sdmmc1.FIFO == UINT32_C(0xAABBCCDD));
+
+    g_mock_sdmmc1.STA = SDMMC_FLAG_DPSMACT;
+    W2_ASSERT(sdmmc_fifo_read_tail(SDMMC1, rx_buf, sizeof(rx_buf), &off));
+    W2_ASSERT(off == sizeof(rx_buf));
+    W2_ASSERT(rx_buf[0] == 0xDDu && rx_buf[3] == 0xAAu);
+
+    off = 0u;
+    W2_ASSERT(sdmmc_fifo_write_tail(SDMMC1, tx_buf, sizeof(tx_buf), &off, false));
+    W2_ASSERT(off == sizeof(tx_buf));
+    W2_ASSERT(g_mock_sdmmc1.FIFO == UINT32_C(0x88776655));
+    g_mock_sdmmc1.STA = 0u;
+  }
+
+  /* P2-SDMMC-3 & Gate B: xfer_dma rejects unaligned byte_len & abort_requested */
   memset(&cmd, 0, sizeof(cmd));
   cmd.cmd_index = 17u;
   cmd.resp_kind = OS_SDMMC_RESP_R1;
@@ -1596,20 +3275,68 @@ static void test_sdmmc_regressions(void)
                               true, 6u, 1u, 100u, OS_DEADLINE_MS(100u));
   W2_ASSERT(rc.code == OS_INVALID_ARGUMENT);
 
-  /* Gate B: SDMMC abort_requested -> OS_CANCELLED */
   __atomic_store_n(&port->slot.abort_requested, true, __ATOMIC_RELEASE);
   rc = stm32h7_sdmmc_xfer_dma(&port->hc, &cmd, UINT32_C(0x24000000),
                               true, 512u, 9u, 100u, OS_DEADLINE_MS(100u));
   W2_ASSERT(rc.code == OS_CANCELLED);
   __atomic_store_n(&port->slot.abort_requested, false, __ATOMIC_RELEASE);
 
-  /* Gate B: SDMMC_PF_CLK_HELD fails closed on stuck DPSMACT, then recovers */
-  sdmmc_flag_set(port, SDMMC_PF_BUS_ACQUIRED, false);
-  sdmmc_flag_set(port, SDMMC_PF_CLK_HELD, false);
-  port->hw_fault    = false;
-  g_w2_clk_en_calls = 0u;
-  g_w2_clk_dis_calls = 0u;
-  g_mock_sdmmc1.STA = SDMMC_FLAG_DPSMACT;
+  /* F-6: wait_busy() instant R1b BUSYD0END wakeup + non-R1b 2 ms slice backstop */
+  {
+    h7_thread th;
+    w2_sd_busy_helper_ctx ctx;
+
+    /* (1) Instant R1b BUSYD0END IRQ wakeup (F-B2 / F3: prove ISR cleared BUSYD0END) */
+    ctx.port                  = port;
+    ctx.fire_irq              = true;
+    ctx.isr_handled_busyd0end = false;
+    ctx.delay_ms              = 0u;
+    __atomic_store_n(&g_sd_sim.isr_cleared_busyd0end, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mock_sdmmc1.ICR, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mock_sdmmc1.STA, SDMMC_FLAG_BUSYD0, __ATOMIC_RELEASE);
+    W2_ASSERT(h7_thread_start(&th, w2_sd_busy_helper_thread, &ctx));
+    rc = stm32h7_sdmmc_wait_busy(&port->hc, OS_DEADLINE_MS(500u), NULL);
+    h7_thread_join(&th);
+    W2_ASSERT(rc.code == OS_OK);
+    W2_ASSERT(ctx.isr_handled_busyd0end);
+    W2_ASSERT(__atomic_load_n(&g_sd_sim.isr_cleared_busyd0end, __ATOMIC_ACQUIRE) == 1u);
+    W2_ASSERT((g_mock_sdmmc1.ICR & SDMMC_FLAG_BUSYD0END) != 0u);
+    W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_BUSYD0END) == 0u);
+
+    /* (2) Non-R1b BUSYD0 drop (CMD24 / sync) with OS_DEADLINE_INFINITE:
+     * MUST NOT hang — wakes on 2 ms slice backstop (0 ISR clears) and returns OS_OK!
+     */
+    ctx.port                  = port;
+    ctx.fire_irq              = false;
+    ctx.isr_handled_busyd0end = false;
+    ctx.delay_ms              = 5u;
+    __atomic_store_n(&g_sd_sim.isr_cleared_busyd0end, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mock_sdmmc1.STA, SDMMC_FLAG_BUSYD0, __ATOMIC_RELEASE);
+    W2_ASSERT(h7_thread_start(&th, w2_sd_busy_helper_thread, &ctx));
+    rc = stm32h7_sdmmc_wait_busy(&port->hc, OS_DEADLINE_INFINITE, NULL);
+    h7_thread_join(&th);
+    W2_ASSERT(rc.code == OS_OK);
+    W2_ASSERT(__atomic_load_n(&g_sd_sim.isr_cleared_busyd0end, __ATOMIC_ACQUIRE) == 0u);
+    W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_BUSYD0END) == 0u);
+
+    /* (3) Persistent BUSYD0 expires cleanly on finite outer deadline */
+    __atomic_store_n(&g_mock_sdmmc1.STA, SDMMC_FLAG_BUSYD0, __ATOMIC_RELEASE);
+    rc = stm32h7_sdmmc_wait_busy(&port->hc, OS_DEADLINE_MS(12u), NULL);
+    W2_ASSERT(rc.code == OS_TIMEOUT);
+    W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_BUSYD0END) == 0u);
+    __atomic_store_n(&g_mock_sdmmc1.STA, 0u, __ATOMIC_RELEASE);
+  }
+
+  /* Gate B: SDMMC_PF_CLK_HELD fails closed on unrecoverable stuck DPSMACT,
+   * then recovers cleanly once cleared (with SMP irq_synchronize_all).
+   */
+  stm32h7_sdmmc_release_bus_hw(&port->hc);
+  port->hw_fault                 = false;
+  g_w2_clk_en_calls              = 0u;
+  g_w2_clk_dis_calls             = 0u;
+  g_sd_sim.stuck_dpsmact         = true;
+  g_sd_sim.stuck_after_rcc_reset = true;
+  g_mock_sdmmc1.STA              = SDMMC_FLAG_DPSMACT;
   rc = stm32h7_sdmmc_acquire_bus_hw(&port->hc);
   W2_ASSERT(rc.code == OS_IO_ERROR);
   W2_ASSERT(port->hw_fault);
@@ -1617,18 +3344,20 @@ static void test_sdmmc_regressions(void)
   W2_ASSERT(sdmmc_flag_get(port, SDMMC_PF_CLK_HELD));
   W2_ASSERT(g_w2_clk_en_calls == 1u && g_w2_clk_dis_calls == 0u);
 
-  /* release_bus_hw while still stuck keeps CLK_HELD & clock enabled */
   stm32h7_sdmmc_release_bus_hw(&port->hc);
   W2_ASSERT(port->hw_fault);
   W2_ASSERT(sdmmc_flag_get(port, SDMMC_PF_CLK_HELD));
   W2_ASSERT(g_w2_clk_dis_calls == 0u);
 
-  /* Once DPSMACT clears, release_bus_hw clears hw_fault & releases clock */
-  g_mock_sdmmc1.STA = 0u;
+  g_sd_sim.stuck_dpsmact         = false;
+  g_sd_sim.stuck_after_rcc_reset = false;
+  g_mock_sdmmc1.STA              = 0u;
+  g_w2_irq_sync_calls            = 0u;
   stm32h7_sdmmc_release_bus_hw(&port->hc);
   W2_ASSERT(!port->hw_fault);
   W2_ASSERT(!sdmmc_flag_get(port, SDMMC_PF_CLK_HELD));
   W2_ASSERT(g_w2_clk_dis_calls == 1u);
+  W2_ASSERT(g_w2_irq_sync_calls >= 1u);
 
   /* H-C6: Variant-aware SDMMC max kernel clock (200 MHz H723 vs 240 MHz H743) */
   g_w2_clk_rate_hz      = UINT64_C(240000000);
@@ -1640,32 +3369,34 @@ static void test_sdmmc_regressions(void)
   g_w2_max_sdmmc_ker_hz = UINT32_C(240000000); /* H743 accepts 240 MHz */
   W2_ASSERT(stm32h7_sdmmc_acquire_bus_hw(&port->hc).code == OS_OK);
   W2_ASSERT(sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED));
+  g_w2_irq_sync_calls = 0u;
   stm32h7_sdmmc_release_bus_hw(&port->hc);
+  W2_ASSERT(g_w2_irq_sync_calls >= 2u); /* abort_halt + release_bus_hw post-disable */
 
-  /* H-7: stm32h7_sdmmc_wait_busy() & sdmmc_wait_busy_irq() fail closed on hw_fault */
+  /* H-7: acquire_bus_hw(), wait_busy() & sdmmc_wait_busy_irq() fail closed on hw_fault */
   {
-    bool prev_fault = port->hw_fault;
     W2_ASSERT(stm32h7_sdmmc_acquire_bus_hw(&port->hc).code == OS_OK);
+    W2_ASSERT(stm32h7_sdmmc_acquire_bus_hw(&port->hc).code == OS_OK); /* Re-acquire when healthy */
     port->hw_fault     = true;
+    W2_ASSERT(stm32h7_sdmmc_acquire_bus_hw(&port->hc).code == OS_IO_ERROR); /* F-3: re-acquire fails closed */
     port->busy_state   = SDMMC_BUSY_IDLE;
     g_mock_sdmmc1.MASK = 0u;
-    g_mock_sdmmc1.STA  = 0u; /* Even when D0 appears ready */
+    g_mock_sdmmc1.STA  = 0u;
     rc = stm32h7_sdmmc_wait_busy(&port->hc, OS_DEADLINE_MS(50u), NULL);
     W2_ASSERT(rc.code == OS_IO_ERROR);
     W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_BUSYD0END) == 0u);
 
-    g_mock_sdmmc1.STA = SDMMC_FLAG_BUSYD0; /* When D0 is busy */
+    g_mock_sdmmc1.STA = SDMMC_FLAG_BUSYD0;
     rc = stm32h7_sdmmc_wait_busy(&port->hc, OS_DEADLINE_MS(50u), NULL);
     W2_ASSERT(rc.code == OS_IO_ERROR);
     W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_BUSYD0END) == 0u);
 
-    /* Direct sdmmc_wait_busy_irq() entry check under port->lock */
     rc = sdmmc_wait_busy_irq(port, OS_DEADLINE_MS(50u), NULL);
     W2_ASSERT(rc.code == OS_IO_ERROR);
     W2_ASSERT(port->busy_state == SDMMC_BUSY_IDLE);
     W2_ASSERT((g_mock_sdmmc1.MASK & SDMMC_IT_BUSYD0END) == 0u);
 
-    port->hw_fault    = prev_fault;
+    port->hw_fault    = false;
     g_mock_sdmmc1.STA = 0u;
     stm32h7_sdmmc_release_bus_hw(&port->hc);
   }
@@ -1685,6 +3416,7 @@ static void test_sdmmc_regressions(void)
     stm32h7_sdmmc_power_off(&port->hc);
     W2_ASSERT(g_mock_sdmmc1.POWER == 0u);
     W2_ASSERT(port->bus_hz == 0u);
+    W2_ASSERT(!port->bus_powered);
 
     stm32h7_sdmmc_release_bus_hw(&port->hc);
   }
@@ -1696,22 +3428,32 @@ static void test_sdmmc_regressions(void)
     uint8_t tx_buf[64];
     uint32_t off = 0u;
     memset(tx_buf, 0x5A, sizeof(tx_buf));
+    g_sd_sim.auto_complete_poll_tx = false;
     g_mock_sdmmc1.STA  = SDMMC_FLAG_TXFIFOHE;
     g_mock_sdmmc1.FIFO = UINT32_C(0xDEADBEEF);
     W2_ASSERT(!sdmmc_fifo_write_tail(SDMMC1, tx_buf, 64u, &off, true));
     W2_ASSERT(off == 0u);
     W2_ASSERT(g_mock_sdmmc1.FIFO == UINT32_C(0xDEADBEEF));
 
-    off = 32u; /* exact 32 B remaining still >= 32 -> 0 words */
+    off = 32u;
     W2_ASSERT(!sdmmc_fifo_write_tail(SDMMC1, tx_buf, 64u, &off, true));
     W2_ASSERT(off == 32u);
     W2_ASSERT(g_mock_sdmmc1.FIFO == UINT32_C(0xDEADBEEF));
 
-    off = 36u; /* 28 B < 32 B remaining with TXFIFOHE == 1 -> writes 7 words */
+    off = 36u;
     W2_ASSERT(sdmmc_fifo_write_tail(SDMMC1, tx_buf, 64u, &off, true));
     W2_ASSERT(off == 64u);
     W2_ASSERT(g_mock_sdmmc1.FIFO == UINT32_C(0x5A5A5A5A));
   }
+
+  /* Final global RM0468 invariant assertions + clean probe teardown */
+  W2_ASSERT(g_sd_sim.reserved_mask27_writes == 0u);
+  W2_ASSERT(g_sd_sim.invalid_fiforst_writes == 0u);
+  W2_ASSERT(g_sd_sim.ignored_active_writes == 0u);
+  W2_ASSERT(g_sd_sim.clkcr_active_violations == 0u);
+  W2_ASSERT(g_sd_sim.cmd_active_violations == 0u);
+  stm32h7_sdmmc_deinit_hw(&port->hc);
+  g_w2_on_rcc_reset = NULL;
 }
 
 void run_h7_storage_dma_tests(void)

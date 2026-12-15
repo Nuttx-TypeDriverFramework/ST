@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stm32h7_cmsis.h>
+#include <stm32h7xx_ll_bus.h>
 #include <stm32h7xx_ll_sdmmc.h>
 
 #include "stm32h7_res_helpers.h"
@@ -48,6 +49,8 @@
 typedef struct sdmmc_validated_hw
 {
   IRQn_Type    irqn;
+  uint32_t     rcc_bus_periph;
+  uint8_t      rcc_bus_group;
   sdmmc_pin_id cmd;
   sdmmc_pin_id cd;
   sdmmc_pin_id wp;
@@ -70,7 +73,6 @@ static void sdmmc_port_clear_fields(stm32h7_sdmmc_port *port)
 static bool extract_pin_port_line(stm32h7_pin_spec spec, sdmmc_pin_id *out)
 {
   uint8_t port_idx;
-  uint8_t line;
 
   if (!stm32h7_pin_spec_valid(spec))
     {
@@ -78,18 +80,13 @@ static bool extract_pin_port_line(stm32h7_pin_spec spec, sdmmc_pin_id *out)
     }
 
   port_idx = stm32h7_pin_port(spec);
-  line = stm32h7_pin_line(spec);
   if (stm32h7_gpio_port_by_index(port_idx) == NULL)
     {
       return false;
     }
 
-  if (out != NULL)
-    {
-      out->port = port_idx;
-      out->line = line;
-    }
-
+  out->port = port_idx;
+  out->line = stm32h7_pin_line(spec);
   return true;
 }
 
@@ -113,10 +110,12 @@ static bool sdmmc_cmd_pin_spec(const struct stm32h7_gpio_config *pin_cfg,
 
 static uint32_t read_sdmmc_kernel_hz(const os_device_desc *dev)
 {
+  uint32_t max_ker_hz = stm32h7_variant_max_sdmmc_ker_hz();
   uint64_t rate_hz = 0u;
 
-  if (os_device_clock_rate_hz(dev, 0u, &rate_hz).code != OS_OK ||
-      rate_hz > UINT32_MAX)
+  if (max_ker_hz == 0u ||
+      os_device_clock_rate_hz(dev, 0u, &rate_hz).code != OS_OK ||
+      rate_hz == 0u || rate_hz > (uint64_t)max_ker_hz)
     {
       return 0u;
     }
@@ -145,26 +144,18 @@ static os_result compute_clkdiv(uint32_t kernel_hz,
     }
   else
     {
-      uint64_t denom = 2ULL * (uint64_t)target_hz;
-      uint64_t div = ((uint64_t)kernel_hz + denom - 1ULL) / denom;
-
-      if (div == 0ULL)
-        {
-          div = 1ULL;
-        }
-      if (div > (uint64_t)STM32H7_SDMMC_MAX_CLKDIV)
+      /* Overflow-free exact ceiling ceil(kernel_hz / (2 * target_hz)) */
+      clkdiv = (target_hz > (kernel_hz - 1u) / 2u) ?
+               1u : (((kernel_hz - 1u) / (2u * target_hz)) + 1u);
+      if (clkdiv > STM32H7_SDMMC_MAX_CLKDIV)
         {
           return SDMMC_HW_RES(OS_CONFIG_CONFLICT);
         }
 
-      clkdiv = (uint32_t)div;
       actual_hz = kernel_hz / (2u * clkdiv);
     }
 
-  if (out_clkdiv != NULL)
-    {
-      *out_clkdiv = clkdiv;
-    }
+  *out_clkdiv = clkdiv;
   if (out_actual_hz != NULL)
     {
       *out_actual_hz = actual_hz;
@@ -184,41 +175,39 @@ static bool map_bus_wide(os_sdmmc_bus_width width, uint32_t *out_wide)
     }
 }
 
+static void sdmmc_power_off_hw(stm32h7_sdmmc_port *port, bool clear_saved_clkcr)
+{
+  (void)SDMMC_PowerState_OFF(port->sdmmcx);
+  port->bus_hz      = 0u;
+  port->bus_powered = false;
+  if (clear_saved_clkcr)
+    {
+      port->saved_clkcr = 0u;
+    }
+}
+
 static void stm32h7_sdmmc_power_off(os_sdmmc_hc_backend *hc)
 {
   stm32h7_sdmmc_port *port = OS_CONTAINER_OF(hc, stm32h7_sdmmc_port, hc);
-  irqstate_t flags;
-  bool faulted;
 
-  if (!sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED) || port->sdmmcx == NULL)
+  if (!sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED) || port->sdmmcx == NULL ||
+      stm32h7_sdmmc_is_hw_faulted(port))
     {
       return;
     }
 
-  flags = spin_lock_irqsave(&port->lock);
-  faulted = port->hw_fault;
-  spin_unlock_irqrestore(&port->lock, flags);
-  if (faulted)
-    {
-      return;
-    }
-
-  (void)SDMMC_PowerState_OFF(port->sdmmcx);
-  port->bus_hz = 0u;
+  sdmmc_power_off_hw(port, false);
 }
 
 static os_result stm32h7_sdmmc_acquire_bus_hw(os_sdmmc_hc_backend *hc)
 {
   stm32h7_sdmmc_port *port = OS_CONTAINER_OF(hc, stm32h7_sdmmc_port, hc);
-  uint32_t max_ker_hz = stm32h7_variant_max_sdmmc_ker_hz();
-  uint32_t kernel_hz;
-  irqstate_t flags;
-  bool halted;
   os_result res;
 
   if (sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED))
     {
-      return OS_RESULT_OK;
+      return stm32h7_sdmmc_is_hw_faulted(port) ?
+             SDMMC_HW_RES(OS_IO_ERROR) : OS_RESULT_OK;
     }
 
   if (!sdmmc_flag_get(port, SDMMC_PF_CLK_HELD))
@@ -227,15 +216,9 @@ static os_result stm32h7_sdmmc_acquire_bus_hw(os_sdmmc_hc_backend *hc)
       sdmmc_flag_set(port, SDMMC_PF_CLK_HELD, true);
     }
 
-  kernel_hz = read_sdmmc_kernel_hz(port->dev);
-  if (kernel_hz == 0u || max_ker_hz == 0u || kernel_hz > max_ker_hz)
+  if (read_sdmmc_kernel_hz(port->dev) == 0u)
     {
-      bool faulted;
-
-      flags = spin_lock_irqsave(&port->lock);
-      faulted = port->hw_fault;
-      spin_unlock_irqrestore(&port->lock, flags);
-      if (!faulted)
+      if (!stm32h7_sdmmc_is_hw_faulted(port))
         {
           os_device_clock_disable(port->dev);
           sdmmc_flag_set(port, SDMMC_PF_CLK_HELD, false);
@@ -243,19 +226,12 @@ static os_result stm32h7_sdmmc_acquire_bus_hw(os_sdmmc_hc_backend *hc)
       return SDMMC_HW_RES(OS_CONFIG_CONFLICT);
     }
 
-  flags = spin_lock_irqsave(&port->lock);
-  halted = stm32h7_sdmmc_abort_halt_hw_locked(port->sdmmcx);
-  port->hw_fault = !halted;
-  sdmmc_clear_xfer_locked(port);
-  port->busy_state = SDMMC_BUSY_IDLE;
-  if (!halted)
+  if (!stm32h7_sdmmc_abort_halt_internal(port, false))
     {
-      spin_unlock_irqrestore(&port->lock, flags);
       return SDMMC_HW_RES(OS_IO_ERROR);
     }
-  (void)SDMMC_PowerState_OFF(port->sdmmcx);
-  port->bus_hz = 0u;
-  spin_unlock_irqrestore(&port->lock, flags);
+
+  sdmmc_power_off_hw(port, true);
 
   os_typed_sem_drain(&port->busy_sem);
 
@@ -289,17 +265,17 @@ static void stm32h7_sdmmc_release_bus_hw(os_sdmmc_hc_backend *hc)
 
   /* (2) Halt hardware and power off strictly iff halted cleanly */
   halted = (port->sdmmcx == NULL) ?
-           true : stm32h7_sdmmc_abort_halt_internal(port);
+           true : stm32h7_sdmmc_abort_halt_internal(port, false);
   if (port->sdmmcx != NULL && halted)
     {
-      (void)SDMMC_PowerState_OFF(port->sdmmcx);
-      port->bus_hz = 0u;
+      sdmmc_power_off_hw(port, true);
     }
 
-  /* (3) Disable NVIC IRQ iff bus was acquired in IRQ/DMA mode */
+  /* (3) Disable NVIC IRQ & synchronize all peer CPUs (SMP contract) */
   if (was_acquired && port->transport_mode != OS_TRANSPORT_POLL)
     {
       os_device_irq_disable(port->dev);
+      (void)os_device_irq_synchronize_all(port->dev);
     }
   sdmmc_flag_set(port, SDMMC_PF_BUS_ACQUIRED, false);
 
@@ -309,54 +285,6 @@ static void stm32h7_sdmmc_release_bus_hw(os_sdmmc_hc_backend *hc)
       os_device_clock_disable(port->dev);
       sdmmc_flag_set(port, SDMMC_PF_CLK_HELD, false);
     }
-}
-
-static os_result stm32h7_sdmmc_power_up_clocks(os_sdmmc_hc_backend *hc)
-{
-  stm32h7_sdmmc_port *port = OS_CONTAINER_OF(hc, stm32h7_sdmmc_port, hc);
-  SDMMC_InitTypeDef init;
-  uint32_t kernel_hz;
-  uint32_t clkdiv = 0u;
-  uint32_t actual_hz = 0u;
-  irqstate_t flags;
-  bool faulted;
-
-  if (!sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED))
-    {
-      return SDMMC_HW_RES(OS_INVALID_CONTEXT);
-    }
-
-  flags = spin_lock_irqsave(&port->lock);
-  faulted = port->hw_fault;
-  spin_unlock_irqrestore(&port->lock, flags);
-  if (faulted)
-    {
-      return SDMMC_HW_RES(OS_IO_ERROR);
-    }
-
-  kernel_hz = read_sdmmc_kernel_hz(port->dev);
-  OS_TRY(compute_clkdiv(kernel_hz, STM32H7_SDMMC_IDENT_MAX_HZ,
-                        &clkdiv, &actual_hz));
-  if (actual_hz > STM32H7_SDMMC_IDENT_MAX_HZ)
-    {
-      return SDMMC_HW_RES(OS_CONFIG_CONFLICT);
-    }
-
-  OS_TRY(stm32h7_gpio_set_claimed_pin_open_drain(
-      port->cmd_pin.port, port->cmd_pin.line, false));
-
-  memset(&init, 0, sizeof(init));
-  init.ClockEdge           = SDMMC_CLOCK_EDGE_RISING;
-  init.ClockPowerSave      = SDMMC_CLOCK_POWER_SAVE_DISABLE;
-  init.BusWide             = SDMMC_BUS_WIDE_1B;
-  init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_ENABLE;
-  init.ClockDiv            = clkdiv;
-  (void)SDMMC_Init(port->sdmmcx, init);
-  (void)SDMMC_PowerState_ON(port->sdmmcx);
-  port->bus_hz = actual_hz;
-
-  os_typed_sleep_us(STM32H7_SDMMC_POWERUP_US);
-  return OS_RESULT_OK;
 }
 
 static os_result stm32h7_sdmmc_set_bus(os_sdmmc_hc_backend *hc,
@@ -370,18 +298,13 @@ static os_result stm32h7_sdmmc_set_bus(os_sdmmc_hc_backend *hc,
   uint32_t clkdiv = 0u;
   uint32_t actual_hz = 0u;
   uint64_t idle_until_ns;
-  irqstate_t flags;
-  bool faulted;
 
   if (!sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED) || cfg == NULL)
     {
       return SDMMC_HW_RES(OS_INVALID_ARGUMENT);
     }
 
-  flags = spin_lock_irqsave(&port->lock);
-  faulted = port->hw_fault;
-  spin_unlock_irqrestore(&port->lock, flags);
-  if (faulted)
+  if (stm32h7_sdmmc_is_hw_faulted(port))
     {
       return SDMMC_HW_RES(OS_IO_ERROR);
     }
@@ -402,8 +325,7 @@ static os_result stm32h7_sdmmc_set_bus(os_sdmmc_hc_backend *hc,
     }
 
   idle_until_ns = os_typed_now_ns() + UINT64_C(5000000);
-  while (__SDMMC_GET_FLAG(port->sdmmcx,
-                          SDMMC_FLAG_CMDACT | SDMMC_FLAG_DPSMACT))
+  while (sdmmc_sm_busy(port->sdmmcx))
     {
       if (os_typed_now_ns() >= idle_until_ns)
         {
@@ -429,12 +351,48 @@ static os_result stm32h7_sdmmc_set_bus(os_sdmmc_hc_backend *hc,
       SET_BIT(port->sdmmcx->CLKCR, SDMMC_CLKCR_BUSSPEED);
     }
 
-  port->bus_hz = actual_hz;
+  port->saved_clkcr = READ_REG(port->sdmmcx->CLKCR);
+  port->bus_hz      = actual_hz;
   if (out_actual_hz != NULL)
     {
       *out_actual_hz = actual_hz;
     }
 
+  return OS_RESULT_OK;
+}
+
+static os_result stm32h7_sdmmc_power_up_clocks(os_sdmmc_hc_backend *hc)
+{
+  static const os_sdmmc_bus_config k_ident_bus =
+  {
+    .width          = OS_SDMMC_BUS_WIDTH_1B,
+    .timing         = OS_SDMMC_TIMING_IDENT,
+    .target_hz      = STM32H7_SDMMC_IDENT_MAX_HZ,
+    .power_save     = false,
+    .open_drain_cmd = false
+  };
+  stm32h7_sdmmc_port *port = OS_CONTAINER_OF(hc, stm32h7_sdmmc_port, hc);
+
+  if (!sdmmc_flag_get(port, SDMMC_PF_BUS_ACQUIRED))
+    {
+      return SDMMC_HW_RES(OS_INVALID_CONTEXT);
+    }
+
+  OS_TRY(stm32h7_sdmmc_set_bus(hc, &k_ident_bus, NULL));
+  (void)SDMMC_PowerState_ON(port->sdmmcx);
+  port->bus_powered = true;
+  os_typed_sleep_us(STM32H7_SDMMC_POWERUP_US);
+  return OS_RESULT_OK;
+}
+
+static os_result sdmmc_read_signal(sdmmc_pin_id pin,
+                                   bool active_low,
+                                   bool *out_active)
+{
+  bool high = false;
+
+  OS_TRY(stm32h7_gpio_read_claimed_pin(pin.port, pin.line, &high));
+  *out_active = active_low ? !high : high;
   return OS_RESULT_OK;
 }
 
@@ -446,20 +404,14 @@ static os_result stm32h7_sdmmc_get_slot_signals(os_sdmmc_hc_backend *hc,
   bool present = true;
   bool wp = false;
 
-  if (port->cd_state != SDMMC_CD_NONE)
+  if (port->has_cd)
     {
-      bool high = false;
-      OS_TRY(stm32h7_gpio_read_claimed_pin(
-          port->cd_pin.port, port->cd_pin.line, &high));
-      present = sdmmc_flag_get(port, SDMMC_PF_CD_ACTIVE_LOW) ? !high : high;
+      OS_TRY(sdmmc_read_signal(port->cd_pin, port->cd_active_low, &present));
     }
 
-  if (sdmmc_flag_get(port, SDMMC_PF_HAS_WP))
+  if (port->has_wp)
     {
-      bool high = false;
-      OS_TRY(stm32h7_gpio_read_claimed_pin(
-          port->wp_pin.port, port->wp_pin.line, &high));
-      wp = port->hw_cfg->wp_active_low ? !high : high;
+      OS_TRY(sdmmc_read_signal(port->wp_pin, port->hw_cfg->wp_active_low, &wp));
     }
 
   if (out_card_present != NULL)
@@ -481,8 +433,7 @@ static void stm32h7_sdmmc_cd_debounce_worker(void *arg)
   irqstate_t flags;
   sdmmc_pin_id cd_pin;
   bool cd_active_low;
-  bool high = false;
-  bool present;
+  bool present = false;
 
   if (port == NULL)
     {
@@ -496,27 +447,34 @@ static void stm32h7_sdmmc_cd_debounce_worker(void *arg)
       return;
     }
   cd_pin        = port->cd_pin;
-  cd_active_low = sdmmc_flag_get(port, SDMMC_PF_CD_ACTIVE_LOW);
+  cd_active_low = port->cd_active_low;
   spin_unlock_irqrestore(&port->lock, flags);
 
-  if (stm32h7_gpio_read_claimed_pin(cd_pin.port, cd_pin.line, &high).code != OS_OK)
+  if (sdmmc_read_signal(cd_pin, cd_active_low, &present).code != OS_OK)
     {
       return;
     }
 
-  present = cd_active_low ? !high : high;
-
   flags = spin_lock_irqsave(&port->lock);
   if (port->dev == NULL || port->cd_state != SDMMC_CD_READY ||
-      present == sdmmc_flag_get(port, SDMMC_PF_LAST_CD_PRESENT))
+      present == port->cd_last_present)
     {
       spin_unlock_irqrestore(&port->lock, flags);
       return;
     }
-  sdmmc_flag_set(port, SDMMC_PF_LAST_CD_PRESENT, present);
+  port->cd_last_present = present;
   spin_unlock_irqrestore(&port->lock, flags);
 
   os_sdmmc_hc_notify_card_detect(&port->slot, present);
+}
+
+static void sdmmc_schedule_cd_debounce(stm32h7_sdmmc_port *port)
+{
+  (void)work_queue(LPWORK,
+                   &port->cd_debounce_work,
+                   stm32h7_sdmmc_cd_debounce_worker,
+                   port,
+                   (clock_t)MSEC2TICK(STM32H7_SDMMC_CD_DEBOUNCE_MS));
 }
 
 static void stm32h7_sdmmc_cd_exti_isr(stm32h7_exti_listener *self,
@@ -540,11 +498,7 @@ static void stm32h7_sdmmc_cd_exti_isr(stm32h7_exti_listener *self,
   /* Queue debounce work OUTSIDE port->lock */
   if (queue_cd)
     {
-      (void)work_queue(LPWORK,
-                       &port->cd_debounce_work,
-                       stm32h7_sdmmc_cd_debounce_worker,
-                       port,
-                       (clock_t)MSEC2TICK(STM32H7_SDMMC_CD_DEBOUNCE_MS));
+      sdmmc_schedule_cd_debounce(port);
     }
 }
 #endif /* CONFIG_SCHED_LPWORK */
@@ -588,10 +542,21 @@ static void stm32h7_sdmmc_deinit_hw(os_sdmmc_hc_backend *hc)
     {
       stm32h7_sdmmc_release_bus_hw(&port->hc);
     }
-  if (sdmmc_flag_get(port, SDMMC_PF_IRQ_ATTACHED))
-    {
-      stm32h7_irq_detach(port->attached_irqn);
-    }
+  {
+    bool irq_attached = sdmmc_flag_get(port, SDMMC_PF_IRQ_ATTACHED);
+    if (port->dev != NULL)
+      {
+        if (irq_attached)
+          {
+            os_device_irq_disable(port->dev);
+          }
+        (void)os_device_irq_synchronize_all(port->dev);
+      }
+    if (irq_attached)
+      {
+        stm32h7_irq_detach(port->attached_irqn);
+      }
+  }
   if (sdmmc_flag_get(port, SDMMC_PF_BUSY_SEM_INIT))
     {
       (void)nxsem_destroy(&port->busy_sem);
@@ -653,48 +618,58 @@ static bool validate_hw_config(const os_device_desc *dev,
                                const os_block_family_config_t *fam_cfg,
                                sdmmc_validated_hw *out)
 {
+  static const struct
+  {
+    SDMMC_TypeDef *instance;
+    uint32_t       ll_bus_periph;
+    uint8_t        bus_group;
+    uint8_t        idma_master_id;
+    IRQn_Type      irqn;
+  } k_sdmmc_hw[2] =
+  {
+    {
+      SDMMC1, LL_AHB3_GRP1_PERIPH_SDMMC1, (uint8_t)STM32H7_LL_BUS_AHB3_GRP1,
+      STM32H7_SDMMC1_IDMA_MASTER_ID, SDMMC1_IRQn
+    },
+    {
+      SDMMC2, LL_AHB2_GRP1_PERIPH_SDMMC2, (uint8_t)STM32H7_LL_BUS_AHB2_GRP1,
+      STM32H7_SDMMC2_IDMA_MASTER_ID, SDMMC2_IRQn
+    }
+  };
   const struct stm32h7_rcc_config *rcc_cfg;
   const struct stm32h7_gpio_config *pin_cfg;
   stm32h7_pin_spec cmd_spec = 0u;
+  uint32_t dummy_wide = 0u;
+  uint32_t idx;
 
   memset(out, 0, sizeof(*out));
-  if (cfg == NULL || cfg->instance == NULL)
+  if (cfg == NULL || cfg->instance == NULL ||
+      cfg->instance_number < 1u || cfg->instance_number > 2u)
     {
       return false;
     }
 
-  if (cfg->instance_number == 1u)
-    {
-      if (cfg->instance != SDMMC1 ||
-          cfg->idma_master_id != STM32H7_SDMMC1_IDMA_MASTER_ID)
-        {
-          return false;
-        }
-      out->irqn = SDMMC1_IRQn;
-    }
-  else if (cfg->instance_number == 2u)
-    {
-      if (cfg->instance != SDMMC2 ||
-          cfg->idma_master_id != STM32H7_SDMMC2_IDMA_MASTER_ID)
-        {
-          return false;
-        }
-      out->irqn = SDMMC2_IRQn;
-    }
-  else
+  idx = cfg->instance_number - 1u;
+  if (cfg->instance != k_sdmmc_hw[idx].instance ||
+      cfg->idma_master_id != k_sdmmc_hw[idx].idma_master_id)
     {
       return false;
     }
+  out->irqn = k_sdmmc_hw[idx].irqn;
 
   rcc_cfg = stm32h7_find_rcc_config(dev);
   if (rcc_cfg == NULL ||
       rcc_cfg->hal_periph_clk != RCC_PERIPHCLK_SDMMC ||
+      (uint32_t)rcc_cfg->bus_group != (uint32_t)k_sdmmc_hw[idx].bus_group ||
+      rcc_cfg->ll_bus_periph != k_sdmmc_hw[idx].ll_bus_periph ||
       cfg->irq_priority < STM32H7_IRQ_MIN_PRIORITY ||
       cfg->irq_priority > STM32H7_IRQ_MAX_PRIORITY ||
       cfg->media_policy > (uint8_t)OS_SDMMC_MEDIA_EMMC_ONLY)
     {
       return false;
     }
+  out->rcc_bus_group  = k_sdmmc_hw[idx].bus_group;
+  out->rcc_bus_periph = k_sdmmc_hw[idx].ll_bus_periph;
 
   if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL &&
       !stm32h7_probe_check_irq(dev, 0u, out->irqn))
@@ -702,15 +677,9 @@ static bool validate_hw_config(const os_device_desc *dev,
       return false;
     }
 
-  if (cfg->bus_width != (uint8_t)OS_SDMMC_BUS_WIDTH_1B &&
-      cfg->bus_width != (uint8_t)OS_SDMMC_BUS_WIDTH_4B &&
-      cfg->bus_width != (uint8_t)OS_SDMMC_BUS_WIDTH_8B)
-    {
-      return false;
-    }
-
-  if (cfg->media_policy == (uint8_t)OS_SDMMC_MEDIA_SD_ONLY &&
-      cfg->bus_width == (uint8_t)OS_SDMMC_BUS_WIDTH_8B)
+  if (!map_bus_wide((os_sdmmc_bus_width)cfg->bus_width, &dummy_wide) ||
+      (cfg->media_policy == (uint8_t)OS_SDMMC_MEDIA_SD_ONLY &&
+       cfg->bus_width == (uint8_t)OS_SDMMC_BUS_WIDTH_8B))
     {
       return false;
     }
@@ -722,23 +691,15 @@ static bool validate_hw_config(const os_device_desc *dev,
       return false;
     }
 
-  if (cfg->cd_pin != STM32H7_PIN_SPEC_NONE)
+  if ((cfg->cd_pin != STM32H7_PIN_SPEC_NONE &&
+       !extract_pin_port_line(cfg->cd_pin, &out->cd)) ||
+      (cfg->wp_pin != STM32H7_PIN_SPEC_NONE &&
+       !extract_pin_port_line(cfg->wp_pin, &out->wp)))
     {
-      if (!extract_pin_port_line(cfg->cd_pin, &out->cd))
-        {
-          return false;
-        }
-      out->has_cd = true;
+      return false;
     }
-
-  if (cfg->wp_pin != STM32H7_PIN_SPEC_NONE)
-    {
-      if (!extract_pin_port_line(cfg->wp_pin, &out->wp))
-        {
-          return false;
-        }
-      out->has_wp = true;
-    }
+  out->has_cd = (cfg->cd_pin != STM32H7_PIN_SPEC_NONE);
+  out->has_wp = (cfg->wp_pin != STM32H7_PIN_SPEC_NONE);
 
   return true;
 }
@@ -746,12 +707,11 @@ static bool validate_hw_config(const os_device_desc *dev,
 static os_result sdmmc_validate_probe_clocks(const os_device_desc *dev,
                                              uint32_t max_hz)
 {
-  uint32_t max_ker_hz = stm32h7_variant_max_sdmmc_ker_hz();
   uint32_t kernel_hz = read_sdmmc_kernel_hz(dev);
   uint32_t probe_div = 0u;
   uint32_t probe_hz = 0u;
 
-  if (kernel_hz == 0u || max_ker_hz == 0u || kernel_hz > max_ker_hz)
+  if (kernel_hz == 0u)
     {
       return SDMMC_HW_RES(OS_CONFIG_CONFLICT);
     }
@@ -772,18 +732,16 @@ static os_result sdmmc_probe_attach_cd_irq(
     const struct stm32h7_sdmmc_driver_config *cfg,
     bool *out_has_cd_irq)
 {
-  bool high = false;
+  irqstate_t flags;
   os_result res;
 
-  if (port->cd_state == SDMMC_CD_NONE || !cfg->removable)
+  if (!port->has_cd || !cfg->removable)
     {
       return OS_RESULT_OK;
     }
 
-  OS_TRY(stm32h7_gpio_read_claimed_pin(port->cd_pin.port, port->cd_pin.line,
-                                       &high));
-  sdmmc_flag_set(port, SDMMC_PF_LAST_CD_PRESENT,
-                 cfg->cd_active_low ? !high : high);
+  OS_TRY(sdmmc_read_signal(port->cd_pin, cfg->cd_active_low,
+                           &port->cd_last_present));
 
   port->cd_exti_listener.on_exti = stm32h7_sdmmc_cd_exti_isr;
   res = stm32h7_gpio_exti_attach(port->cd_pin.port,
@@ -796,47 +754,43 @@ static os_result sdmmc_probe_attach_cd_irq(
       return res;
     }
 
-  port->cd_state  = SDMMC_CD_ATTACHED;
+  flags = spin_lock_irqsave(&port->lock);
+  port->cd_state = SDMMC_CD_ATTACHED;
+  spin_unlock_irqrestore(&port->lock, flags);
   *out_has_cd_irq = true;
   return OS_RESULT_OK;
 }
 
 static void sdmmc_probe_arm_cd_ready(stm32h7_sdmmc_port *port)
 {
-  bool cur_high = false;
+  bool cur_present = false;
   bool queue_cd = false;
   irqstate_t flags;
 
+  flags = spin_lock_irqsave(&port->lock);
   if (port->cd_state != SDMMC_CD_ATTACHED)
     {
+      spin_unlock_irqrestore(&port->lock, flags);
       return;
     }
-
-  flags = spin_lock_irqsave(&port->lock);
   port->cd_state = SDMMC_CD_READY;
   spin_unlock_irqrestore(&port->lock, flags);
 
   /* Catch any CD edge that arrived while os_sdmmc_slot_init() ran */
-  if (stm32h7_gpio_read_claimed_pin(port->cd_pin.port, port->cd_pin.line,
-                                    &cur_high).code == OS_OK)
+  if (sdmmc_read_signal(port->cd_pin, port->cd_active_low,
+                        &cur_present).code == OS_OK)
     {
-      bool cur_present = sdmmc_flag_get(port, SDMMC_PF_CD_ACTIVE_LOW) ?
-                         !cur_high : cur_high;
       flags = spin_lock_irqsave(&port->lock);
       queue_cd = (port->dev != NULL &&
                   port->cd_state == SDMMC_CD_READY &&
-                  cur_present != sdmmc_flag_get(port, SDMMC_PF_LAST_CD_PRESENT));
+                  cur_present != port->cd_last_present);
       spin_unlock_irqrestore(&port->lock, flags);
     }
 
   /* Queue debounce work OUTSIDE port->lock */
   if (queue_cd)
     {
-      (void)work_queue(LPWORK,
-                       &port->cd_debounce_work,
-                       stm32h7_sdmmc_cd_debounce_worker,
-                       port,
-                       (clock_t)MSEC2TICK(STM32H7_SDMMC_CD_DEBOUNCE_MS));
+      sdmmc_schedule_cd_debounce(port);
     }
 }
 #endif /* CONFIG_SCHED_LPWORK */
@@ -856,9 +810,13 @@ static os_result stm32h7_sdmmc_probe(
       return SDMMC_HW_RES(OS_INVALID_ARGUMENT);
     }
 
+  _Static_assert(OS_TRANSPORT_POLL == 0u && OS_TRANSPORT_IRQ == 1u &&
+                 OS_TRANSPORT_DMA == 2u,
+                 "OS_TRANSPORT_* enum values must remain contiguous 0..2");
   fam_cfg = (const os_block_family_config_t *)(uintptr_t)dev->family_config;
   if (fam_cfg == NULL ||
       fam_cfg->dma.tx_mode != fam_cfg->dma.rx_mode ||
+      fam_cfg->dma.tx_mode > OS_TRANSPORT_DMA ||
       !validate_hw_config(dev, cfg, fam_cfg, &vhw))
     {
       return SDMMC_HW_RES(OS_CONFIG_CONFLICT);
@@ -892,7 +850,11 @@ static os_result stm32h7_sdmmc_probe(
       return SDMMC_HW_RES(OS_CONFIG_CONFLICT);
     }
 
-  if (!stm32h7_sdmmc_abort_halt_hw_locked(cfg->instance))
+  if (!stm32h7_sdmmc_quiesce_hw_sync(cfg->instance,
+                                     vhw.rcc_bus_group,
+                                     vhw.rcc_bus_periph,
+                                     false,
+                                     0u))
     {
       return SDMMC_HW_RES(OS_IO_ERROR);
     }
@@ -912,13 +874,16 @@ static os_result stm32h7_sdmmc_probe(
   port->hc.ops              = &g_stm32h7_sdmmc_ops;
   port->irq_listener.on_irq = stm32h7_sdmmc_irq_handler;
   port->attached_irqn       = vhw.irqn;
+  port->rcc_bus_group       = vhw.rcc_bus_group;
+  port->rcc_bus_periph      = vhw.rcc_bus_periph;
   port->transport_mode      = fam_cfg->dma.tx_mode;
   port->cmd_pin             = vhw.cmd;
   port->cd_pin              = vhw.cd;
   port->wp_pin              = vhw.wp;
   port->cd_state            = vhw.has_cd ? SDMMC_CD_POLL : SDMMC_CD_NONE;
-  sdmmc_flag_set(port, SDMMC_PF_HAS_WP, vhw.has_wp);
-  sdmmc_flag_set(port, SDMMC_PF_CD_ACTIVE_LOW, cfg->cd_active_low);
+  port->has_cd              = vhw.has_cd;
+  port->has_wp              = vhw.has_wp;
+  port->cd_active_low       = cfg->cd_active_low;
 
   if (port->transport_mode != OS_TRANSPORT_POLL)
     {

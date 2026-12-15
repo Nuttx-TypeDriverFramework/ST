@@ -30,10 +30,21 @@ typedef struct
 #endif
 
 #define SDMMC_MAX_DATA_LENGTH          UINT32_C(0x01FFFFFF)
+#define SDMMC_IDMA_IDMAEN              UINT32_C(0x00000001)
 #define SDMMC_DISABLE_IDMA             UINT32_C(0x00000000)
-#define SDMMC_ENABLE_IDMA_SINGLE_BUFF  UINT32_C(0x00000001)
+#define SDMMC_ENABLE_IDMA_SINGLE_BUFF  SDMMC_IDMA_IDMAEN
+#define SDMMC_DCTRL_DTEN               (UINT32_C(1) << 0)
+#define SDMMC_DCTRL_DTDIR              (UINT32_C(1) << 1)
+#define SDMMC_DCTRL_DTMODE             (UINT32_C(3) << 2)
+#define SDMMC_DCTRL_DBLOCKSIZE         (UINT32_C(0xF) << 4)
 #define SDMMC_DCTRL_FIFORST            (UINT32_C(1) << 13)
 #define SDMMC_CLKCR_BUSSPEED           (UINT32_C(1) << 19)
+#define SDMMC_CMD_CMDTRANS             (UINT32_C(1) << 6)
+#define SDMMC_CMD_CMDSTOP              (UINT32_C(1) << 7)
+#define SDMMC_CMD_WAITRESP_0           (UINT32_C(1) << 8)
+#define SDMMC_CMD_CPSMEN               (UINT32_C(1) << 12)
+#define SDMMC_CMD_STOP_TRANSMISSION    UINT32_C(12)
+#define SDMMC_POWER_PWRCTRL            UINT32_C(0x00000003)
 
 #define SDMMC_FLAG_CCRCFAIL            (UINT32_C(1) << 0)
 #define SDMMC_FLAG_DCRCFAIL            (UINT32_C(1) << 1)
@@ -44,6 +55,8 @@ typedef struct
 #define SDMMC_FLAG_CMDREND             (UINT32_C(1) << 6)
 #define SDMMC_FLAG_CMDSENT             (UINT32_C(1) << 7)
 #define SDMMC_FLAG_DATAEND             (UINT32_C(1) << 8)
+#define SDMMC_FLAG_DHOLD               (UINT32_C(1) << 9)
+#define SDMMC_FLAG_DBCKEND             (UINT32_C(1) << 10)
 #define SDMMC_FLAG_DABORT              (UINT32_C(1) << 11)
 #define SDMMC_FLAG_DPSMACT             (UINT32_C(1) << 12)
 #define SDMMC_FLAG_CMDACT              (UINT32_C(1) << 13)
@@ -53,8 +66,14 @@ typedef struct
 #define SDMMC_FLAG_RXFIFOE             (UINT32_C(1) << 19)
 #define SDMMC_FLAG_BUSYD0              (UINT32_C(1) << 20)
 #define SDMMC_FLAG_BUSYD0END           (UINT32_C(1) << 21)
+#define SDMMC_FLAG_SDIOIT              (UINT32_C(1) << 22)
+#define SDMMC_FLAG_ACKFAIL             (UINT32_C(1) << 23)
+#define SDMMC_FLAG_ACKTIMEOUT          (UINT32_C(1) << 24)
+#define SDMMC_FLAG_VSWEND              (UINT32_C(1) << 25)
+#define SDMMC_FLAG_CKSTOP              (UINT32_C(1) << 26)
 #define SDMMC_STA_IDMATE               (UINT32_C(1) << 27)
 #define SDMMC_FLAG_IDMATE              SDMMC_STA_IDMATE
+#define SDMMC_FLAG_IDMABTC             (UINT32_C(1) << 28)
 
 #define SDMMC_IT_DCRCFAIL              SDMMC_FLAG_DCRCFAIL
 #define SDMMC_IT_DTIMEOUT              SDMMC_FLAG_DTIMEOUT
@@ -64,11 +83,11 @@ typedef struct
 #define SDMMC_IT_TXFIFOHE              SDMMC_FLAG_TXFIFOHE
 #define SDMMC_IT_RXFIFOHF              SDMMC_FLAG_RXFIFOHF
 #define SDMMC_IT_BUSYD0END             SDMMC_FLAG_BUSYD0END
-#define SDMMC_IT_IDMABTC               (UINT32_C(1) << 28)
+#define SDMMC_IT_IDMABTC               SDMMC_FLAG_IDMABTC
 
 #define SDMMC_STATIC_CMD_FLAGS         (SDMMC_FLAG_CCRCFAIL | SDMMC_FLAG_CTIMEOUT | SDMMC_FLAG_CMDREND | SDMMC_FLAG_CMDSENT | SDMMC_FLAG_BUSYD0END)
-#define SDMMC_STATIC_DATA_FLAGS        (SDMMC_FLAG_DCRCFAIL | SDMMC_FLAG_DTIMEOUT | SDMMC_FLAG_TXUNDERR | SDMMC_FLAG_RXOVERR | SDMMC_FLAG_DATAEND | SDMMC_FLAG_IDMATE)
-#define SDMMC_STATIC_FLAGS             (SDMMC_STATIC_CMD_FLAGS | SDMMC_STATIC_DATA_FLAGS | SDMMC_FLAG_DABORT)
+#define SDMMC_STATIC_DATA_FLAGS        (SDMMC_FLAG_DCRCFAIL | SDMMC_FLAG_DTIMEOUT | SDMMC_FLAG_TXUNDERR | SDMMC_FLAG_RXOVERR | SDMMC_FLAG_DATAEND | SDMMC_FLAG_DHOLD | SDMMC_FLAG_DBCKEND | SDMMC_FLAG_DABORT | SDMMC_FLAG_IDMATE | SDMMC_FLAG_IDMABTC)
+#define SDMMC_STATIC_FLAGS             (SDMMC_STATIC_CMD_FLAGS | SDMMC_STATIC_DATA_FLAGS | SDMMC_FLAG_SDIOIT | SDMMC_FLAG_ACKFAIL | SDMMC_FLAG_ACKTIMEOUT | SDMMC_FLAG_VSWEND | SDMMC_FLAG_CKSTOP)
 
 #define SDMMC_CLOCK_EDGE_RISING                UINT32_C(0)
 #define SDMMC_CLOCK_POWER_SAVE_DISABLE         UINT32_C(0)
@@ -160,6 +179,10 @@ static inline uint32_t SDMMC_Init(SDMMC_TypeDef *s, SDMMC_InitTypeDef i)
 }
 static inline uint32_t SDMMC_PowerState_ON(SDMMC_TypeDef *s)  { s->POWER = 3u; return 0u; }
 static inline uint32_t SDMMC_PowerState_OFF(SDMMC_TypeDef *s) { s->POWER = 0u; return 0u; }
+static inline uint32_t SDMMC_GetPowerState(const SDMMC_TypeDef *s)
+{
+  return s->POWER & SDMMC_POWER_PWRCTRL;
+}
 static inline uint32_t SDMMC_SendCommand(SDMMC_TypeDef *s, SDMMC_CmdInitTypeDef *c)
 {
   s->ARG = c->Argument;

@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stm32h7_cmsis.h>
+#include <stm32h7xx_ll_sdmmc.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,36 +34,30 @@ struct stm32h7_sdmmc_driver_config;
 /* Sector-aligned 25-bit DLEN ceiling: 65535u * 512u */
 #define STM32H7_SDMMC_MAX_DATA_BYTES  0x01FFFE00u
 
-/* RM0468 §55.9.13 bit 27: IDMA transfer error interrupt enable omitted by CMSIS */
-#define STM32H7_SDMMC_IT_IDMATE       SDMMC_STA_IDMATE
-
 /* Command completion flags cleared AFTER response — excludes SDMMC_FLAG_BUSYD0END */
 #define STM32H7_SDMMC_CMD_DONE_FLAGS \
   (SDMMC_FLAG_CCRCFAIL | SDMMC_FLAG_CTIMEOUT | SDMMC_FLAG_CMDREND | \
    SDMMC_FLAG_CMDSENT  | SDMMC_FLAG_DABORT)
 
+/* Status-register data errors (STA[27] IDMATE is read-only status; MASK[27] is Reserved 0) */
 #define STM32H7_SDMMC_DATA_ERR_FLAGS \
   (SDMMC_FLAG_DCRCFAIL | SDMMC_FLAG_DTIMEOUT | SDMMC_FLAG_RXOVERR | \
    SDMMC_FLAG_TXUNDERR | SDMMC_FLAG_IDMATE)
 
+/* RM0468 §55.9.13: Never set reserved MASKR bit 27 (IDMATE has no IE bit). */
 #define STM32H7_SDMMC_DATA_XFER_IT \
   (SDMMC_IT_DCRCFAIL | SDMMC_IT_DTIMEOUT | SDMMC_IT_RXOVERR | \
    SDMMC_IT_TXUNDERR | SDMMC_IT_DATAEND  | SDMMC_IT_RXFIFOHF | \
-   SDMMC_IT_TXFIFOHE | SDMMC_IT_IDMABTC  | STM32H7_SDMMC_IT_IDMATE)
-
-#define STM32H7_SDMMC_ALL_XFER_IT \
-  (STM32H7_SDMMC_DATA_XFER_IT | SDMMC_IT_BUSYD0END)
+   SDMMC_IT_TXFIFOHE | SDMMC_IT_IDMABTC)
 
 #define SDMMC_HW_RES(c)          ((os_result){ (c), OS_DOMAIN_STORAGE, 0u, 0u })
 #define SDMMC_HW_RES_DET(c, det) ((os_result){ (c), OS_DOMAIN_STORAGE, 0u, (det) })
 
-#define SDMMC_PF_HAS_WP          (UINT8_C(1) << 0)
-#define SDMMC_PF_CD_ACTIVE_LOW   (UINT8_C(1) << 1)
-#define SDMMC_PF_LAST_CD_PRESENT (UINT8_C(1) << 2)
-#define SDMMC_PF_BUS_ACQUIRED    (UINT8_C(1) << 3)
-#define SDMMC_PF_IRQ_ATTACHED    (UINT8_C(1) << 4)
-#define SDMMC_PF_BUSY_SEM_INIT   (UINT8_C(1) << 5)
-#define SDMMC_PF_CLK_HELD        (UINT8_C(1) << 6)
+/* Single-thread / bus-serialized lifecycle bits (never shared with LPWORK or presence readers) */
+#define SDMMC_PF_BUS_ACQUIRED    (UINT8_C(1) << 0)
+#define SDMMC_PF_IRQ_ATTACHED    (UINT8_C(1) << 1)
+#define SDMMC_PF_BUSY_SEM_INIT   (UINT8_C(1) << 2)
+#define SDMMC_PF_CLK_HELD        (UINT8_C(1) << 3)
 
 typedef enum sdmmc_xfer_mode
 {
@@ -113,16 +108,24 @@ typedef struct stm32h7_sdmmc_port
   uint32_t                                  xfer_len;
   uint32_t                                  xfer_offset;
   uint32_t                                  bus_hz;
+  uint32_t                                  rcc_bus_periph;
+  uint32_t                                  saved_clkcr;
   IRQn_Type                                 attached_irqn;
+  uint8_t                                   rcc_bus_group;
   uint8_t                                   transport_mode;
   sdmmc_pin_id                              cmd_pin;
   sdmmc_pin_id                              cd_pin;
   sdmmc_pin_id                              wp_pin;
   sdmmc_xfer_mode                           xfer_mode;
   sdmmc_busy_state                          busy_state;
-  sdmmc_cd_state                            cd_state;
-  uint8_t                                   flags; /* SDMMC_PF_* orthogonal bits */
-  bool                                      hw_fault;
+  sdmmc_cd_state                            cd_state;        /* Protected by port->lock */
+  uint8_t                                   flags;           /* SDMMC_PF_* bus-thread bits */
+  bool                                      bus_powered;
+  bool                                      has_cd;          /* Immutable after probe */
+  bool                                      has_wp;          /* Immutable after probe */
+  bool                                      cd_active_low;   /* Immutable after probe */
+  bool                                      cd_last_present; /* Protected by port->lock */
+  bool                                      hw_fault;        /* Protected by port->lock */
 } stm32h7_sdmmc_port;
 
 static inline bool sdmmc_flag_get(const stm32h7_sdmmc_port *port, uint8_t bit)
@@ -147,6 +150,23 @@ static inline bool sdmmc_xfer_is_dma(sdmmc_xfer_mode mode)
   return mode == SDMMC_XFER_DMA_RX || mode == SDMMC_XFER_DMA_TX;
 }
 
+/* RM0468 §55.9.5: CPSM is busy while STA.CMDACT == 1 OR during the CDC window
+ * while CMD.CPSMEN == 1 (hardware clears CPSMEN only when CPSM returns to Idle).
+ * Passing SDMMC_FLAG_DPSMACT in sta_busy_mask checks both CPSM and DPSM.
+ */
+bool stm32h7_sdmmc_sm_busy(const SDMMC_TypeDef *sdmmcx, uint32_t sta_busy_mask);
+bool stm32h7_sdmmc_is_hw_faulted(stm32h7_sdmmc_port *port);
+
+static inline bool sdmmc_cpsm_busy(const SDMMC_TypeDef *sdmmcx)
+{
+  return stm32h7_sdmmc_sm_busy(sdmmcx, 0u);
+}
+
+static inline bool sdmmc_sm_busy(const SDMMC_TypeDef *sdmmcx)
+{
+  return stm32h7_sdmmc_sm_busy(sdmmcx, SDMMC_FLAG_DPSMACT);
+}
+
 static inline void sdmmc_clear_xfer_locked(stm32h7_sdmmc_port *port)
 {
   port->xfer_mode   = SDMMC_XFER_IDLE;
@@ -157,9 +177,14 @@ static inline void sdmmc_clear_xfer_locked(stm32h7_sdmmc_port *port)
 }
 
 /* Downward data/command/quiesce ops implemented in stm32h7_sdmmc_xfer.c */
-bool stm32h7_sdmmc_abort_halt_hw_locked(SDMMC_TypeDef *sdmmcx);
-bool stm32h7_sdmmc_abort_halt_internal(stm32h7_sdmmc_port *port);
-void stm32h7_sdmmc_abort_halt(os_sdmmc_hc_backend *hc);
+bool stm32h7_sdmmc_quiesce_hw_sync(SDMMC_TypeDef *sdmmcx,
+                                   uint8_t rcc_bus_group,
+                                   uint32_t rcc_bus_periph,
+                                   bool restore_bus,
+                                   uint32_t saved_clkcr);
+bool stm32h7_sdmmc_abort_halt_internal(stm32h7_sdmmc_port *port,
+                                       bool restore_bus);
+bool stm32h7_sdmmc_abort_halt(os_sdmmc_hc_backend *hc);
 void stm32h7_sdmmc_wake_waiters(os_sdmmc_hc_backend *hc);
 
 os_result stm32h7_sdmmc_exec_cmd(os_sdmmc_hc_backend *hc,

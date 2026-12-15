@@ -274,6 +274,7 @@ uint32_t stm32h7_variant_max_sdmmc_ker_hz(void)
 
 void HAL_NVIC_DisableIRQ(IRQn_Type irqn) { (void)irqn; }
 void HAL_NVIC_EnableIRQ(IRQn_Type irqn)  { (void)irqn; }
+void NVIC_SetPendingIRQ(IRQn_Type irqn)  { (void)irqn; }
 
 os_result os_device_clock_enable(const os_device_desc *dev)
 {

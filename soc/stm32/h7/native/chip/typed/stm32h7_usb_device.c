@@ -44,13 +44,40 @@
 #define STM32H7_USB_EPINT_CLEAR_ALL  UINT32_C(0xFB7F)
 #define STM32H7_USB_XFRSIZ_MAX       UINT32_C(0x7FFFF)
 #define STM32H7_USB_PKTCNT_MAX       1023u
+#define STM32H7_USB_TXFIFO_FLUSH_ALL UINT32_C(0x10)
+#define STM32H7_USB_DAINT_EP0_BOTH   UINT32_C(0x10001)
+#define STM32H7_USB_SETUP_SLOTS      3u
 
 #define USB_HW_RES(c)                ((os_result){ (c), OS_DOMAIN_USB, 0u, 0u })
+
+static inline os_result usb_hw_res(os_status_code c)
+{
+  return (c == OS_OK) ? OS_RESULT_OK : USB_HW_RES(c);
+}
 
 _Static_assert(USB_OTG_ULPI_PHY == 1U, "USB_OTG_ULPI_PHY mismatch");
 _Static_assert(USB_OTG_EMBEDDED_PHY == 2U, "USB_OTG_EMBEDDED_PHY mismatch");
 _Static_assert(USBD_HS_SPEED == 0U, "USBD_HS_SPEED mismatch");
 _Static_assert(USBD_FS_SPEED == 2U, "USBD_FS_SPEED mismatch");
+_Static_assert(USB_OTG_DIEPCTL_EPENA == USB_OTG_DOEPCTL_EPENA,
+               "EPENA bit mismatch between IN and OUT");
+_Static_assert(USB_OTG_DIEPCTL_EPDIS == USB_OTG_DOEPCTL_EPDIS,
+               "EPDIS bit mismatch between IN and OUT");
+_Static_assert(USB_OTG_DIEPCTL_STALL == USB_OTG_DOEPCTL_STALL,
+               "STALL bit mismatch between IN and OUT");
+_Static_assert(USB_OTG_DIEPCTL_SD0PID_SEVNFRM == USB_OTG_DOEPCTL_SD0PID_SEVNFRM,
+               "SD0PID_SEVNFRM bit mismatch between IN and OUT");
+_Static_assert(USB_OTG_DIEPCTL_USBAEP == USB_OTG_DOEPCTL_USBAEP,
+               "USBAEP bit mismatch between IN and OUT");
+_Static_assert(USB_OTG_DIEPCTL_MPSIZ == USB_OTG_DOEPCTL_MPSIZ,
+               "MPSIZ bit mismatch between IN and OUT");
+_Static_assert(USB_OTG_DIEPCTL_EPTYP == USB_OTG_DOEPCTL_EPTYP,
+               "EPTYP bit mismatch between IN and OUT");
+_Static_assert(OS_USB_EP_TYPE_CONTROL == EP_TYPE_CTRL &&
+               OS_USB_EP_TYPE_ISOCHRONOUS == EP_TYPE_ISOC &&
+               OS_USB_EP_TYPE_BULK == EP_TYPE_BULK &&
+               OS_USB_EP_TYPE_INTERRUPT == EP_TYPE_INTR,
+               "os_usb_ep_type must match DWC2 EP_TYPE_*");
 
 typedef struct stm32h7_usb_device_port
 {
@@ -66,12 +93,14 @@ typedef struct stm32h7_usb_device_port
   uintptr_t                                      zlp_tx_dma;
   uintptr_t                                      zlp_rx_dma;
   uint32_t                                       hclk_hz;
-  uint32_t                                       abort_timeout_count;
+  uint32_t                                       hw_fault_count;
   uint32_t                                       ahberr_count;
-  uint8_t                                        slave_setup[8];
+  IRQn_Type                                      irqn;
+  uint8_t                                        slave_setup[OS_USB_SETUP_PKT_BYTES];
   bool                                           irq_attached;
   bool                                           started;
   bool                                           hw_faulted;
+  bool                                           fault_notified;
   bool                                           zlp_leaked;
 } stm32h7_usb_device_port;
 
@@ -87,13 +116,21 @@ _Static_assert(_Alignof(stm32h7_usb_device_port) <=
 
 #ifdef CONFIG_OS_DMA
 /* 32B-aligned static dummy buffers for DMA-mode ZLP transfers.
- * Validated in start() via os_dma_resolve_range(STM32H7_USB_OTG_DMA_MASTER_ID);
- * if .bss resides in DMA-unreachable memory (e.g. DTCM), start() falls back to
- * os_dma_alloc() and frees in stop() / start() rollback.
+ * TX dummy is immutable zero-initialized .rodata (safe for concurrent H743
+ * dual-port reads with zero memset() in start()); RX dummy is in .bss.
+ * Both are validated via os_dma_resolve_range(STM32H7_USB_OTG_DMA_MASTER_ID)
+ * with os_dma_alloc() fallback when unreachable.
  */
-_Alignas(32) static uint8_t g_usb_zlp_tx_dummy[STM32H7_USB_ZLP_TX_DUMMY_BYTES];
-_Alignas(32) static uint8_t g_usb_zlp_rx_dummy[STM32H7_USB_ZLP_RX_DUMMY_BYTES];
+_Alignas(STM32H7_DCACHE_LINE_BYTES)
+static const uint8_t g_usb_zlp_tx_dummy[STM32H7_USB_ZLP_TX_DUMMY_BYTES];
+_Alignas(STM32H7_DCACHE_LINE_BYTES)
+static uint8_t       g_usb_zlp_rx_dummy[STM32H7_USB_ZLP_RX_DUMMY_BYTES];
 #endif
+
+static bool usb_dma_range_valid(uintptr_t addr, size_t len)
+{
+  return addr != 0u && stm32h7_addr_fits_u32(addr, len);
+}
 
 static inline os_usb_dev_port *usb_owner(const stm32h7_usb_device_port *priv)
 {
@@ -125,41 +162,156 @@ static inline stm32h7_usb_device_port *port_from_hw(os_usb_udc_backend *hw)
   return hw != NULL ? OS_CONTAINER_OF(hw, stm32h7_usb_device_port, hw) : NULL;
 }
 
-static inline bool dwc2_xfer_fits_hw(uint8_t epnum,
-                                     uint32_t len,
-                                     uint32_t mps,
-                                     bool is_out)
+static inline uint32_t dwc2_xfer_pktcnt(uint8_t epnum,
+                                        uint8_t ep_type,
+                                        uint32_t len,
+                                        uint32_t mps,
+                                        bool is_out)
 {
   uint32_t pktcnt;
 
-  if (epnum == 0u || len == 0u)
+  if (len == 0u)
     {
-      return true;
+      return 1u;
     }
 
   if (mps == 0u || len > STM32H7_USB_XFRSIZ_MAX)
     {
-      return false;
+      return 0u;
+    }
+
+  if (epnum == 0u)
+    {
+      return (len <= mps) ? 1u : 0u;
     }
 
   pktcnt = (len + mps - 1u) / mps;
-  if (pktcnt > STM32H7_USB_PKTCNT_MAX)
+  if (pktcnt > STM32H7_USB_PKTCNT_MAX ||
+      (ep_type == EP_TYPE_ISOC && pktcnt > 3u) ||
+      (is_out && (pktcnt * mps) > STM32H7_USB_XFRSIZ_MAX))
     {
-      return false;
+      return 0u;
     }
 
-  return !(is_out && (pktcnt * mps) > STM32H7_USB_XFRSIZ_MAX);
+  return pktcnt;
 }
 
-static inline uint8_t map_os_ep_type(os_usb_ep_type type)
+static inline uint32_t dwc2_ep0_setup_tsiz(void)
 {
-  switch (type)
+  return (UINT32_C(1) << USB_OTG_DOEPTSIZ_PKTCNT_Pos) |
+         (STM32H7_USB_SETUP_SLOTS * OS_USB_SETUP_PKT_BYTES) |
+         (STM32H7_USB_SETUP_SLOTS << USB_OTG_DOEPTSIZ_STUPCNT_Pos);
+}
+
+static inline volatile uint32_t *dwc2_epctl(USB_OTG_GlobalTypeDef *usb,
+                                            uint8_t epnum,
+                                            bool is_in)
+{
+  uintptr_t USBx_BASE = (uintptr_t)usb;
+
+  return is_in ? &USBx_INEP(epnum)->DIEPCTL : &USBx_OUTEP(epnum)->DOEPCTL;
+}
+
+static void usb_clear_all_ep_intrs(const stm32h7_usb_device_port *priv,
+                                   uint32_t ep_cnt)
+{
+  uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+  uint32_t i;
+
+  for (i = 0u; i < ep_cnt; i++)
     {
-      case OS_USB_EP_TYPE_CONTROL:     return EP_TYPE_CTRL;
-      case OS_USB_EP_TYPE_ISOCHRONOUS: return EP_TYPE_ISOC;
-      case OS_USB_EP_TYPE_BULK:        return EP_TYPE_BULK;
-      case OS_USB_EP_TYPE_INTERRUPT:   return EP_TYPE_INTR;
-      default:                         return EP_TYPE_BULK;
+      CLEAR_IN_EP_INTR(i, STM32H7_USB_EPINT_CLEAR_ALL);
+      CLEAR_OUT_EP_INTR(i, STM32H7_USB_EPINT_CLEAR_ALL);
+    }
+}
+
+/* Modify DIEPCTLx/DOEPCTLx without echoing RW1S EPENA (or EPDIS unless set). */
+static void dwc2_modify_epctl(volatile uint32_t *reg,
+                              uint32_t clear_mask,
+                              uint32_t set_mask)
+{
+  uint32_t guard = USB_OTG_DIEPCTL_EPENA |
+                   (((set_mask & USB_OTG_DIEPCTL_EPDIS) == 0u)
+                      ? USB_OTG_DIEPCTL_EPDIS
+                      : 0u);
+
+  WRITE_REG(*reg, (READ_REG(*reg) & ~(guard | clear_mask)) | set_mask);
+}
+
+static void pop_one_rxflvl(stm32h7_usb_device_port *priv);
+
+typedef enum usb_poll_mode
+{
+  USB_POLL_CLR_2MS       = 0x0u,
+  USB_POLL_SET_5MS       = 0x3u, /* bit0: want_set, bit1: 5 ms */
+  USB_POLL_CLR_DRAIN_2MS = 0x4u, /* bit2: drain slave RXFLVL */
+  USB_POLL_SET_DRAIN_2MS = 0x5u, /* bit0: want_set, bit2: drain */
+  USB_POLL_DELAY_1US     = 0x8u  /* bit3: 1 us quiet DWT delay (no AHB reads) */
+} usb_poll_mode;
+
+static bool usb_poll_reg_dwt(stm32h7_usb_device_port *priv,
+                             volatile uint32_t *reg,
+                             uint32_t mask,
+                             usb_poll_mode mode)
+{
+  uint32_t timeout_us = ((mode & 0x2u) != 0u) ? 5000u
+                        : (((mode & 0x8u) != 0u) ? 1u : 2000u);
+  bool want_set = (mode & 0x1u) != 0u;
+  bool drain_rx = (mode & 0x4u) != 0u;
+  stm32h7_dwt_wait_t wait;
+  bool expired = false;
+
+  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
+                         timeout_us, 8192u);
+  for (;;)
+    {
+      if (mask != 0u && (((READ_REG(*reg) & mask) != 0u) == want_set))
+        {
+          return true;
+        }
+      if (expired)
+        {
+          return mask == 0u;
+        }
+      expired = stm32h7_dwt_wait_expired(&wait);
+      if (drain_rx)
+        {
+          if (!priv->hw_cfg->dma_enable &&
+              READ_BIT(priv->usb->GINTSTS, USB_OTG_GINTSTS_RXFLVL) != 0u)
+            {
+              pop_one_rxflvl(priv);
+            }
+        }
+      else
+        {
+          __NOP();
+        }
+    }
+}
+
+static inline void stm32h7_usb_pend_irq(const stm32h7_usb_device_port *priv)
+{
+  NVIC_SetPendingIRQ(priv->irqn);
+  /* ARM AN321 s4.3: ensure NVIC ISPR write completes before lock release. */
+  __DSB();
+}
+
+static inline void usb_notify_disconnect(stm32h7_usb_device_port *priv)
+{
+  os_usb_dev_port *owner = usb_owner(priv);
+
+  if (owner != NULL)
+    {
+      os_usb_udc_on_disconnect(owner);
+    }
+}
+
+static void usb_notify_fault_disconnect_once(stm32h7_usb_device_port *priv)
+{
+  if (usb_is_faulted(priv) &&
+      !__atomic_exchange_n(&priv->fault_notified, true, __ATOMIC_ACQ_REL))
+    {
+      usb_notify_disconnect(priv);
     }
 }
 
@@ -168,101 +320,102 @@ static inline os_usb_speed map_ll_speed(uint8_t ll_speed)
   return (ll_speed == USBD_HS_SPEED) ? OS_USB_SPEED_HIGH : OS_USB_SPEED_FULL;
 }
 
-static bool usb_wait_ahbidl_dwt(const stm32h7_usb_device_port *priv,
-                                uint32_t timeout_us)
+static inline bool usb_wait_ahbidl_dwt(stm32h7_usb_device_port *priv)
 {
-  USB_OTG_GlobalTypeDef *usb = priv->usb;
-  stm32h7_dwt_wait_t wait;
-
-  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                         timeout_us, 16384u);
-  while (READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_AHBIDL) == 0u &&
-         !stm32h7_dwt_wait_expired(&wait))
-    {
-      __NOP();
-    }
-
-  return READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_AHBIDL) != 0u;
+  return usb_poll_reg_dwt(priv, &priv->usb->GRSTCTL,
+                          USB_OTG_GRSTCTL_AHBIDL, USB_POLL_SET_5MS);
 }
 
-static bool usb_flush_tx_fifo_dwt(stm32h7_usb_device_port *priv, uint32_t num)
+static bool usb_grstctl_op_dwt(stm32h7_usb_device_port *priv,
+                               uint32_t write_val)
 {
-  USB_OTG_GlobalTypeDef *usb = priv->usb;
-  stm32h7_dwt_wait_t wait;
+  uint32_t poll_bit = write_val & (USB_OTG_GRSTCTL_CSRST |
+                                   USB_OTG_GRSTCTL_RXFFLSH |
+                                   USB_OTG_GRSTCTL_TXFFLSH);
 
-  if (!usb_wait_ahbidl_dwt(priv, 2000u))
+  if (!usb_wait_ahbidl_dwt(priv))
     {
       return false;
     }
 
-  WRITE_REG(usb->GRSTCTL,
-            USB_OTG_GRSTCTL_TXFFLSH |
-            ((num & UINT32_C(0x1F)) << USB_OTG_GRSTCTL_TXFNUM_Pos));
-  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                         2000u, 8192u);
-  while (READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_TXFFLSH) != 0u &&
-         !stm32h7_dwt_wait_expired(&wait))
-    {
-      __NOP();
-    }
-
-  return READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_TXFFLSH) == 0u;
+  WRITE_REG(priv->usb->GRSTCTL, write_val);
+  return usb_poll_reg_dwt(priv, &priv->usb->GRSTCTL, poll_bit, USB_POLL_CLR_2MS);
 }
 
-static bool usb_flush_rx_fifo_dwt(stm32h7_usb_device_port *priv)
+static inline bool usb_flush_tx_fifo_dwt(stm32h7_usb_device_port *priv,
+                                         uint32_t num)
 {
-  USB_OTG_GlobalTypeDef *usb = priv->usb;
-  stm32h7_dwt_wait_t wait;
+  return usb_grstctl_op_dwt(
+      priv,
+      USB_OTG_GRSTCTL_TXFFLSH |
+        ((num & UINT32_C(0x1F)) << USB_OTG_GRSTCTL_TXFNUM_Pos));
+}
 
-  if (!usb_wait_ahbidl_dwt(priv, 2000u))
+static inline bool usb_flush_rx_fifo_dwt(stm32h7_usb_device_port *priv)
+{
+  return usb_grstctl_op_dwt(priv, USB_OTG_GRSTCTL_RXFFLSH);
+}
+
+static bool usb_flush_fifos_dwt(stm32h7_usb_device_port *priv, bool flush_tx)
+{
+  bool ok = usb_flush_rx_fifo_dwt(priv);
+
+  if (flush_tx)
     {
-      return false;
+      ok = ok && usb_flush_tx_fifo_dwt(priv, STM32H7_USB_TXFIFO_FLUSH_ALL);
     }
-
-  WRITE_REG(usb->GRSTCTL, USB_OTG_GRSTCTL_RXFFLSH);
-  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                         2000u, 8192u);
-  while (READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_RXFFLSH) != 0u &&
-         !stm32h7_dwt_wait_expired(&wait))
-    {
-      __NOP();
-    }
-
-  return READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_RXFFLSH) == 0u;
+  return ok;
 }
 
 static void usb_isolate_hw_fault(stm32h7_usb_device_port *priv)
 {
   USB_OTG_GlobalTypeDef *usb = priv->usb;
   uintptr_t USBx_BASE = (uintptr_t)usb;
+  bool embedded_phy = (priv->hw_cfg != NULL &&
+                       priv->hw_cfg->phy_itface == USB_OTG_EMBEDDED_PHY);
+  uint32_t pass;
 
-  __atomic_fetch_add(&priv->abort_timeout_count, 1u, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&priv->hw_fault_count, 1u, __ATOMIC_RELAXED);
 
-  if (usb_wait_ahbidl_dwt(priv, 5000u))
+  /* Pass 0: quiesce pull-up & embedded FS PHY BEFORE CSRST (no D+ glitch).
+   * Pass 1: re-assert isolation + forced device mode AFTER CSRST.
+   */
+  for (pass = 0u; pass < 2u; pass++)
     {
-      stm32h7_dwt_wait_t wait;
-
-      WRITE_REG(usb->GRSTCTL, USB_OTG_GRSTCTL_CSRST);
-      stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                             2000u, 8192u);
-      while (READ_BIT(usb->GRSTCTL, USB_OTG_GRSTCTL_CSRST) != 0u &&
-             !stm32h7_dwt_wait_expired(&wait))
+      (void)USB_DisableGlobalInt(usb);
+      if (pass != 0u)
         {
-          __NOP();
+          SET_BIT(usb->GUSBCFG, USB_OTG_GUSBCFG_FDMOD);
+        }
+      SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_SDIS);
+      if (embedded_phy)
+        {
+          CLEAR_BIT(usb->GCCFG, USB_OTG_GCCFG_PWRDWN | USB_OTG_GCCFG_VBDEN);
         }
 
-      /* Wait >= 3 PHY cycles (~63 ns at 48 MHz) after CSRST clears */
-      stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                             1u, 64u);
-      while (!stm32h7_dwt_wait_expired(&wait))
+      if (pass == 0u &&
+          usb_grstctl_op_dwt(priv, USB_OTG_GRSTCTL_CSRST))
         {
-          __NOP();
+          /* Wait >= 1 us (>= 3 PHY cycles at 48 MHz) quietly with zero AHB reads */
+          (void)usb_poll_reg_dwt(priv, NULL, 0u, USB_POLL_DELAY_1US);
         }
     }
 
-  (void)USB_DisableGlobalInt(usb);
-  SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_SDIS);
   usb_set_faulted(priv, true);
+  if (priv->irq_attached &&
+      !__atomic_load_n(&priv->fault_notified, __ATOMIC_ACQUIRE))
+    {
+      stm32h7_usb_pend_irq(priv);
+    }
+}
+
+static void usb_reset_ep_xfer(USB_OTG_EPTypeDef *ep)
+{
+  ep->xfer_buff  = NULL;
+  ep->xfer_len   = 0u;
+  ep->xfer_count = 0u;
+  ep->xfer_size  = 0u;
+  ep->dma_addr   = 0u;
 }
 
 static void reset_ep_state(stm32h7_usb_device_port *priv)
@@ -277,15 +430,15 @@ static void reset_ep_state(stm32h7_usb_device_port *priv)
       priv->in_ep[i].is_in       = 1u;
       priv->in_ep[i].num         = i;
       priv->in_ep[i].tx_fifo_num = i;
-      priv->in_ep[i].type        = (i == 0u) ? EP_TYPE_CTRL : EP_TYPE_BULK;
-      priv->in_ep[i].maxpacket   = (i == 0u) ? USB_OTG_MAX_EP0_SIZE : 0u;
-
-      priv->out_ep[i].is_in       = 0u;
-      priv->out_ep[i].num         = i;
-      priv->out_ep[i].tx_fifo_num = 0u;
-      priv->out_ep[i].type        = (i == 0u) ? EP_TYPE_CTRL : EP_TYPE_BULK;
-      priv->out_ep[i].maxpacket   = (i == 0u) ? USB_OTG_MAX_EP0_SIZE : 0u;
+      priv->out_ep[i].num        = i;
+      if (i != 0u)
+        {
+          priv->in_ep[i].type  = EP_TYPE_BULK;
+          priv->out_ep[i].type = EP_TYPE_BULK;
+        }
     }
+  priv->in_ep[0].maxpacket  = USB_OTG_MAX_EP0_SIZE;
+  priv->out_ep[0].maxpacket = USB_OTG_MAX_EP0_SIZE;
 }
 
 #ifdef CONFIG_OS_DMA
@@ -305,24 +458,27 @@ static void usb_release_zlp_buffers(stm32h7_usb_device_port *priv)
   priv->zlp_rx_dma = 0u;
 }
 
-static os_result usb_resolve_or_alloc_zlp(uint8_t *static_buf,
-                                          size_t len,
-                                          uint8_t req_access,
-                                          bool clean_zero,
-                                          uint8_t **out_heap,
-                                          uintptr_t *out_dma)
+static os_status_code usb_resolve_or_alloc_zlp(const uint8_t *static_buf,
+                                              size_t len,
+                                              uint8_t req_access,
+                                              bool clean_zero,
+                                              uint8_t **out_heap,
+                                              uintptr_t *out_dma)
 {
-  uint8_t *buf;
+  uintptr_t sync_addr;
   uint8_t *heap_buf = NULL;
   uintptr_t dma_addr = 0u;
   os_result rc;
 
+  *out_heap = NULL;
+  *out_dma  = 0u;
+
   rc = os_dma_resolve_range(STM32H7_USB_OTG_DMA_MASTER_ID,
                             (uintptr_t)static_buf, len,
                             req_access, &dma_addr);
-  if (rc.code == OS_OK && stm32h7_addr_fits_u32(dma_addr, len))
+  if (rc.code == OS_OK && usb_dma_range_valid(dma_addr, len))
     {
-      buf = static_buf;
+      sync_addr = (uintptr_t)static_buf;
     }
   else
     {
@@ -334,63 +490,60 @@ static os_result usb_resolve_or_alloc_zlp(uint8_t *static_buf,
                         &dma_addr);
       if (rc.code != OS_OK)
         {
-          *out_heap = NULL;
-          *out_dma  = 0u;
-          return rc;
+          return rc.code;
         }
-      buf = heap_buf;
+      if (!usb_dma_range_valid(dma_addr, len))
+        {
+          (void)os_dma_free(heap_buf);
+          return OS_UNAVAILABLE;
+        }
+      if (clean_zero)
+        {
+          memset(heap_buf, 0, len);
+        }
+      sync_addr = (uintptr_t)heap_buf;
     }
 
-  if (clean_zero)
-    {
-      memset(buf, 0, len);
-      rc = os_dma_sync_range((uintptr_t)buf, len, OS_DMA_SYNC_CLEAN);
-    }
-  else
-    {
-      rc = os_dma_sync_range((uintptr_t)buf, len, OS_DMA_SYNC_INVALIDATE);
-    }
-
+  rc = os_dma_sync_range(sync_addr, len,
+                         clean_zero ? OS_DMA_SYNC_CLEAN : OS_DMA_SYNC_INVALIDATE);
   if (rc.code != OS_OK)
     {
       if (heap_buf != NULL)
         {
           (void)os_dma_free(heap_buf);
         }
-      *out_heap = NULL;
-      *out_dma  = 0u;
-      return rc;
+      return rc.code;
     }
 
   *out_heap = heap_buf;
   *out_dma  = dma_addr;
-  return OS_RESULT_OK;
+  return OS_OK;
 }
 
-static os_result usb_prepare_zlp_buffers(stm32h7_usb_device_port *priv)
+static os_status_code usb_prepare_zlp_buffers(stm32h7_usb_device_port *priv)
 {
-  os_result rc;
+  os_status_code err;
 
   usb_release_zlp_buffers(priv);
 
-  rc = usb_resolve_or_alloc_zlp(g_usb_zlp_tx_dummy, sizeof(g_usb_zlp_tx_dummy),
-                                OS_MEMORY_ACCESS_READ, true,
-                                &priv->zlp_tx_heap, &priv->zlp_tx_dma);
-  if (rc.code != OS_OK)
+  err = usb_resolve_or_alloc_zlp(g_usb_zlp_tx_dummy, sizeof(g_usb_zlp_tx_dummy),
+                                 OS_MEMORY_ACCESS_READ, true,
+                                 &priv->zlp_tx_heap, &priv->zlp_tx_dma);
+  if (err != OS_OK)
     {
-      return rc;
+      return err;
     }
 
-  rc = usb_resolve_or_alloc_zlp(g_usb_zlp_rx_dummy, sizeof(g_usb_zlp_rx_dummy),
-                                OS_MEMORY_ACCESS_WRITE, false,
-                                &priv->zlp_rx_heap, &priv->zlp_rx_dma);
-  if (rc.code != OS_OK)
+  err = usb_resolve_or_alloc_zlp(g_usb_zlp_rx_dummy, sizeof(g_usb_zlp_rx_dummy),
+                                 OS_MEMORY_ACCESS_WRITE, false,
+                                 &priv->zlp_rx_heap, &priv->zlp_rx_dma);
+  if (err != OS_OK)
     {
       usb_release_zlp_buffers(priv);
-      return rc;
+      return err;
     }
 
-  return OS_RESULT_OK;
+  return OS_OK;
 }
 #else
 static void usb_release_zlp_buffers(stm32h7_usb_device_port *priv)
@@ -401,14 +554,14 @@ static void usb_release_zlp_buffers(stm32h7_usb_device_port *priv)
   priv->zlp_rx_dma  = 0u;
 }
 
-static os_result usb_prepare_zlp_buffers(stm32h7_usb_device_port *priv)
+static os_status_code usb_prepare_zlp_buffers(stm32h7_usb_device_port *priv)
 {
   usb_release_zlp_buffers(priv);
-  return USB_HW_RES(OS_CONFIG_CONFLICT);
+  return OS_CONFIG_CONFLICT;
 }
 #endif
 
-static os_result wait_usb33_voltage_ready(void)
+static os_status_code wait_usb33_voltage_ready(void)
 {
   uint32_t start_tick = HAL_GetTick();
 
@@ -419,11 +572,11 @@ static os_result wait_usb33_voltage_ready(void)
     {
       if ((HAL_GetTick() - start_tick) >= STM32H7_USB33_TIMEOUT_MS)
         {
-          return USB_HW_RES(OS_TIMEOUT);
+          return OS_TIMEOUT;
         }
     }
 
-  return OS_RESULT_OK;
+  return OS_OK;
 }
 
 static void usb_select_crs_sync(
@@ -457,7 +610,7 @@ static void usb_program_fifos(USB_OTG_GlobalTypeDef *usb,
   for (i = 0u; i < cfg->tx_fifo_count; i++)
     {
       uint32_t fifo_words = cfg->tx_fifo_words[i];
-      uint32_t reg_val = (fifo_words << 16) | tx_offset;
+      uint32_t reg_val = (fifo_words << USB_OTG_DIEPTXF_INEPTXFD_Pos) | tx_offset;
 
       if (i == 0u)
         {
@@ -471,6 +624,84 @@ static void usb_program_fifos(USB_OTG_GlobalTypeDef *usb,
     }
 }
 
+static bool usb_quiesce_in_ep_dwt(stm32h7_usb_device_port *priv,
+                                  uint8_t epnum,
+                                  bool clear_stall);
+
+static void usb_quiesce_hw(stm32h7_usb_device_port *priv,
+                           bool clear_ep_ints,
+                           bool flush_fifos)
+{
+  USB_OTG_GlobalTypeDef *usb = priv->usb;
+  uintptr_t USBx_BASE = (uintptr_t)usb;
+  uint32_t ep_cnt = (priv->hw_cfg != NULL &&
+                     priv->hw_cfg->dev_endpoints <= STM32H7_USB_MAX_EPS)
+                      ? priv->hw_cfg->dev_endpoints
+                      : STM32H7_USB_MAX_EPS;
+  bool ahbidl_ok;
+
+  (void)USB_DisableGlobalInt(usb);
+  if (priv->irq_attached)
+    {
+      os_device_irq_disable(priv->dev);
+      (void)os_device_irq_detach(priv->dev, 0u);
+      priv->irq_attached = false;
+    }
+
+  (void)USB_DevDisconnect(usb);
+
+  WRITE_REG(usb->GINTMSK, 0u);
+  WRITE_REG(USBx_DEVICE->DIEPMSK, 0u);
+  WRITE_REG(USBx_DEVICE->DOEPMSK, 0u);
+  WRITE_REG(USBx_DEVICE->DAINTMSK, 0u);
+  WRITE_REG(USBx_DEVICE->DIEPEMPMSK, 0u);
+
+  {
+    bool dma_was_enabled =
+        (READ_BIT(usb->GAHBCFG, USB_OTG_GAHBCFG_DMAEN) != 0u);
+
+    ahbidl_ok = usb_wait_ahbidl_dwt(priv);
+    if (ahbidl_ok)
+      {
+        CLEAR_BIT(usb->GAHBCFG, USB_OTG_GAHBCFG_DMAEN);
+        if (flush_fifos && !usb_is_faulted(priv))
+          {
+            bool in_ok = true;
+            uint32_t i;
+
+            for (i = 0u; i < ep_cnt; i++)
+              {
+                if (!usb_quiesce_in_ep_dwt(priv, (uint8_t)i, false))
+                  {
+                    in_ok = false;
+                  }
+              }
+            (void)usb_flush_fifos_dwt(priv, in_ok);
+          }
+      }
+
+    if (clear_ep_ints)
+      {
+        usb_clear_all_ep_intrs(priv, ep_cnt);
+      }
+
+    if (priv->hw_cfg != NULL &&
+        priv->hw_cfg->phy_itface == USB_OTG_EMBEDDED_PHY)
+      {
+        CLEAR_BIT(usb->GCCFG, USB_OTG_GCCFG_PWRDWN | USB_OTG_GCCFG_VBDEN);
+      }
+
+    if (dma_was_enabled && !ahbidl_ok)
+      {
+        priv->zlp_leaked = true;
+      }
+    else if (!priv->zlp_leaked)
+      {
+        usb_release_zlp_buffers(priv);
+      }
+  }
+}
+
 /* =========================================================================
  * os_usb_udc_backend_ops Implementation (ST LL Plan A)
  * ========================================================================= */
@@ -482,39 +713,43 @@ static os_result stm32h7_usb_start(os_usb_udc_backend *hw,
   const struct stm32h7_usb_device_driver_config *cfg;
   USB_OTG_GlobalTypeDef *usb;
   USB_OTG_CfgTypeDef ll_cfg;
-  os_result res;
+  bool hw_touched = false;
+  os_status_code err = OS_OK;
 
   if (priv == NULL || priv->hw_cfg == NULL || priv->usb == NULL)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+      goto out;
     }
 
   if (priv->zlp_leaked)
     {
-      return USB_HW_RES(OS_IO_ERROR);
+      err = OS_IO_ERROR;
+      goto out;
     }
 
   cfg = priv->hw_cfg;
   usb = priv->usb;
 
-  if (cfg->dma_enable && setup_dma_addr == 0u)
-    {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
-    }
-
   if (cfg->dma_enable)
     {
-      res = usb_prepare_zlp_buffers(priv);
-      if (res.code != OS_OK)
+      if (!usb_dma_range_valid(setup_dma_addr,
+                               STM32H7_USB_SETUP_SLOTS * OS_USB_SETUP_PKT_BYTES))
         {
-          return res;
+          err = OS_INVALID_ARGUMENT;
+          goto out;
+        }
+      err = usb_prepare_zlp_buffers(priv);
+      if (err != OS_OK)
+        {
+          goto out;
         }
     }
 
   if (cfg->phy_itface == USB_OTG_EMBEDDED_PHY)
     {
-      res = wait_usb33_voltage_ready();
-      if (res.code != OS_OK)
+      err = wait_usb33_voltage_ready();
+      if (err != OS_OK)
         {
           goto fail;
         }
@@ -528,17 +763,31 @@ static os_result stm32h7_usb_start(os_usb_udc_backend *hw,
   ll_cfg.phy_itface          = cfg->phy_itface;
   ll_cfg.vbus_sensing_enable = cfg->vbus_sensing_enable ? 1u : 0u;
 
+  hw_touched = true;
   (void)USB_DisableGlobalInt(usb);
+  /* Clear PWRDWN & VBDEN before USB_CoreInit() (VBDEN survives CSRST and
+   * would otherwise pull D+ high during USB_SetCurrentMode()'s 10 ms delay).
+   */
+  CLEAR_BIT(usb->GCCFG, USB_OTG_GCCFG_PWRDWN | USB_OTG_GCCFG_VBDEN);
   if (USB_CoreInit(usb, ll_cfg) != HAL_OK ||
-      USB_SetCurrentMode(usb, USB_DEVICE_MODE) != HAL_OK ||
-      USB_DevInit(usb, ll_cfg) != HAL_OK)
+      USB_SetCurrentMode(usb, USB_DEVICE_MODE) != HAL_OK)
     {
-      res = USB_HW_RES(OS_IO_ERROR);
-      goto fail;
+      goto fail_io;
     }
+
+  /* Keep pull-up disconnected before and after USB_DevInit() (even under HW
+   * VBUS sensing) until FIFOs and IRQ listener are fully armed.
+   */
+  (void)USB_DevDisconnect(usb);
+  if (USB_DevInit(usb, ll_cfg) != HAL_OK)
+    {
+      goto fail_io;
+    }
+  (void)USB_DevDisconnect(usb);
 
   priv->hclk_hz = HAL_RCC_GetHCLKFreq();
   usb_set_faulted(priv, false);
+  __atomic_store_n(&priv->fault_notified, false, __ATOMIC_RELEASE);
 
   if (!cfg->dma_enable)
     {
@@ -548,122 +797,87 @@ static os_result stm32h7_usb_start(os_usb_udc_backend *hw,
   USB_MASK_INTERRUPT(usb,
                      USB_OTG_GINTMSK_IISOIXFRM | USB_OTG_GINTMSK_PXFRM_IISOOXFRM);
   usb_program_fifos(usb, cfg);
+  if (!usb_flush_fifos_dwt(priv, true))
+    {
+      goto fail_io;
+    }
 
   reset_ep_state(priv);
   (void)USB_ActivateEndpoint(usb, &priv->in_ep[0]);
   (void)USB_ActivateEndpoint(usb, &priv->out_ep[0]);
   if (!cfg->dma_enable)
     {
-      (void)USB_EP0_OutStart(usb, 0u, NULL);
+      uintptr_t USBx_BASE = (uintptr_t)usb;
+      WRITE_REG(USBx_OUTEP(0u)->DOEPTSIZ, dwc2_ep0_setup_tsiz());
     }
 
   if (!priv->irq_attached)
     {
-      res = os_device_irq_attach(priv->dev, 0u, &priv->irq_listener);
-      if (res.code != OS_OK)
+      err = os_device_irq_attach(priv->dev, 0u, &priv->irq_listener).code;
+      if (err != OS_OK)
         {
-          res = USB_HW_RES(res.code);
           goto fail;
         }
       priv->irq_attached = true;
     }
 
+  /* Leave NVIC disabled here: usb_dev.c owns os_device_irq_enable() after
+   * transitioning STARTING -> CONNECTED so early IRQs never fire prematurely.
+   */
   usb_set_started(priv, true);
   usb_select_crs_sync(cfg);
   (void)USB_DevConnect(usb);
   (void)USB_EnableGlobalInt(usb);
-  return OS_RESULT_OK;
+  goto out;
 
+fail_io:
+  err = OS_IO_ERROR;
 fail:
-  usb_release_zlp_buffers(priv);
-  return res;
+  if (hw_touched)
+    {
+      usb_quiesce_hw(priv, false, false);
+    }
+  else
+    {
+      usb_release_zlp_buffers(priv);
+    }
+out:
+  return usb_hw_res(err);
 }
 
 static void stm32h7_usb_stop(os_usb_udc_backend *hw)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
-  USB_OTG_GlobalTypeDef *usb;
-  uintptr_t USBx_BASE;
-  uint32_t ep_cnt;
-  uint32_t i;
-  bool ahbidl_ok;
 
   if (priv == NULL || priv->usb == NULL)
     {
       return;
     }
 
-  usb       = priv->usb;
-  USBx_BASE = (uintptr_t)usb;
-  ep_cnt    = (priv->hw_cfg != NULL &&
-               priv->hw_cfg->dev_endpoints <= STM32H7_USB_MAX_EPS)
-                ? priv->hw_cfg->dev_endpoints
-                : STM32H7_USB_MAX_EPS;
-
   /* Run disconnect/flush unlocked (usb_dev.c guarantees bus_ref == 0). */
   usb_set_started(priv, false);
-  (void)USB_DisableGlobalInt(usb);
-
-  if (priv->irq_attached)
-    {
-      os_device_irq_disable(priv->dev);
-      (void)os_device_irq_detach(priv->dev, 0u);
-      priv->irq_attached = false;
-    }
-
-  (void)USB_DevDisconnect(usb);
-
-  /* Explicit DWC2 mask/clear without unbounded LL FIFO flushes */
-  WRITE_REG(usb->GINTMSK, 0u);
-  WRITE_REG(USBx_DEVICE->DIEPMSK, 0u);
-  WRITE_REG(USBx_DEVICE->DOEPMSK, 0u);
-  WRITE_REG(USBx_DEVICE->DAINTMSK, 0u);
-  WRITE_REG(USBx_DEVICE->DIEPEMPMSK, 0u);
-  for (i = 0u; i < ep_cnt; i++)
-    {
-      CLEAR_IN_EP_INTR(i, STM32H7_USB_EPINT_CLEAR_ALL);
-      CLEAR_OUT_EP_INTR(i, STM32H7_USB_EPINT_CLEAR_ALL);
-    }
-
-  /* Wait DWT-bounded for AHB master idle before clearing DMAEN or flushing */
-  ahbidl_ok = usb_wait_ahbidl_dwt(priv, 5000u);
-  if (ahbidl_ok)
-    {
-      CLEAR_BIT(usb->GAHBCFG, USB_OTG_GAHBCFG_DMAEN);
-      if (!usb_is_faulted(priv))
-        {
-          (void)usb_flush_rx_fifo_dwt(priv);
-          (void)usb_flush_tx_fifo_dwt(priv, 0x10u);
-        }
-    }
-
-  if (priv->hw_cfg != NULL && priv->hw_cfg->dma_enable && !ahbidl_ok)
-    {
-      priv->zlp_leaked = true;
-    }
-  else if (!priv->zlp_leaked)
-    {
-      usb_release_zlp_buffers(priv);
-    }
+  usb_quiesce_hw(priv, true, true);
 }
 
 static os_result stm32h7_usb_set_address(os_usb_udc_backend *hw, uint8_t addr)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
+  os_status_code err;
 
   if (priv == NULL || priv->usb == NULL || addr > 127u)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
     }
-
-  if (usb_is_faulted(priv))
+  else if (usb_is_faulted(priv))
     {
-      return USB_HW_RES(OS_IO_ERROR);
+      err = OS_IO_ERROR;
+    }
+  else
+    {
+      err = (USB_SetDevAddress(priv->usb, addr) == HAL_OK) ? OS_OK : OS_IO_ERROR;
     }
 
-  return USB_SetDevAddress(priv->usb, addr) == HAL_OK
-           ? OS_RESULT_OK
-           : USB_HW_RES(OS_IO_ERROR);
+  return usb_hw_res(err);
 }
 
 static os_result stm32h7_usb_ep0_arm_setup(os_usb_udc_backend *hw,
@@ -671,77 +885,116 @@ static os_result stm32h7_usb_ep0_arm_setup(os_usb_udc_backend *hw,
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
   uintptr_t USBx_BASE;
+  USB_OTG_OUTEndpointTypeDef *outep0;
   uint32_t doepctl0;
   uint32_t doepint0;
   uint32_t doeptsiz0;
-  bool stupcnt_full;
+  os_status_code err = OS_OK;
 
-  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL)
+  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
+      (priv->hw_cfg->dma_enable &&
+       !usb_dma_range_valid(setup_dma_addr,
+                            STM32H7_USB_SETUP_SLOTS * OS_USB_SETUP_PKT_BYTES)))
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+      goto out;
     }
 
   if (usb_is_faulted(priv))
     {
-      return USB_HW_RES(OS_IO_ERROR);
+      err = OS_IO_ERROR;
+      goto out;
     }
 
-  if (priv->hw_cfg->dma_enable && setup_dma_addr == 0u)
-    {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
-    }
-
-  priv->out_ep[0].xfer_buff  = NULL;
-  priv->out_ep[0].xfer_len   = 0u;
-  priv->out_ep[0].xfer_size  = 0u;
-  priv->out_ep[0].xfer_count = 0u;
+  usb_reset_ep_xfer(&priv->out_ep[0]);
 
   USBx_BASE = (uintptr_t)priv->usb;
-  doepctl0  = READ_REG(USBx_OUTEP(0u)->DOEPCTL);
-  doepint0  = READ_REG(USBx_OUTEP(0u)->DOEPINT);
-  doeptsiz0 = READ_REG(USBx_OUTEP(0u)->DOEPTSIZ);
+  outep0    = USBx_OUTEP(0u);
+  doepctl0  = READ_REG(outep0->DOEPCTL);
+  doepint0  = READ_REG(outep0->DOEPINT);
+  doeptsiz0 = READ_REG(outep0->DOEPTSIZ);
 
-  /* Never rewind DOEPTSIZ0 / DOEPDMA0 while a new SETUP is already pending. */
-  if ((doepctl0 & USB_OTG_DOEPCTL_EPENA) != 0u &&
-      (doepint0 & (USB_OTG_DOEPINT_STPKTRX | USB_OTG_DOEPINT_STUP)) != 0u)
+  /* Never rewind DOEPTSIZ0 / DOEPDMA0 while a new SETUP is already pending
+   * (even if HW cleared DOEPCTL0.EPENA == 0 upon receiving SETUP).
+   */
+  if ((doepint0 & (USB_OTG_DOEPINT_STPKTRX | USB_OTG_DOEPINT_STUP)) != 0u)
     {
-      return OS_RESULT_OK;
+      goto out;
     }
 
-  stupcnt_full = (doeptsiz0 & USB_OTG_DOEPTSIZ_STUPCNT) ==
-                 (3u << USB_OTG_DOEPTSIZ_STUPCNT_Pos);
-
-  /* On STM32H7 (GSNPSID > 3.00a), ST LL USB_EP0_OutStart() silently skips
-   * reloading STUPCNT whenever EPENA == 1. Program DOEPTSIZ0 directly in both
-   * DMA and Slave modes (only setting EPENA|USBAEP in DMA mode).
+  /* On STM32H7 (GSNPSID > 3.00a), ST LL USB_EP0_OutStart() skips reloading
+   * STUPCNT whenever EPENA == 1. In DMA mode keep an active SETUP window in
+   * [sbase, sbase + 24) untouched while STUPCNT > 0 to avoid clobbering
+   * back-to-back SETUP DMA writes; reprogram only when idle, exhausted, or
+   * pointed outside the SETUP ring.
    */
   if (priv->hw_cfg->dma_enable)
     {
-      uint32_t dma_addr32 = (uint32_t)setup_dma_addr;
-      uint32_t doepdma0   = READ_REG(USBx_OUTEP(0u)->DOEPDMA);
+      uint32_t sbase    = (uint32_t)setup_dma_addr;
+      uint32_t doepdma0 = READ_REG(outep0->DOEPDMA);
+      uint32_t stupcnt  = (doeptsiz0 & USB_OTG_DOEPTSIZ_STUPCNT) >>
+                          USB_OTG_DOEPTSIZ_STUPCNT_Pos;
 
-      if ((doepctl0 & USB_OTG_DOEPCTL_EPENA) == 0u ||
-          doepdma0 != dma_addr32 ||
-          !stupcnt_full)
+      if ((doepctl0 & USB_OTG_DOEPCTL_EPENA) != 0u &&
+          stupcnt > 0u &&
+          doepdma0 >= sbase &&
+          (doepdma0 - sbase) <
+            (STM32H7_USB_SETUP_SLOTS * OS_USB_SETUP_PKT_BYTES))
         {
-          WRITE_REG(USBx_OUTEP(0u)->DOEPTSIZ,
-                    (USB_OTG_DOEPTSIZ_PKTCNT & (1u << 19)) |
-                    (3u * 8u) |
-                    USB_OTG_DOEPTSIZ_STUPCNT);
-          WRITE_REG(USBx_OUTEP(0u)->DOEPDMA, dma_addr32);
-          SET_BIT(USBx_OUTEP(0u)->DOEPCTL,
-                  USB_OTG_DOEPCTL_EPENA | USB_OTG_DOEPCTL_USBAEP);
+          goto out;
         }
+
+      WRITE_REG(outep0->DOEPTSIZ, dwc2_ep0_setup_tsiz());
+      WRITE_REG(outep0->DOEPDMA, sbase);
+      dwc2_modify_epctl(&outep0->DOEPCTL, 0u,
+                        USB_OTG_DOEPCTL_EPENA | USB_OTG_DOEPCTL_USBAEP);
     }
   else
     {
-      WRITE_REG(USBx_OUTEP(0u)->DOEPTSIZ,
-                (USB_OTG_DOEPTSIZ_PKTCNT & (1u << 19)) |
-                (3u * 8u) |
-                USB_OTG_DOEPTSIZ_STUPCNT);
+      WRITE_REG(outep0->DOEPTSIZ, dwc2_ep0_setup_tsiz());
     }
 
-  return OS_RESULT_OK;
+out:
+  return usb_hw_res(err);
+}
+
+static bool usb_disable_in_ep_dwt(stm32h7_usb_device_port *priv,
+                                  uint8_t epnum,
+                                  uint32_t extra_ctl_bit);
+
+static void stm32h7_usb_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr);
+
+static void usb_clear_ep_intr_and_empmsk(const stm32h7_usb_device_port *priv,
+                                         uint8_t epnum,
+                                         bool is_in)
+{
+  uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+
+  if (is_in)
+    {
+      CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
+      CLEAR_IN_EP_INTR(epnum, STM32H7_USB_EPINT_CLEAR_ALL);
+    }
+  else
+    {
+      CLEAR_OUT_EP_INTR(epnum, STM32H7_USB_EPINT_CLEAR_ALL);
+    }
+}
+
+static USB_OTG_EPTypeDef *usb_lookup_ep(stm32h7_usb_device_port *priv,
+                                        uint8_t ep_addr,
+                                        bool allow_ep0)
+{
+  uint8_t epnum = os_usb_ep_num(ep_addr);
+
+  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
+      epnum >= priv->hw_cfg->dev_endpoints || (!allow_ep0 && epnum == 0u))
+    {
+      return NULL;
+    }
+
+  return os_usb_ep_is_in(ep_addr) ? &priv->in_ep[epnum]
+                                  : &priv->out_ep[epnum];
 }
 
 static os_result stm32h7_usb_ep_open(os_usb_udc_backend *hw,
@@ -749,118 +1002,126 @@ static os_result stm32h7_usb_ep_open(os_usb_udc_backend *hw,
                                      os_usb_ep_type type,
                                      uint16_t mps)
 {
+  static const uint16_t k_max_mps[2][3] =
+  {
+    { 1023u,  64u,   64u }, /* FS: ISOC, BULK, INTR */
+    { 1024u, 512u, 1024u }  /* HS: ISOC, BULK, INTR */
+  };
   stm32h7_usb_device_port *priv = port_from_hw(hw);
+  USB_OTG_EPTypeDef *ep = usb_lookup_ep(priv, ep_addr, false);
   uint8_t epnum = os_usb_ep_num(ep_addr);
   bool is_in = os_usb_ep_is_in(ep_addr);
   uint8_t ll_speed;
   bool is_hs;
-  uint16_t max_mps;
-  USB_OTG_EPTypeDef *ep;
-  HAL_StatusTypeDef st;
+  uint32_t fifo_words;
+  os_status_code err;
 
-  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
-      epnum == 0u || epnum >= priv->hw_cfg->dev_endpoints || mps == 0u)
+  if (ep == NULL || mps == 0u)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+      goto done;
     }
 
   if (usb_is_faulted(priv))
     {
-      return USB_HW_RES(OS_IO_ERROR);
+      err = OS_IO_ERROR;
+      goto done;
     }
 
   if (type == OS_USB_EP_TYPE_CONTROL)
     {
-      return USB_HW_RES(OS_UNSUPPORTED);
+      err = OS_UNSUPPORTED;
+      goto done;
+    }
+
+  if ((uint32_t)type > (uint32_t)OS_USB_EP_TYPE_INTERRUPT)
+    {
+      err = OS_INVALID_ARGUMENT;
+      goto done;
     }
 
   ll_speed = USB_GetDevSpeed(priv->usb);
   if (ll_speed != USBD_HS_SPEED && ll_speed != USBD_FS_SPEED)
     {
-      return USB_HW_RES(OS_UNSUPPORTED);
+      err = OS_UNSUPPORTED;
+      goto done;
     }
 
   is_hs = (priv->hw_cfg->speed == USBD_HS_SPEED) &&
           (ll_speed == USBD_HS_SPEED);
-  switch (type)
+  if (mps > k_max_mps[is_hs ? 1u : 0u][(uint32_t)type - 1u])
     {
-      case OS_USB_EP_TYPE_BULK:
-        max_mps = is_hs ? 512u : 64u;
-        break;
-      case OS_USB_EP_TYPE_INTERRUPT:
-        max_mps = is_hs ? 1024u : 64u;
-        break;
-      case OS_USB_EP_TYPE_ISOCHRONOUS:
-        max_mps = is_hs ? 1024u : 1023u;
-        break;
-      default:
-        return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+      goto done;
     }
 
-  if (mps > max_mps)
+  fifo_words = is_in
+                 ? (((uint32_t)epnum < priv->hw_cfg->tx_fifo_count)
+                      ? priv->hw_cfg->tx_fifo_words[epnum]
+                      : 0u)
+                 : priv->hw_cfg->rx_fifo_words;
+  if ((((uint32_t)mps + 3u) / 4u) > fifo_words)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_CONFIG_CONFLICT;
+      goto done;
     }
 
-  if (is_in && ((uint32_t)epnum >= priv->hw_cfg->tx_fifo_count ||
-                (((uint32_t)mps + 3u) / 4u) > priv->hw_cfg->tx_fifo_words[epnum]))
-    {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
-    }
-
-  if (!is_in && (((uint32_t)mps + 3u) / 4u) > priv->hw_cfg->rx_fifo_words)
-    {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
-    }
-
-  ep = is_in ? &priv->in_ep[epnum] : &priv->out_ep[epnum];
   ep->num         = epnum;
   ep->is_in       = is_in ? 1u : 0u;
   ep->is_stall    = 0u;
-  ep->type        = map_os_ep_type(type);
+  ep->type        = (uint8_t)type;
   ep->maxpacket   = mps;
   ep->tx_fifo_num = is_in ? epnum : 0u;
-  ep->xfer_buff   = NULL;
-  ep->xfer_len    = 0u;
-  ep->xfer_count  = 0u;
-  ep->xfer_size   = 0u;
-  ep->dma_addr    = 0u;
+  usb_reset_ep_xfer(ep);
 
-  /* Clear any sticky hardware STALL bit before activating endpoint */
-  (void)USB_EPClearStall(priv->usb, ep);
-  st = USB_ActivateEndpoint(priv->usb, ep);
-  return st == HAL_OK ? OS_RESULT_OK : USB_HW_RES(OS_IO_ERROR);
+  /* Clear any sticky hardware STALL and stale interrupts before activating */
+  dwc2_modify_epctl(dwc2_epctl(priv->usb, epnum, is_in),
+                    USB_OTG_DIEPCTL_STALL, 0u);
+  usb_clear_ep_intr_and_empmsk(priv, epnum, is_in);
+  err = (USB_ActivateEndpoint(priv->usb, ep) == HAL_OK) ? OS_OK : OS_IO_ERROR;
+
+done:
+  return usb_hw_res(err);
 }
 
 static void stm32h7_usb_ep_close(os_usb_udc_backend *hw, uint8_t ep_addr)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
+  USB_OTG_EPTypeDef *ep = usb_lookup_ep(priv, ep_addr, false);
   uint8_t epnum = os_usb_ep_num(ep_addr);
   bool is_in = os_usb_ep_is_in(ep_addr);
-  USB_OTG_EPTypeDef *ep;
 
-  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
-      epnum == 0u || epnum >= priv->hw_cfg->dev_endpoints)
+  if (ep == NULL)
     {
       return;
     }
 
-  ep = is_in ? &priv->in_ep[epnum] : &priv->out_ep[epnum];
-  /* Populate num/is_in before LL calls so even a zeroed slot never hits EP0 */
-  ep->num   = epnum;
-  ep->is_in = is_in ? 1u : 0u;
   if (!usb_is_faulted(priv))
     {
-      (void)USB_EPClearStall(priv->usb, ep);
-      (void)USB_DeactivateEndpoint(priv->usb, ep);
+      uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+      volatile uint32_t *ctl = dwc2_epctl(priv->usb, epnum, is_in);
+
+      if (READ_BIT(*ctl, USB_OTG_DIEPCTL_EPENA) != 0u)
+        {
+          stm32h7_usb_ep_abort(hw, ep_addr);
+        }
+
+      if (!usb_is_faulted(priv))
+        {
+          uint32_t daint_bit = is_in ? (UINT32_C(1) << epnum)
+                                     : (UINT32_C(1) << (16u + epnum));
+          uint32_t clr = USB_OTG_DIEPCTL_USBAEP | USB_OTG_DIEPCTL_MPSIZ |
+                         USB_OTG_DIEPCTL_EPTYP  | USB_OTG_DIEPCTL_STALL |
+                         (is_in ? USB_OTG_DIEPCTL_TXFNUM : 0u);
+
+          CLEAR_BIT(USBx_DEVICE->DAINTMSK, daint_bit);
+          dwc2_modify_epctl(ctl, clr, 0u);
+          usb_clear_ep_intr_and_empmsk(priv, epnum, is_in);
+        }
     }
-  ep->is_stall   = 0u;
-  ep->maxpacket  = 0u;
-  ep->xfer_buff  = NULL;
-  ep->xfer_len   = 0u;
-  ep->xfer_count = 0u;
-  ep->xfer_size  = 0u;
-  ep->dma_addr   = 0u;
+  ep->is_stall  = 0u;
+  ep->maxpacket = 0u;
+  usb_reset_ep_xfer(ep);
 }
 
 static os_result stm32h7_usb_ep_stall(os_usb_udc_backend *hw,
@@ -868,114 +1129,186 @@ static os_result stm32h7_usb_ep_stall(os_usb_udc_backend *hw,
                                       bool stall)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
+  USB_OTG_EPTypeDef *ep = usb_lookup_ep(priv, ep_addr, true);
   uint8_t epnum = os_usb_ep_num(ep_addr);
   bool is_in = os_usb_ep_is_in(ep_addr);
-  USB_OTG_EPTypeDef *ep;
-  HAL_StatusTypeDef st;
+  os_status_code err;
 
-  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
-      epnum >= priv->hw_cfg->dev_endpoints)
+  if (ep == NULL)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+    }
+  else if (usb_is_faulted(priv))
+    {
+      err = OS_IO_ERROR;
+    }
+  else
+    {
+      uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+      volatile uint32_t *ctl = dwc2_epctl(priv->usb, epnum, is_in);
+      uint32_t clr = 0u;
+      uint32_t set = 0u;
+      bool write_ctl = true;
+
+      err = OS_OK;
+      if (stall)
+        {
+          if (is_in && epnum != 0u &&
+              READ_BIT(*ctl, USB_OTG_DIEPCTL_EPENA) != 0u)
+            {
+              CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
+              usb_reset_ep_xfer(ep);
+              /* RM0433 s57.17.6: active non-EP0 IN EP must set EPDIS with STALL. */
+              if (!usb_disable_in_ep_dwt(priv, epnum, USB_OTG_DIEPCTL_STALL) ||
+                  !usb_flush_tx_fifo_dwt(priv, (uint32_t)epnum))
+                {
+                  goto fail_fault;
+                }
+              CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_XFRC);
+              write_ctl = false;
+            }
+          else
+            {
+              set = USB_OTG_DIEPCTL_STALL;
+            }
+        }
+      else
+        {
+          if (is_in && epnum != 0u &&
+              READ_BIT(*ctl, USB_OTG_DIEPCTL_EPENA) == 0u &&
+              READ_BIT(USBx_INEP(epnum)->DIEPINT, USB_OTG_DIEPINT_EPDISD) != 0u)
+            {
+              if (!usb_flush_tx_fifo_dwt(priv, (uint32_t)epnum))
+                {
+                  goto fail_fault;
+                }
+              CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_EPDISD);
+            }
+          clr = USB_OTG_DIEPCTL_STALL;
+          if (epnum != 0u &&
+              (ep->type == EP_TYPE_BULK || ep->type == EP_TYPE_INTR))
+            {
+              set = USB_OTG_DIEPCTL_SD0PID_SEVNFRM;
+            }
+        }
+      ep->is_stall = stall ? 1u : 0u;
+      if (write_ctl)
+        {
+          dwc2_modify_epctl(ctl, clr, set);
+        }
     }
 
-  if (usb_is_faulted(priv))
-    {
-      return USB_HW_RES(OS_IO_ERROR);
-    }
+done:
+  return usb_hw_res(err);
 
-  ep = is_in ? &priv->in_ep[epnum] : &priv->out_ep[epnum];
-  ep->num      = epnum;
-  ep->is_in    = is_in ? 1u : 0u;
-  ep->is_stall = stall ? 1u : 0u;
-  st = stall ? USB_EPSetStall(priv->usb, ep) : USB_EPClearStall(priv->usb, ep);
-  return st == HAL_OK ? OS_RESULT_OK : USB_HW_RES(OS_IO_ERROR);
+fail_fault:
+  usb_isolate_hw_fault(priv);
+  err = OS_IO_ERROR;
+  goto done;
 }
 
 static bool stm32h7_usb_ep_is_stalled(os_usb_udc_backend *hw, uint8_t ep_addr)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
-  uint8_t epnum = os_usb_ep_num(ep_addr);
-  bool is_in = os_usb_ep_is_in(ep_addr);
+  USB_OTG_EPTypeDef *ep = usb_lookup_ep(priv, ep_addr, true);
 
-  if (priv == NULL || priv->hw_cfg == NULL ||
-      epnum >= priv->hw_cfg->dev_endpoints)
+  if (ep == NULL)
     {
       return false;
     }
 
-  if (usb_is_started(priv) && !usb_is_faulted(priv) && priv->usb != NULL)
+  if (usb_is_started(priv) && !usb_is_faulted(priv))
     {
-      uintptr_t USBx_BASE = (uintptr_t)priv->usb;
-      return is_in
-               ? (READ_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_STALL) != 0u)
-               : (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_STALL) != 0u);
+      return READ_BIT(*dwc2_epctl(priv->usb, os_usb_ep_num(ep_addr),
+                                  os_usb_ep_is_in(ep_addr)),
+                      USB_OTG_DIEPCTL_STALL) != 0u;
     }
 
-  return is_in ? (priv->in_ep[epnum].is_stall != 0u)
-               : (priv->out_ep[epnum].is_stall != 0u);
+  return ep->is_stall != 0u;
 }
 
+#define USB_SUBMIT_IN_FLAG  UINT32_C(0x100)
+#define USB_SUBMIT_DMA_FLAG UINT32_C(0x200)
+
 static os_result usb_ep_submit(os_usb_udc_backend *hw,
-                               uint8_t ep_addr,
-                               bool is_in,
-                               bool use_dma,
+                               uint32_t ep_flags,
                                uintptr_t buf_or_dma,
                                uint32_t len)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
-  uint8_t epnum = os_usb_ep_num(ep_addr);
-  USB_OTG_EPTypeDef *ep;
+  uint8_t ep_addr = (uint8_t)(ep_flags & UINT32_C(0xFF));
+  bool is_in      = (ep_flags & USB_SUBMIT_IN_FLAG) != 0u;
+  bool use_dma    = (ep_flags & USB_SUBMIT_DMA_FLAG) != 0u;
+  uint8_t epnum   = os_usb_ep_num(ep_addr);
+  USB_OTG_EPTypeDef *ep = usb_lookup_ep(priv, ep_addr, true);
   uintptr_t USBx_BASE;
+  uint32_t pktcnt;
+  os_status_code err = OS_OK;
   HAL_StatusTypeDef st;
 
-  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
+  if (ep == NULL ||
       priv->hw_cfg->dma_enable != use_dma ||
       os_usb_ep_is_in(ep_addr) != is_in ||
-      epnum >= priv->hw_cfg->dev_endpoints ||
       (len > 0u && buf_or_dma == 0u))
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+      goto done;
     }
 
   if (usb_is_faulted(priv))
     {
-      return USB_HW_RES(OS_IO_ERROR);
+      err = OS_IO_ERROR;
+      goto done;
     }
 
-  ep = is_in ? &priv->in_ep[epnum] : &priv->out_ep[epnum];
   if (!usb_is_started(priv) || ep->maxpacket == 0u)
     {
-      return USB_HW_RES(OS_DISCONNECTED);
+      err = OS_DISCONNECTED;
+      goto done;
     }
 
   USBx_BASE = (uintptr_t)priv->usb;
-  if (epnum >= 1u)
+  if (epnum >= 1u &&
+      READ_BIT(*dwc2_epctl(priv->usb, epnum, is_in), USB_OTG_DIEPCTL_EPENA) != 0u)
     {
-      bool active = is_in
-          ? (READ_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_EPENA) != 0u)
-          : (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u);
-      if (active)
-        {
-          return USB_HW_RES(OS_BUSY);
-        }
+      err = OS_BUSY;
+      goto done;
     }
 
-  if (use_dma && !is_in)
+  pktcnt = dwc2_xfer_pktcnt(epnum, ep->type, len, ep->maxpacket, !is_in);
+  if (pktcnt == 0u)
     {
-      if (len == 0u && ep->maxpacket > STM32H7_USB_ZLP_RX_DUMMY_BYTES)
-        {
-          return USB_HW_RES(OS_INVALID_ARGUMENT);
-        }
-      if (epnum != 0u && len > 0u && (len % ep->maxpacket) != 0u)
-        {
-          return USB_HW_RES(OS_INVALID_ARGUMENT);
-        }
+      err = OS_INVALID_ARGUMENT;
+      goto done;
     }
 
-  if (!dwc2_xfer_fits_hw(epnum, len, ep->maxpacket, !is_in))
+  if (use_dma)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      size_t dma_span = (!is_in && epnum == 0u) ? (size_t)ep->maxpacket
+                                                : (size_t)len;
+
+      if ((!is_in && ((len == 0u && ep->maxpacket > STM32H7_USB_ZLP_RX_DUMMY_BYTES) ||
+                      (epnum != 0u && len > 0u && (len % ep->maxpacket) != 0u))) ||
+          (len > 0u && !usb_dma_range_valid(buf_or_dma, dma_span)))
+        {
+          err = OS_INVALID_ARGUMENT;
+          goto done;
+        }
+    }
+  else if (is_in && ep->type == EP_TYPE_ISOC &&
+           ((uint32_t)epnum >= priv->hw_cfg->tx_fifo_count ||
+            len > ((uint32_t)priv->hw_cfg->tx_fifo_words[epnum] * 4u)))
+    {
+      err = OS_INVALID_ARGUMENT;
+      goto done;
+    }
+
+  /* Pending EP0 SETUP supersedes Status/Data OUT (DMA & Slave); do not clobber EP0 OUT. */
+  if (epnum == 0u && !is_in &&
+      READ_BIT(USBx_OUTEP(0u)->DOEPINT,
+               USB_OTG_DOEPINT_STUP | USB_OTG_DOEPINT_STPKTRX) != 0u)
+    {
+      goto done;
     }
 
   if (use_dma)
@@ -985,7 +1318,8 @@ static os_result usb_ep_submit(os_usb_udc_backend *hw,
                              : buf_or_dma;
       if (dma_addr == 0u)
         {
-          return USB_HW_RES(OS_UNAVAILABLE);
+          err = OS_UNAVAILABLE;
+          goto done;
         }
       /* ST LL USB_EPStartXfer reads dma_addr (IN) vs xfer_buff (OUT) */
       ep->dma_addr  = (uint32_t)dma_addr;
@@ -997,11 +1331,54 @@ static os_result usb_ep_submit(os_usb_udc_backend *hw,
       ep->xfer_buff = (uint8_t *)buf_or_dma;
     }
 
+  /* Keep STUPCNT > 0 before USB_EPStartXfer() sets EPENA on EP0 OUT so a
+   * preemptive SETUP during DATA_OUT/STATUS_OUT is never dropped (DMA & Slave).
+   */
+  if (epnum == 0u && !is_in)
+    {
+      SET_BIT(USBx_OUTEP(0u)->DOEPTSIZ,
+              STM32H7_USB_SETUP_SLOTS << USB_OTG_DOEPTSIZ_STUPCNT_Pos);
+    }
+
   ep->xfer_len   = len;
   ep->xfer_count = 0u;
   if (!is_in)
     {
       ep->xfer_size = (len == 0u) ? ep->maxpacket : len;
+    }
+  else if (epnum != 0u && ep->type == EP_TYPE_ISOC)
+    {
+      USB_OTG_INEndpointTypeDef *inep = USBx_INEP(epnum);
+
+      if (!use_dma)
+        {
+          /* Direct Slave ISOC IN arming avoids ST LL USB_EPStartXfer()'s
+           * post-EPENA bare RMW on DIEPCTL parity bits (ll_usb.c:818-837).
+           */
+          uint32_t parity = ((READ_REG(USBx_DEVICE->DSTS) &
+                              (UINT32_C(1) << USB_OTG_DSTS_FNSOF_Pos)) == 0u)
+                              ? USB_OTG_DIEPCTL_SODDFRM
+                              : USB_OTG_DIEPCTL_SD0PID_SEVNFRM;
+
+          WRITE_REG(inep->DIEPTSIZ,
+                    (pktcnt << USB_OTG_DIEPTSIZ_MULCNT_Pos) |
+                    (pktcnt << USB_OTG_DIEPTSIZ_PKTCNT_Pos) | len);
+          dwc2_modify_epctl(&inep->DIEPCTL, 0u,
+                            USB_OTG_DIEPCTL_CNAK | USB_OTG_DIEPCTL_EPENA | parity);
+          if (len > 0u)
+            {
+              (void)USB_WritePacket(priv->usb, ep->xfer_buff, epnum,
+                                    (uint16_t)len, 0u);
+              ep->xfer_count = len;
+            }
+          goto done;
+        }
+      if (len == 0u)
+        {
+          /* ST LL USB_EPStartXfer() leaves DIEPTSIZ.MULCNT untouched on ZLP */
+          MODIFY_REG(inep->DIEPTSIZ, USB_OTG_DIEPTSIZ_MULCNT,
+                     UINT32_C(1) << USB_OTG_DIEPTSIZ_MULCNT_Pos);
+        }
     }
 
   st = USB_EPStartXfer(priv->usb, ep, use_dma ? 1u : 0u);
@@ -1010,12 +1387,14 @@ static os_result usb_ep_submit(os_usb_udc_backend *hw,
       /* Restore caller max_len (ST LL overwrites ep->xfer_len = 64 on EP0) */
       ep->xfer_len = len;
     }
-  else if (!use_dma && ep->type == EP_TYPE_ISOC && st == HAL_OK)
+
+  if (st != HAL_OK)
     {
-      ep->xfer_count = len;
+      err = OS_IO_ERROR;
     }
 
-  return st == HAL_OK ? OS_RESULT_OK : USB_HW_RES(OS_IO_ERROR);
+done:
+  return usb_hw_res(err);
 }
 
 static os_result stm32h7_usb_ep_tx_irq(os_usb_udc_backend *hw,
@@ -1023,7 +1402,8 @@ static os_result stm32h7_usb_ep_tx_irq(os_usb_udc_backend *hw,
                                        const uint8_t *buf,
                                        uint32_t len)
 {
-  return usb_ep_submit(hw, ep_in, true, false, (uintptr_t)buf, len);
+  return usb_ep_submit(hw, (uint32_t)ep_in | USB_SUBMIT_IN_FLAG,
+                       (uintptr_t)buf, len);
 }
 
 static os_result stm32h7_usb_ep_rx_irq(os_usb_udc_backend *hw,
@@ -1031,7 +1411,7 @@ static os_result stm32h7_usb_ep_rx_irq(os_usb_udc_backend *hw,
                                        uint8_t *buf,
                                        uint32_t max_len)
 {
-  return usb_ep_submit(hw, ep_out, false, false, (uintptr_t)buf, max_len);
+  return usb_ep_submit(hw, (uint32_t)ep_out, (uintptr_t)buf, max_len);
 }
 
 static os_result stm32h7_usb_ep_tx_dma(os_usb_udc_backend *hw,
@@ -1039,7 +1419,9 @@ static os_result stm32h7_usb_ep_tx_dma(os_usb_udc_backend *hw,
                                        uintptr_t safe_dma_addr,
                                        uint32_t len)
 {
-  return usb_ep_submit(hw, ep_in, true, true, safe_dma_addr, len);
+  return usb_ep_submit(hw,
+                       (uint32_t)ep_in | USB_SUBMIT_IN_FLAG | USB_SUBMIT_DMA_FLAG,
+                       safe_dma_addr, len);
 }
 
 static os_result stm32h7_usb_ep_rx_dma(os_usb_udc_backend *hw,
@@ -1047,53 +1429,62 @@ static os_result stm32h7_usb_ep_rx_dma(os_usb_udc_backend *hw,
                                        uintptr_t safe_dma_addr,
                                        uint32_t max_len)
 {
-  return usb_ep_submit(hw, ep_out, false, true, safe_dma_addr, max_len);
+  return usb_ep_submit(hw, (uint32_t)ep_out | USB_SUBMIT_DMA_FLAG,
+                       safe_dma_addr, max_len);
 }
 
-static void pop_one_rxflvl(stm32h7_usb_device_port *priv);
+static inline bool usb_in_nak_done(const USB_OTG_INEndpointTypeDef *inep)
+{
+  uint32_t ctl = READ_REG(inep->DIEPCTL);
+
+  return (ctl & USB_OTG_DIEPCTL_NAKSTS) != 0u ||
+         (ctl & USB_OTG_DIEPCTL_EPENA) == 0u ||
+         READ_BIT(inep->DIEPINT, USB_OTG_DIEPINT_INEPNE) != 0u;
+}
 
 static bool usb_set_in_nak_and_wait_dwt(stm32h7_usb_device_port *priv,
                                         uint8_t epnum)
 {
   uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+  USB_OTG_INEndpointTypeDef *inep = USBx_INEP(epnum);
   stm32h7_dwt_wait_t wait;
 
-  SET_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
-  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                         2000u, 8192u);
-  while (READ_BIT(USBx_INEP(epnum)->DIEPINT, USB_OTG_DIEPINT_INEPNE) == 0u &&
-         !stm32h7_dwt_wait_expired(&wait))
+  /* DWC2 (RM0433 s57.17.6): writing SNAK when NAKSTS is already 1 or when
+   * EPENA == 0 does not assert DIEPINT.INEPNE. Fast-path when already NAK.
+   */
+  if (READ_BIT(inep->DIEPCTL, USB_OTG_DIEPCTL_NAKSTS) == 0u)
     {
-      __NOP();
-    }
+      bool expired = false;
 
-  if (READ_BIT(USBx_INEP(epnum)->DIEPINT, USB_OTG_DIEPINT_INEPNE) == 0u)
-    {
-      return false;
+      CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_INEPNE);
+      dwc2_modify_epctl(&inep->DIEPCTL, 0u, USB_OTG_DIEPCTL_SNAK);
+      stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(), 2000u, 8192u);
+      while (!usb_in_nak_done(inep))
+        {
+          if (expired)
+            {
+              return false;
+            }
+          expired = stm32h7_dwt_wait_expired(&wait);
+          __NOP();
+        }
     }
 
   CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_INEPNE);
   return true;
 }
 
-static bool usb_disable_in_ep_dwt(stm32h7_usb_device_port *priv, uint8_t epnum)
+static bool usb_disable_in_ep_dwt(stm32h7_usb_device_port *priv,
+                                  uint8_t epnum,
+                                  uint32_t extra_ctl_bit)
 {
   uintptr_t USBx_BASE = (uintptr_t)priv->usb;
-  stm32h7_dwt_wait_t wait;
+  USB_OTG_INEndpointTypeDef *inep = USBx_INEP(epnum);
 
-  SET_BIT(USBx_INEP(epnum)->DIEPCTL,
-          USB_OTG_DIEPCTL_EPDIS | USB_OTG_DIEPCTL_SNAK);
-  stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                         2000u, 8192u);
-  while (READ_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_EPENA) != 0u &&
-         READ_BIT(USBx_INEP(epnum)->DIEPINT, USB_OTG_DIEPINT_EPDISD) == 0u &&
-         !stm32h7_dwt_wait_expired(&wait))
-    {
-      __NOP();
-    }
-
-  if (READ_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_EPENA) != 0u &&
-      READ_BIT(USBx_INEP(epnum)->DIEPINT, USB_OTG_DIEPINT_EPDISD) == 0u)
+  CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_EPDISD);
+  dwc2_modify_epctl(&inep->DIEPCTL, 0u, USB_OTG_DIEPCTL_EPDIS | extra_ctl_bit);
+  if (!usb_poll_reg_dwt(priv, &inep->DIEPCTL, USB_OTG_DIEPCTL_EPENA,
+                        USB_POLL_CLR_2MS))
     {
       return false;
     }
@@ -1102,153 +1493,140 @@ static bool usb_disable_in_ep_dwt(stm32h7_usb_device_port *priv, uint8_t epnum)
   return true;
 }
 
-static void usb_drain_rxflvl_if_slave(stm32h7_usb_device_port *priv)
-{
-  if (!priv->hw_cfg->dma_enable &&
-      READ_BIT(priv->usb->GINTSTS, USB_OTG_GINTSTS_RXFLVL) != 0u)
-    {
-      pop_one_rxflvl(priv);
-    }
-}
-
-static void usb_abort_out_ep_nonzero(stm32h7_usb_device_port *priv,
-                                     uint8_t epnum,
-                                     USB_OTG_EPTypeDef *ep)
+static bool usb_abort_out_ep_nonzero(stm32h7_usb_device_port *priv,
+                                     uint8_t epnum)
 {
   USB_OTG_GlobalTypeDef *usb = priv->usb;
   uintptr_t USBx_BASE = (uintptr_t)usb;
-  stm32h7_dwt_wait_t wait;
+  USB_OTG_OUTEndpointTypeDef *outep = USBx_OUTEP(epnum);
 
-  if (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u)
+  if (READ_BIT(outep->DOEPCTL, USB_OTG_DOEPCTL_EPENA) == 0u)
     {
-      ep->xfer_buff  = NULL;
-      ep->xfer_len   = 0u;
-      ep->xfer_count = 0u;
-      ep->xfer_size  = 0u;
-      ep->dma_addr   = 0u;
-
-      SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_SGONAK);
-      stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                             2000u, 8192u);
-      while (READ_BIT(usb->GINTSTS, USB_OTG_GINTSTS_BOUTNAKEFF) == 0u &&
-             !stm32h7_dwt_wait_expired(&wait))
-        {
-          usb_drain_rxflvl_if_slave(priv);
-        }
-
-      if (READ_BIT(usb->GINTSTS, USB_OTG_GINTSTS_BOUTNAKEFF) == 0u)
-        {
-          SET_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
-          usb_isolate_hw_fault(priv);
-          return;
-        }
-
-      if (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u)
-        {
-          SET_BIT(USBx_OUTEP(epnum)->DOEPCTL,
-                  USB_OTG_DOEPCTL_EPDIS | USB_OTG_DOEPCTL_SNAK);
-          stm32h7_dwt_wait_begin(&wait, stm32h7_variant_core_clock_hz(),
-                                 2000u, 8192u);
-          while (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u &&
-                 READ_BIT(USBx_OUTEP(epnum)->DOEPINT, USB_OTG_DOEPINT_EPDISD) == 0u &&
-                 !stm32h7_dwt_wait_expired(&wait))
-            {
-              usb_drain_rxflvl_if_slave(priv);
-            }
-
-          if (READ_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u &&
-              READ_BIT(USBx_OUTEP(epnum)->DOEPINT, USB_OTG_DOEPINT_EPDISD) == 0u)
-            {
-              usb_isolate_hw_fault(priv);
-              return;
-            }
-          CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_EPDISD);
-        }
-      else
-        {
-          SET_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
-        }
-
-      SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_CGONAK);
+      return true;
     }
 
-  CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_XFRC);
+  SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_SGONAK);
+  if (!usb_poll_reg_dwt(priv, &usb->GINTSTS,
+                        USB_OTG_GINTSTS_BOUTNAKEFF,
+                        USB_POLL_SET_DRAIN_2MS))
+    {
+      dwc2_modify_epctl(&outep->DOEPCTL, 0u, USB_OTG_DOEPCTL_SNAK);
+      return false;
+    }
+
+  if (READ_BIT(outep->DOEPCTL, USB_OTG_DOEPCTL_EPENA) != 0u)
+    {
+      CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_EPDISD);
+      dwc2_modify_epctl(&outep->DOEPCTL, 0u,
+                        USB_OTG_DOEPCTL_EPDIS | USB_OTG_DOEPCTL_SNAK);
+      if (!usb_poll_reg_dwt(priv, &outep->DOEPCTL,
+                            USB_OTG_DOEPCTL_EPENA,
+                            USB_POLL_CLR_DRAIN_2MS))
+        {
+          return false;
+        }
+      CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_EPDISD);
+    }
+  else
+    {
+      dwc2_modify_epctl(&outep->DOEPCTL, 0u, USB_OTG_DOEPCTL_SNAK);
+    }
+
+  SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_CGONAK);
+  return true;
+}
+
+static bool usb_quiesce_in_ep_dwt(stm32h7_usb_device_port *priv,
+                                  uint8_t epnum,
+                                  bool clear_stall)
+{
+  uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+  USB_OTG_INEndpointTypeDef *inep = USBx_INEP(epnum);
+
+  if (clear_stall)
+    {
+      dwc2_modify_epctl(&inep->DIEPCTL, USB_OTG_DIEPCTL_STALL, 0u);
+    }
+
+  if (READ_BIT(inep->DIEPCTL, USB_OTG_DIEPCTL_EPENA) != 0u)
+    {
+      if (!usb_set_in_nak_and_wait_dwt(priv, epnum))
+        {
+          return false;
+        }
+      if (epnum != 0u &&
+          READ_BIT(inep->DIEPCTL, USB_OTG_DIEPCTL_EPENA) != 0u)
+        {
+          return usb_disable_in_ep_dwt(priv, epnum, USB_OTG_DIEPCTL_SNAK);
+        }
+    }
+  else if (epnum == 0u)
+    {
+      dwc2_modify_epctl(&inep->DIEPCTL, 0u, USB_OTG_DIEPCTL_SNAK);
+      CLEAR_IN_EP_INTR(0u, USB_OTG_DIEPINT_INEPNE);
+    }
+
+  return true;
 }
 
 static void stm32h7_usb_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
 {
   stm32h7_usb_device_port *priv = port_from_hw(hw);
+  USB_OTG_EPTypeDef *ep = usb_lookup_ep(priv, ep_addr, true);
   uint8_t epnum = os_usb_ep_num(ep_addr);
   bool is_in = os_usb_ep_is_in(ep_addr);
-  USB_OTG_GlobalTypeDef *usb;
   uintptr_t USBx_BASE;
-  USB_OTG_EPTypeDef *ep;
 
-  if (priv == NULL || priv->usb == NULL || priv->hw_cfg == NULL ||
-      epnum >= priv->hw_cfg->dev_endpoints)
+  if (ep == NULL)
     {
       return;
     }
 
-  usb       = priv->usb;
-  USBx_BASE = (uintptr_t)usb;
-  ep        = is_in ? &priv->in_ep[epnum] : &priv->out_ep[epnum];
+  USBx_BASE = (uintptr_t)priv->usb;
+  usb_reset_ep_xfer(ep);
 
   if (usb_is_faulted(priv))
     {
-      ep->xfer_buff  = NULL;
-      ep->xfer_len   = 0u;
-      ep->xfer_count = 0u;
-      ep->xfer_size  = 0u;
-      ep->dma_addr   = 0u;
       return;
     }
 
-  if (is_in)
-    {
-      bool ok;
+  {
+    bool ok = true;
 
-      CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
-      if (epnum == 0u)
-        {
-          ok = usb_set_in_nak_and_wait_dwt(priv, 0u) &&
-               usb_flush_tx_fifo_dwt(priv, 0u);
-        }
-      else if (READ_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_EPENA) != 0u)
-        {
-          ok = usb_set_in_nak_and_wait_dwt(priv, epnum) &&
-               usb_disable_in_ep_dwt(priv, epnum) &&
-               usb_flush_tx_fifo_dwt(priv, (uint32_t)epnum);
-        }
-      else
-        {
-          ok = usb_flush_tx_fifo_dwt(priv, (uint32_t)epnum);
-        }
+    if (is_in)
+      {
+        CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
+        ok = usb_quiesce_in_ep_dwt(priv, epnum, false) &&
+             usb_flush_tx_fifo_dwt(priv, (uint32_t)epnum);
+        if (ok)
+          {
+            CLEAR_IN_EP_INTR(epnum,
+                             USB_OTG_DIEPINT_XFRC | USB_OTG_DIEPINT_EPDISD);
+          }
+      }
+    else
+      {
+        if (epnum == 0u)
+          {
+            dwc2_modify_epctl(&USBx_OUTEP(0u)->DOEPCTL, 0u,
+                              USB_OTG_DOEPCTL_SNAK);
+          }
+        else
+          {
+            ok = usb_abort_out_ep_nonzero(priv, epnum);
+          }
+        if (ok)
+          {
+            CLEAR_OUT_EP_INTR(epnum,
+                              USB_OTG_DOEPINT_XFRC | USB_OTG_DOEPINT_EPDISD);
+          }
+      }
 
-      if (!ok)
-        {
-          usb_isolate_hw_fault(priv);
-        }
-      else
-        {
-          CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_XFRC);
-        }
-    }
-  else if (epnum == 0u)
-    {
-      SET_BIT(USBx_OUTEP(0u)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
-      CLEAR_OUT_EP_INTR(0u, USB_OTG_DOEPINT_XFRC);
-    }
-  else
-    {
-      usb_abort_out_ep_nonzero(priv, epnum, ep);
-    }
-
-  ep->xfer_buff  = NULL;
-  ep->xfer_len   = 0u;
-  ep->xfer_count = 0u;
-  ep->xfer_size  = 0u;
-  ep->dma_addr   = 0u;
+    if (!ok)
+      {
+        usb_isolate_hw_fault(priv);
+      }
+  }
 }
 
 static const os_usb_udc_backend_ops g_stm32h7_usb_ops_dma =
@@ -1289,29 +1667,10 @@ static const os_usb_udc_backend_ops g_stm32h7_usb_ops_irq =
  * Unified ST LL DWC2 Interrupt Service Routine (Zero HAL_PCD_IRQHandler)
  * ========================================================================= */
 
-static void usb_handle_ahberr(stm32h7_usb_device_port *priv, uint8_t ep_addr)
+static void usb_handle_ahberr(stm32h7_usb_device_port *priv)
 {
-  uintptr_t USBx_BASE = (uintptr_t)priv->usb;
-  uint8_t epnum = os_usb_ep_num(ep_addr);
-  bool is_in = os_usb_ep_is_in(ep_addr);
-  os_usb_dev_port *owner = usb_owner(priv);
-
-  if (is_in)
-    {
-      CLEAR_BIT(USBx_DEVICE->DAINTMSK, UINT32_C(1) << epnum);
-      SET_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
-    }
-  else
-    {
-      CLEAR_BIT(USBx_DEVICE->DAINTMSK, UINT32_C(1) << (16u + epnum));
-      SET_BIT(USBx_OUTEP(epnum)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
-    }
-
   __atomic_fetch_add(&priv->ahberr_count, 1u, __ATOMIC_RELAXED);
-  if (owner != NULL)
-    {
-      os_usb_udc_on_disconnect(owner);
-    }
+  usb_isolate_hw_fault(priv);
 }
 
 static void drain_rxfifo_bytes(const USB_OTG_GlobalTypeDef *usb, uint32_t bcnt)
@@ -1352,6 +1711,12 @@ static void pop_one_rxflvl(stm32h7_usb_device_port *priv)
           else
             {
               drain_rxfifo_bytes(usb, bcnt);
+              if (ep->xfer_size != 0u)
+                {
+                  ep->xfer_count = (UINT32_MAX - ep->xfer_count < bcnt)
+                                     ? UINT32_MAX
+                                     : (ep->xfer_count + bcnt);
+                }
             }
         }
       else if (pktsts == STS_SETUP_UPDT)
@@ -1417,16 +1782,18 @@ static void write_empty_tx_fifo(stm32h7_usb_device_port *priv, uint32_t epnum)
 
   if (ep->xfer_count >= ep->xfer_len)
     {
-      CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << (epnum & EP_ADDR_MSK));
+      CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
     }
 }
 
 static void handle_oep_xfrc(stm32h7_usb_device_port *priv,
+                            os_usb_dev_port *owner,
                             uint32_t epnum,
                             bool use_dma)
 {
   uintptr_t USBx_BASE = (uintptr_t)priv->usb;
-  uint32_t raw_doepint = READ_REG(USBx_OUTEP(epnum)->DOEPINT);
+  USB_OTG_OUTEndpointTypeDef *outep = USBx_OUTEP(epnum);
+  uint32_t raw_doepint = READ_REG(outep->DOEPINT);
 
   CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_XFRC);
   if ((raw_doepint & USB_OTG_DOEPINT_STPKTRX) != 0u)
@@ -1451,20 +1818,8 @@ static void handle_oep_xfrc(stm32h7_usb_device_port *priv,
 
     if (use_dma)
       {
-        uint32_t rem = READ_REG(USBx_OUTEP(epnum)->DOEPTSIZ) &
-                       USB_OTG_DOEPTSIZ_XFRSIZ;
-        if (ep->xfer_len == 0u)
-          {
-            xferred = 0u;
-          }
-        else
-          {
-            xferred = (ep->xfer_size >= rem) ? (ep->xfer_size - rem) : 0u;
-            if (xferred > ep->xfer_len)
-              {
-                xferred = ep->xfer_len;
-              }
-          }
+        uint32_t rem = READ_REG(outep->DOEPTSIZ) & USB_OTG_DOEPTSIZ_XFRSIZ;
+        xferred = (ep->xfer_size >= rem) ? (ep->xfer_size - rem) : 0u;
         ep->xfer_count = xferred;
       }
     else
@@ -1472,32 +1827,24 @@ static void handle_oep_xfrc(stm32h7_usb_device_port *priv,
         xferred = ep->xfer_count;
       }
 
-    {
-      os_usb_dev_port *owner = usb_owner(priv);
-      if (owner != NULL)
-        {
-          os_usb_udc_on_ep_out_done(owner,
-                                    os_usb_ep_addr_out((uint8_t)epnum),
-                                    xferred);
-        }
-    }
+    usb_reset_ep_xfer(ep);
+    os_usb_udc_on_ep_out_done(owner, os_usb_ep_addr_out((uint8_t)epnum), xferred);
   }
 }
 
 static void handle_oep_setup(stm32h7_usb_device_port *priv,
+                             os_usb_dev_port *owner,
                              uint32_t epnum,
                              bool use_dma)
 {
   uintptr_t USBx_BASE = (uintptr_t)priv->usb;
+  USB_OTG_OUTEndpointTypeDef *outep = USBx_OUTEP(epnum);
   uint32_t doepdma = use_dma ? READ_REG(USBx_OUTEP(0u)->DOEPDMA) : 0u;
-  uint32_t raw_doepint = READ_REG(USBx_OUTEP(epnum)->DOEPINT);
-  os_usb_dev_port *owner = usb_owner(priv);
+  uint32_t raw_doepint = READ_REG(outep->DOEPINT);
 
-  CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_STUP);
-  if ((raw_doepint & USB_OTG_DOEPINT_STPKTRX) != 0u)
-    {
-      CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_STPKTRX);
-    }
+  CLEAR_OUT_EP_INTR(epnum,
+                    USB_OTG_DOEPINT_STUP |
+                      (raw_doepint & USB_OTG_DOEPINT_STPKTRX));
 
   if (epnum == 0u)
     {
@@ -1505,16 +1852,11 @@ static void handle_oep_setup(stm32h7_usb_device_port *priv,
       priv->out_ep[0].is_stall = 0u;
     }
 
-  if (owner == NULL)
-    {
-      return;
-    }
-
   if (use_dma)
     {
       uintptr_t setup_bus_addr =
-          (priv->hw_cfg->dma_enable && doepdma >= 8u)
-            ? (uintptr_t)(doepdma - 8u)
+          (doepdma >= OS_USB_SETUP_PKT_BYTES)
+            ? (uintptr_t)(doepdma - OS_USB_SETUP_PKT_BYTES)
             : (uintptr_t)0u;
       os_usb_udc_on_setup_dma(owner, setup_bus_addr);
     }
@@ -1524,7 +1866,8 @@ static void handle_oep_setup(stm32h7_usb_device_port *priv,
     }
 }
 
-static bool handle_oepint_irq(stm32h7_usb_device_port *priv)
+static bool handle_oepint_irq(stm32h7_usb_device_port *priv,
+                              os_usb_dev_port *owner)
 {
   USB_OTG_GlobalTypeDef *usb = priv->usb;
   uintptr_t USBx_BASE = (uintptr_t)usb;
@@ -1541,12 +1884,12 @@ static bool handle_oepint_irq(stm32h7_usb_device_port *priv)
           if ((epint & USB_OTG_DOEPINT_AHBERR) != 0u)
             {
               CLEAR_OUT_EP_INTR(epnum, USB_OTG_DOEPINT_AHBERR);
-              usb_handle_ahberr(priv, os_usb_ep_addr_out((uint8_t)epnum));
+              usb_handle_ahberr(priv);
               return true;
             }
           if ((epint & USB_OTG_DOEPINT_XFRC) != 0u)
             {
-              handle_oep_xfrc(priv, epnum, use_dma);
+              handle_oep_xfrc(priv, owner, epnum, use_dma);
               if (usb_is_faulted(priv))
                 {
                   return true;
@@ -1554,7 +1897,7 @@ static bool handle_oepint_irq(stm32h7_usb_device_port *priv)
             }
           if ((epint & USB_OTG_DOEPINT_STUP) != 0u)
             {
-              handle_oep_setup(priv, epnum, use_dma);
+              handle_oep_setup(priv, owner, epnum, use_dma);
               if (usb_is_faulted(priv))
                 {
                   return true;
@@ -1584,7 +1927,8 @@ static bool handle_oepint_irq(stm32h7_usb_device_port *priv)
   return false;
 }
 
-static bool handle_iepint_irq(stm32h7_usb_device_port *priv)
+static bool handle_iepint_irq(stm32h7_usb_device_port *priv,
+                              os_usb_dev_port *owner)
 {
   USB_OTG_GlobalTypeDef *usb = priv->usb;
   uintptr_t USBx_BASE = (uintptr_t)usb;
@@ -1601,24 +1945,20 @@ static bool handle_iepint_irq(stm32h7_usb_device_port *priv)
           if ((epint & USB_OTG_DIEPINT_AHBERR) != 0u)
             {
               CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_AHBERR);
-              usb_handle_ahberr(priv, os_usb_ep_addr_in((uint8_t)epnum));
+              usb_handle_ahberr(priv);
               return true;
             }
           if ((epint & USB_OTG_DIEPINT_XFRC) != 0u)
             {
-              os_usb_dev_port *owner = usb_owner(priv);
               uint32_t xferred;
-              CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK,
-                        UINT32_C(1) << (epnum & EP_ADDR_MSK));
+              CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
               CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_XFRC);
               xferred = use_dma ? priv->in_ep[epnum].xfer_len
                                 : priv->in_ep[epnum].xfer_count;
-              if (owner != NULL)
-                {
-                  os_usb_udc_on_ep_in_done(owner,
-                                           os_usb_ep_addr_in((uint8_t)epnum),
-                                           xferred);
-                }
+              usb_reset_ep_xfer(&priv->in_ep[epnum]);
+              os_usb_udc_on_ep_in_done(owner,
+                                       os_usb_ep_addr_in((uint8_t)epnum),
+                                       xferred);
               if (usb_is_faulted(priv))
                 {
                   return true;
@@ -1626,10 +1966,15 @@ static bool handle_iepint_irq(stm32h7_usb_device_port *priv)
             }
           if ((epint & USB_OTG_DIEPINT_EPDISD) != 0u)
             {
-              if (!usb_flush_tx_fifo_dwt(priv, epnum))
+              if (READ_BIT(USBx_INEP(epnum)->DIEPCTL, USB_OTG_DIEPCTL_EPENA) == 0u)
                 {
-                  usb_isolate_hw_fault(priv);
-                  return true;
+                  CLEAR_BIT(USBx_DEVICE->DIEPEMPMSK, UINT32_C(1) << epnum);
+                  epint &= ~USB_OTG_DIEPINT_TXFE;
+                  if (!usb_flush_tx_fifo_dwt(priv, epnum))
+                    {
+                      usb_isolate_hw_fault(priv);
+                      return true;
+                    }
                 }
               CLEAR_IN_EP_INTR(epnum, USB_OTG_DIEPINT_EPDISD);
             }
@@ -1660,69 +2005,72 @@ static bool handle_usbrst_irq(stm32h7_usb_device_port *priv)
   uint32_t i;
 
   (void)USB_DeActivateRemoteWakeup(usb);
+  /* RM0433 s57.17.6: mask non-EP0 IRQs and quiesce active IN EPs BEFORE flush. */
+  WRITE_REG(USBx_DEVICE->DAINTMSK, STM32H7_USB_DAINT_EP0_BOTH);
   WRITE_REG(USBx_DEVICE->DIEPEMPMSK, 0u);
-  if (!usb_flush_tx_fifo_dwt(priv, 0x10u))
-    {
-      usb_isolate_hw_fault(priv);
-      return true;
-    }
 
   for (i = 0u; i < priv->hw_cfg->dev_endpoints; i++)
     {
-      CLEAR_IN_EP_INTR(i, STM32H7_USB_EPINT_CLEAR_ALL);
-      CLEAR_OUT_EP_INTR(i, STM32H7_USB_EPINT_CLEAR_ALL);
-      CLEAR_BIT(USBx_INEP(i)->DIEPCTL, USB_OTG_DIEPCTL_STALL);
-      CLEAR_BIT(USBx_OUTEP(i)->DOEPCTL, USB_OTG_DOEPCTL_STALL);
-      SET_BIT(USBx_OUTEP(i)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
+      dwc2_modify_epctl(&USBx_OUTEP(i)->DOEPCTL,
+                        USB_OTG_DOEPCTL_STALL, USB_OTG_DOEPCTL_SNAK);
       priv->in_ep[i].is_stall  = 0u;
       priv->out_ep[i].is_stall = 0u;
+      usb_reset_ep_xfer(&priv->in_ep[i]);
+      usb_reset_ep_xfer(&priv->out_ep[i]);
+      if (!usb_quiesce_in_ep_dwt(priv, (uint8_t)i, true))
+        {
+          goto fail_fault;
+        }
     }
 
-  SET_BIT(USBx_DEVICE->DAINTMSK, UINT32_C(0x10001));
-  SET_BIT(USBx_DEVICE->DOEPMSK,
-          USB_OTG_DOEPMSK_STUPM | USB_OTG_DOEPMSK_XFRCM |
-          USB_OTG_DOEPMSK_EPDM  | USB_OTG_DOEPMSK_OTEPSPRM);
-  SET_BIT(USBx_DEVICE->DIEPMSK,
-          USB_OTG_DIEPMSK_TOM | USB_OTG_DIEPMSK_XFRCM | USB_OTG_DIEPMSK_EPDM);
-  if (priv->hw_cfg->dma_enable)
+  if (!usb_flush_fifos_dwt(priv, true))
     {
-      SET_BIT(USBx_DEVICE->DOEPMSK, USB_OTG_DOEPMSK_AHBERRM);
-#ifdef USB_OTG_DIEPMSK_AHBERRM
-      SET_BIT(USBx_DEVICE->DIEPMSK, USB_OTG_DIEPMSK_AHBERRM);
-#else
-      SET_BIT(USBx_DEVICE->DIEPMSK, USB_OTG_DIEPINT_AHBERR);
-#endif
+      goto fail_fault;
     }
+
+  usb_clear_all_ep_intrs(priv, priv->hw_cfg->dev_endpoints);
+
+  WRITE_REG(USBx_DEVICE->DOEPMSK,
+            USB_OTG_DOEPMSK_STUPM | USB_OTG_DOEPMSK_XFRCM |
+            USB_OTG_DOEPMSK_EPDM  | USB_OTG_DOEPMSK_OTEPSPRM |
+            (priv->hw_cfg->dma_enable ? USB_OTG_DOEPMSK_AHBERRM : 0u));
+  WRITE_REG(USBx_DEVICE->DIEPMSK,
+            USB_OTG_DIEPMSK_TOM | USB_OTG_DIEPMSK_XFRCM | USB_OTG_DIEPMSK_EPDM |
+            (priv->hw_cfg->dma_enable ? USB_OTG_DIEPINT_AHBERR : 0u));
 
   (void)USB_SetDevAddress(usb, 0u);
-  if (!priv->hw_cfg->dma_enable)
-    {
-      (void)USB_EP0_OutStart(usb, 0u, NULL);
-    }
+  WRITE_REG(USBx_OUTEP(0u)->DOEPTSIZ,
+            priv->hw_cfg->dma_enable ? 0u : dwc2_ep0_setup_tsiz());
 
-  USB_ClearInterrupts(usb, USB_OTG_GINTSTS_USBRST);
+  USB_ClearInterrupts(usb, USB_OTG_GINTSTS_USBRST |
+                           USB_OTG_GINTSTS_USBSUSP |
+                           USB_OTG_GINTSTS_WKUINT);
   return false;
+
+fail_fault:
+  usb_isolate_hw_fault(priv);
+  return true;
 }
 
-static void handle_enumdne_irq(stm32h7_usb_device_port *priv)
+static void handle_enumdne_irq(stm32h7_usb_device_port *priv,
+                               os_usb_dev_port *owner)
 {
   USB_OTG_GlobalTypeDef *usb = priv->usb;
-  os_usb_dev_port *owner = usb_owner(priv);
+  uintptr_t USBx_BASE = (uintptr_t)usb;
   uint8_t ll_speed;
 
-  (void)USB_ActivateSetup(usb);
+  dwc2_modify_epctl(&USBx_INEP(0u)->DIEPCTL, USB_OTG_DIEPCTL_MPSIZ, 0u);
+  SET_BIT(USBx_DEVICE->DCTL, USB_OTG_DCTL_CGINAK);
   ll_speed = USB_GetDevSpeed(usb);
   (void)USB_SetTurnaroundTime(usb, priv->hclk_hz, ll_speed);
   USB_ClearInterrupts(usb, USB_OTG_GINTSTS_ENUMDNE);
-  if (owner != NULL)
-    {
-      os_usb_udc_on_reset(owner, map_ll_speed(ll_speed));
-    }
+  os_usb_udc_on_reset(owner, map_ll_speed(ll_speed));
 }
 
 static void on_usb_irq(os_irq_listener *listener)
 {
   stm32h7_usb_device_port *priv;
+  os_usb_dev_port *owner;
   USB_OTG_GlobalTypeDef *usb;
   uintptr_t USBx_BASE;
   uint32_t gintsts;
@@ -1732,11 +2080,16 @@ static void on_usb_irq(os_irq_listener *listener)
       return;
     }
 
-  priv = OS_CONTAINER_OF(listener, stm32h7_usb_device_port, irq_listener);
-  if (!usb_is_started(priv) || usb_is_faulted(priv) ||
-      priv->usb == NULL || usb_owner(priv) == NULL)
+  priv  = OS_CONTAINER_OF(listener, stm32h7_usb_device_port, irq_listener);
+  owner = usb_owner(priv);
+  if (!usb_is_started(priv) || priv->usb == NULL || owner == NULL)
     {
       return;
+    }
+
+  if (usb_is_faulted(priv))
+    {
+      goto out_check_fault;
     }
 
   usb       = priv->usb;
@@ -1756,34 +2109,35 @@ static void on_usb_irq(os_irq_listener *listener)
     {
       USB_ClearInterrupts(usb, USB_OTG_GINTSTS_MMIS);
     }
-  if ((gintsts & USB_OTG_GINTSTS_USBRST) != 0u && handle_usbrst_irq(priv))
+  if ((gintsts & USB_OTG_GINTSTS_USBRST) != 0u)
     {
-      return;
+      if (handle_usbrst_irq(priv))
+        {
+          goto out_check_fault;
+        }
+      /* Discard stale pre-reset endpoint/FIFO/power bits; keep ENUMDNE/OTGINT. */
+      gintsts &= (USB_OTG_GINTSTS_ENUMDNE | USB_OTG_GINTSTS_OTGINT);
     }
   if (!priv->hw_cfg->dma_enable && (gintsts & USB_OTG_GINTSTS_RXFLVL) != 0u)
     {
       handle_rxflvl_irq(priv);
     }
-  if ((gintsts & USB_OTG_GINTSTS_IEPINT) != 0u && handle_iepint_irq(priv))
+  if ((gintsts & USB_OTG_GINTSTS_IEPINT) != 0u && handle_iepint_irq(priv, owner))
     {
-      return;
+      goto out_check_fault;
     }
-  if ((gintsts & USB_OTG_GINTSTS_OEPINT) != 0u && handle_oepint_irq(priv))
+  if ((gintsts & USB_OTG_GINTSTS_OEPINT) != 0u && handle_oepint_irq(priv, owner))
     {
-      return;
+      goto out_check_fault;
     }
   if ((gintsts & USB_OTG_GINTSTS_WKUINT) != 0u)
     {
-      os_usb_dev_port *owner = usb_owner(priv);
       (void)USB_DeActivateRemoteWakeup(usb);
       USB_ClearInterrupts(usb, USB_OTG_GINTSTS_WKUINT);
-      if (owner != NULL)
-        {
-          os_usb_udc_on_resume(owner);
-        }
+      os_usb_udc_on_resume(owner);
       if (usb_is_faulted(priv))
         {
-          return;
+          goto out_check_fault;
         }
     }
   if ((gintsts & USB_OTG_GINTSTS_USBSUSP) != 0u)
@@ -1792,23 +2146,19 @@ static void on_usb_irq(os_irq_listener *listener)
       USB_ClearInterrupts(usb, USB_OTG_GINTSTS_USBSUSP);
       if (susp)
         {
-          os_usb_dev_port *owner = usb_owner(priv);
-          if (owner != NULL)
-            {
-              os_usb_udc_on_suspend(owner);
-            }
+          os_usb_udc_on_suspend(owner);
           if (usb_is_faulted(priv))
             {
-              return;
+              goto out_check_fault;
             }
         }
     }
   if ((gintsts & USB_OTG_GINTSTS_ENUMDNE) != 0u)
     {
-      handle_enumdne_irq(priv);
+      handle_enumdne_irq(priv, owner);
       if (usb_is_faulted(priv))
         {
-          return;
+          goto out_check_fault;
         }
     }
   if ((gintsts & USB_OTG_GINTSTS_SRQINT) != 0u)
@@ -1821,54 +2171,57 @@ static void on_usb_irq(os_irq_listener *listener)
       WRITE_REG(usb->GOTGINT, gotgint);
       if ((gotgint & USB_OTG_GOTGINT_SEDET) != 0u)
         {
-          os_usb_dev_port *owner = usb_owner(priv);
-          if (owner != NULL)
+          os_usb_udc_on_disconnect(owner);
+          if (usb_is_faulted(priv))
             {
-              os_usb_udc_on_disconnect(owner);
+              __atomic_store_n(&priv->fault_notified, true, __ATOMIC_RELEASE);
             }
         }
     }
+
+out_check_fault:
+  usb_notify_fault_disconnect_once(priv);
 }
 
 /* =========================================================================
  * Typed Driver Probe (Park Soft-Disconnected Until os_usb_dev_connect())
  * ========================================================================= */
 
-static os_result validate_hw_config(
+static os_status_code validate_hw_config(
     const struct stm32h7_usb_device_driver_config *cfg)
 {
   uint32_t total_words;
   uint32_t max_words;
   uint32_t i;
 
-  if (cfg == NULL || cfg->instance == NULL || !IS_PCD_ALL_INSTANCE(cfg->instance))
+  if (!IS_PCD_ALL_INSTANCE(cfg->instance))
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      return OS_INVALID_ARGUMENT;
     }
 
   if ((cfg->phy_itface != USB_OTG_EMBEDDED_PHY &&
        cfg->phy_itface != USB_OTG_ULPI_PHY) ||
       (cfg->speed != USBD_FS_SPEED && cfg->speed != USBD_HS_SPEED))
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      return OS_INVALID_ARGUMENT;
     }
 
   if (cfg->phy_itface == USB_OTG_EMBEDDED_PHY && cfg->speed == USBD_HS_SPEED)
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 
 #ifdef USB_OTG_FS
   if (cfg->instance == USB_OTG_FS && cfg->phy_itface == USB_OTG_ULPI_PHY)
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 #endif
 
 #ifndef CONFIG_OS_DMA
   if (cfg->dma_enable)
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 #endif
 
@@ -1877,7 +2230,7 @@ static os_result validate_hw_config(
       cfg->tx_fifo_count > cfg->dev_endpoints ||
       cfg->rx_fifo_words < STM32H7_USB_MIN_RX_FIFO)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      return OS_INVALID_ARGUMENT;
     }
 
   total_words = cfg->rx_fifo_words;
@@ -1885,7 +2238,7 @@ static os_result validate_hw_config(
     {
       if (cfg->tx_fifo_words[i] < STM32H7_USB_MIN_TX_FIFO)
         {
-          return USB_HW_RES(OS_CONFIG_CONFLICT);
+          return OS_CONFIG_CONFLICT;
         }
       total_words += cfg->tx_fifo_words[i];
     }
@@ -1895,15 +2248,16 @@ static os_result validate_hw_config(
                 : STM32H7_USB_FIFO_WORDS_MAX;
   if (total_words > max_words)
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 
-  return OS_RESULT_OK;
+  return OS_OK;
 }
 
-static os_result validate_family_config(
+static os_status_code validate_family_config(
     const os_device_desc *dev,
-    const struct stm32h7_usb_device_driver_config *cfg)
+    const struct stm32h7_usb_device_driver_config *cfg,
+    IRQn_Type *out_irqn)
 {
   const os_usb_dev_family_config_t *fam_cfg =
       (const os_usb_dev_family_config_t *)(uintptr_t)dev->family_config;
@@ -1911,32 +2265,36 @@ static os_result validate_family_config(
 
   if (dev->family != OS_FAMILY_USB_DEV || fam_cfg == NULL)
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 
-  if (fam_cfg->dma.tx_mode != fam_cfg->dma.rx_mode ||
-      (fam_cfg->dma.tx_mode != OS_TRANSPORT_IRQ &&
-       fam_cfg->dma.tx_mode != OS_TRANSPORT_DMA) ||
-      ((fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA) != cfg->dma_enable))
-    {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
-    }
+  {
+    os_transport_mode expected_mode =
+        cfg->dma_enable ? OS_TRANSPORT_DMA : OS_TRANSPORT_IRQ;
+
+    if (fam_cfg->dma.tx_mode != expected_mode ||
+        fam_cfg->dma.rx_mode != expected_mode)
+      {
+        return OS_CONFIG_CONFLICT;
+      }
+  }
 
   if (fam_cfg->hs_capable != (cfg->speed == USBD_HS_SPEED) ||
       fam_cfg->max_endpoints < 2u ||
       fam_cfg->max_endpoints > cfg->dev_endpoints)
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 
   if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
                                     &expected_irqn, NULL) ||
       !stm32h7_probe_check_irq(dev, 0u, expected_irqn))
     {
-      return USB_HW_RES(OS_CONFIG_CONFLICT);
+      return OS_CONFIG_CONFLICT;
     }
 
-  return OS_RESULT_OK;
+  *out_irqn = expected_irqn;
+  return OS_OK;
 }
 
 static os_result stm32h7_usb_device_probe(
@@ -1944,42 +2302,45 @@ static os_result stm32h7_usb_device_probe(
     const struct stm32h7_usb_device_driver_config *cfg)
 {
   stm32h7_usb_device_port *priv;
+  IRQn_Type expected_irqn;
+  os_status_code err;
   os_result res;
 
   if (dev == NULL || cfg == NULL)
     {
-      return USB_HW_RES(OS_INVALID_ARGUMENT);
+      err = OS_INVALID_ARGUMENT;
+      goto fail_err;
     }
 
   if (dev->drv_priv == 0u)
     {
-      return USB_HW_RES(OS_UNAVAILABLE);
+      err = OS_UNAVAILABLE;
+      goto fail_err;
     }
 
-  res = validate_hw_config(cfg);
-  if (res.code != OS_OK)
+  err = validate_hw_config(cfg);
+  if (err == OS_OK)
     {
-      return res;
+      err = validate_family_config(dev, cfg, &expected_irqn);
     }
-
-  res = validate_family_config(dev, cfg);
-  if (res.code != OS_OK)
+  if (err != OS_OK)
     {
-      return res;
+      goto fail_err;
     }
 
   if (cfg->phy_itface == USB_OTG_EMBEDDED_PHY)
     {
       uint64_t usb_hz = 0u;
 
-      res = os_device_clock_rate_hz(dev, 0u, &usb_hz);
-      if (res.code != OS_OK)
+      err = os_device_clock_rate_hz(dev, 0u, &usb_hz).code;
+      if (err != OS_OK)
         {
-          return USB_HW_RES(res.code);
+          goto fail_err;
         }
       if (usb_hz < STM32H7_USB_CLK_MIN_HZ || usb_hz > STM32H7_USB_CLK_MAX_HZ)
         {
-          return USB_HW_RES(OS_CONFIG_CONFLICT);
+          err = OS_CONFIG_CONFLICT;
+          goto fail_err;
         }
     }
 
@@ -1987,29 +2348,27 @@ static os_result stm32h7_usb_device_probe(
   memset(priv, 0, sizeof(*priv));
   priv->hw.ops                    = cfg->dma_enable ? &g_stm32h7_usb_ops_dma
                                                     : &g_stm32h7_usb_ops_irq;
-  priv->hw.min_setup_slots        = 3u;
+  priv->hw.min_setup_slots        = STM32H7_USB_SETUP_SLOTS;
   priv->hw.set_address_pre_status = true;
   priv->irq_listener.on_irq       = on_usb_irq;
   priv->dev                       = dev;
   priv->hw_cfg                    = cfg;
   priv->usb                       = cfg->instance;
+  priv->irqn                      = expected_irqn;
   reset_ep_state(priv);
 
   res = os_usb_dev_register_device(dev, &priv->hw);
-  if (res.code != OS_OK)
+  if (res.code != OS_OK || usb_owner(priv) == NULL)
     {
       memset(priv, 0, sizeof(*priv));
-      return res;
-    }
-
-  if (usb_owner(priv) == NULL)
-    {
-      memset(priv, 0, sizeof(*priv));
-      return USB_HW_RES(OS_UNAVAILABLE);
+      return (res.code != OS_OK) ? res : usb_hw_res(OS_UNAVAILABLE);
     }
 
   usb_select_crs_sync(cfg);
   return OS_RESULT_OK;
+
+fail_err:
+  return usb_hw_res(err);
 }
 
 OS_DRIVER_WITH_PRIV(stm32h7_usb_device_driver,

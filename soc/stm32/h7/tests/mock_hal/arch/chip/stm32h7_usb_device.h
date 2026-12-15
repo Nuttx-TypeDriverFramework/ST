@@ -12,6 +12,7 @@ extern "C" {
 
 typedef struct
 {
+  volatile uint32_t DCFG;
   volatile uint32_t DCTL;
   volatile uint32_t DSTS;
   volatile uint32_t DIEPMSK;
@@ -40,12 +41,14 @@ typedef struct
 typedef struct
 {
   volatile uint32_t          GAHBCFG;
+  volatile uint32_t          GUSBCFG;
   volatile uint32_t          GRSTCTL;
   volatile uint32_t          GINTSTS;
   volatile uint32_t          GINTMSK;
   volatile uint32_t          GRXSTSP;
   volatile uint32_t          GRXFSIZ;
   volatile uint32_t          DIEPTXF0_HNPTXFSIZ;
+  volatile uint32_t          GCCFG;
   volatile uint32_t          GOTGINT;
   volatile uint32_t          DIEPTXF[15];
   USB_OTG_DeviceTypeDef      mock_dev;
@@ -55,12 +58,12 @@ typedef struct
 
 typedef struct
 {
-  uint32_t dev_endpoints;
-  uint32_t speed;
-  uint32_t dma_enable;
-  uint32_t ep0_mps;
-  uint32_t phy_itface;
-  uint32_t vbus_sensing_enable;
+  uint8_t dev_endpoints;
+  uint8_t dma_enable;
+  uint8_t speed;
+  uint8_t ep0_mps;
+  uint8_t phy_itface;
+  uint8_t vbus_sensing_enable;
 } USB_OTG_CfgTypeDef;
 
 typedef struct
