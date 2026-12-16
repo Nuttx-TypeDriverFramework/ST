@@ -314,7 +314,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
         catch (InvalidDataException ex)
         {
             afOk = false;
-            ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
         }
 
         try
@@ -324,7 +324,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
         catch (InvalidDataException ex)
         {
             afOk = false;
-            ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+            ctx.Error(Source, "OSCFG_PIN_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
         }
 
         try
@@ -346,7 +346,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                     : ex.Message.Contains("mixed chip instances", StringComparison.Ordinal)
                         ? "OSCFG_TOPOLOGY"
                         : "OSCFG_PIN_CONFLICT";
-                ctx.Error(Source, category, Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, category, HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -402,7 +402,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 try { _ = Instance.RxDmaRequestNumber; }
                 catch (InvalidDataException ex)
                 {
-                    ctx.Error(Source, "OSCFG_DMA_EXHAUSTED", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                    ctx.Error(Source, "OSCFG_DMA_EXHAUSTED", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
                 }
             }
         }
@@ -420,7 +420,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 try { _ = Instance.TxDmaRequestNumber; }
                 catch (InvalidDataException ex)
                 {
-                    ctx.Error(Source, "OSCFG_DMA_EXHAUSTED", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                    ctx.Error(Source, "OSCFG_DMA_EXHAUSTED", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
                 }
             }
         }
@@ -512,7 +512,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
     }

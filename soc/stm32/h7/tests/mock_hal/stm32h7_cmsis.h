@@ -32,19 +32,54 @@ static inline void __ISB(void) {}
 
 typedef enum
 {
-  ADC_IRQn        = 18,
-  FDCAN1_IT0_IRQn = 19,
-  FDCAN2_IT0_IRQn = 20,
-  RTC_Alarm_IRQn  = 41,
-  TIM6_DAC_IRQn   = 54,
-  OTG_HS_IRQn     = 77,
-  LTDC_IRQn       = 88,
-  LTDC_ER_IRQn    = 89,
-  OTG_FS_IRQn     = 101,
-  MDMA_IRQn       = 122,
-  ADC3_IRQn       = 127,
-  FDCAN3_IT0_IRQn = 159
+  EXTI0_IRQn         = 6,
+  EXTI1_IRQn         = 7,
+  EXTI2_IRQn         = 8,
+  EXTI3_IRQn         = 9,
+  EXTI4_IRQn         = 10,
+  DMA1_Stream0_IRQn  = 11,
+  DMA1_Stream1_IRQn  = 12,
+  DMA1_Stream2_IRQn  = 13,
+  DMA1_Stream3_IRQn  = 14,
+  DMA1_Stream4_IRQn  = 15,
+  DMA1_Stream5_IRQn  = 16,
+  DMA1_Stream6_IRQn  = 17,
+  ADC_IRQn           = 18,
+  FDCAN1_IT0_IRQn    = 19,
+  FDCAN2_IT0_IRQn    = 20,
+  EXTI9_5_IRQn       = 23,
+  USART1_IRQn        = 37,
+  EXTI15_10_IRQn     = 40,
+  RTC_Alarm_IRQn     = 41,
+  DMA1_Stream7_IRQn  = 47,
+  TIM6_DAC_IRQn      = 54,
+  DMA2_Stream0_IRQn  = 56,
+  DMA2_Stream1_IRQn  = 57,
+  DMA2_Stream2_IRQn  = 58,
+  DMA2_Stream3_IRQn  = 59,
+  DMA2_Stream4_IRQn  = 60,
+  DMA2_Stream5_IRQn  = 68,
+  DMA2_Stream6_IRQn  = 69,
+  DMA2_Stream7_IRQn  = 70,
+  OTG_HS_IRQn        = 77,
+  LTDC_IRQn          = 88,
+  LTDC_ER_IRQn       = 89,
+  OTG_FS_IRQn        = 101,
+  MDMA_IRQn          = 122,
+  ADC3_IRQn          = 127,
+  BDMA_Channel0_IRQn = 129,
+  BDMA_Channel1_IRQn = 130,
+  BDMA_Channel2_IRQn = 131,
+  BDMA_Channel3_IRQn = 132,
+  BDMA_Channel4_IRQn = 133,
+  BDMA_Channel5_IRQn = 134,
+  BDMA_Channel6_IRQn = 135,
+  BDMA_Channel7_IRQn = 136,
+  FDCAN3_IT0_IRQn    = 159
 } IRQn_Type;
+
+#define DMA1_Stream0_IRQn  DMA1_Stream0_IRQn
+#define FMC_R_BASE         UINT32_C(0x52004000)
 
 void NVIC_SetPendingIRQ(IRQn_Type irqn);
 

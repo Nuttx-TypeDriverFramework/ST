@@ -321,7 +321,7 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -417,7 +417,7 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
     }

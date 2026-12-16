@@ -526,7 +526,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
                 }
                 catch (InvalidDataException ex)
                 {
-                    ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                    ctx.Error(Source, "OSCFG_PIN_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
                 }
             }
         }

@@ -1050,7 +1050,8 @@ static os_result stm32h7_rtc_probe(
       return stm32h7_rtc_res(OS_INVALID_ARGUMENT, OS_RTC_ERR_NONE);
     }
 
-  if (!stm32h7_probe_check_irq(dev, 0u, RTC_Alarm_IRQn))
+  if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+      !stm32h7_probe_check_irq(dev, 0u, RTC_Alarm_IRQn))
     {
       return stm32h7_rtc_res(OS_CONFIG_CONFLICT, OS_RTC_ERR_NONE);
     }
@@ -1100,7 +1101,16 @@ err_clear:
   return res;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_rtc_driver,
-                    struct stm32h7_rtc_driver_config,
-                    stm32h7_rtc_priv_storage,
-                    stm32h7_rtc_probe);
+static uintptr_t stm32h7_rtc_exclusive_mmio(
+    const struct stm32h7_rtc_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_rtc_driver,
+                       struct stm32h7_rtc_driver_config,
+                       stm32h7_rtc_priv_storage,
+                       stm32h7_rtc_probe,
+                       0u,
+                       1u,
+                       stm32h7_rtc_exclusive_mmio);

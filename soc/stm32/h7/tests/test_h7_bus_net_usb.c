@@ -758,6 +758,7 @@ static struct
   uint32_t        tx_error_calls;
   uint32_t        rx_drop_calls;
   uint32_t        bus_reset_calls;
+  os_result       register_res;
   bool            bus_reset_ok;
   bool            bus_reset_clears_dmadsr;
 } g_w3_eth_mock;
@@ -804,6 +805,7 @@ static void w3_eth_mock_reset(void)
   memset(&g_w3_eth_bogus, 0, sizeof(g_w3_eth_bogus));
   memset(&g_w3_eth_mock, 0, sizeof(g_w3_eth_mock));
   g_w3_eth_mock.io_comp_res             = OS_RESULT_OK;
+  g_w3_eth_mock.register_res            = OS_RESULT_OK;
   g_w3_eth_mock.bus_reset_ok            = true;
   g_w3_eth_mock.bus_reset_clears_dmadsr = true;
   g_h7_mock.on_bus_clk_ctrl             = w3_eth_on_bus_clk_ctrl;
@@ -879,6 +881,10 @@ static os_result w3_eth_register(const os_device_desc *dev, os_eth_backend *hw)
 {
   (void)dev;
   g_w3_eth_mock.register_calls++;
+  if (g_w3_eth_mock.register_res.code != OS_OK)
+    {
+      return g_w3_eth_mock.register_res;
+    }
   g_w3_eth_mock.registered_hw = hw;
   __atomic_store_n(&hw->owner,
                    (os_eth_dev *)(void *)&g_w3_eth_dev_sentinel,
@@ -1063,6 +1069,18 @@ static int test_w3_eth_probe_gate6(void)
   TEST_CHECK(rc.code == OS_TIMEOUT);
   TEST_CHECK(w3_is_all_zero(priv.opaque, sizeof(stm32h7_eth_state)));
 
+  /* Registration failure after IRQ enable rolls back disable + detach cleanly */
+  w3_eth_mock_reset();
+  g_w3_eth_mock.register_res = (os_result){ OS_NO_MEMORY, OS_DOMAIN_NET, 0u, 0u };
+  memset(&priv, 0xA5, sizeof(priv));
+  rc = stm32h7_eth_probe(&dev, &cfg);
+  TEST_CHECK(rc.code == OS_NO_MEMORY);
+  TEST_CHECK(g_h7_mock.irq_attach_calls == 1u);
+  TEST_CHECK(g_h7_mock.irq_enable_calls == 1u);
+  TEST_CHECK(g_h7_mock.irq_disable_calls == 1u);
+  TEST_CHECK(g_h7_mock.irq_detach_calls == 1u);
+  TEST_CHECK(w3_is_all_zero(priv.opaque, sizeof(stm32h7_eth_state)));
+
   /* Valid probe succeeds cleanly and silences pre-existing DMACIER/DMACSR */
   w3_eth_mock_reset();
   memset(&priv, 0, sizeof(priv));
@@ -1070,6 +1088,8 @@ static int test_w3_eth_probe_gate6(void)
   g_w3_eth_regs.DMACSR  = ETH_DMACSR_NIS | ETH_DMACSR_RI | ETH_DMACSR_TI;
   rc = stm32h7_eth_probe(&dev, &cfg);
   TEST_CHECK(rc.code == OS_OK);
+  TEST_CHECK(g_h7_mock.irq_attach_calls == 1u);
+  TEST_CHECK(g_h7_mock.irq_enable_calls == 1u);
   TEST_CHECK(g_w3_eth_mock.register_calls == 1u);
   TEST_CHECK(g_w3_eth_mock.syscfg_select_calls == 1u);
   TEST_CHECK(g_w3_eth_mock.last_eth_iface == SYSCFG_ETH_RMII);

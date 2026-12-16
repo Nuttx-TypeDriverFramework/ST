@@ -1299,7 +1299,8 @@ static os_result dac_validate_dma_config(
       if (cfg->trigger_tim != NULL || cfg->tim_trigger != 0u ||
           fam_cfg->dma_master_id != 0u ||
           fam_cfg->max_stream_samples != 0u ||
-          fam_cfg->stream_sample_hz != 0u)
+          fam_cfg->stream_sample_hz != 0u ||
+          stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
         {
           return dac_res(OS_CONFIG_CONFLICT);
         }
@@ -1339,6 +1340,7 @@ static os_result dac_validate_dma_config(
     expected_trig =
         expected_tim_trigger_for_instance(stm32h7_tim_get_instance_number(tim));
     if (expected_trig == 0u || cfg->tim_trigger != expected_trig ||
+        stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
         !stm32h7_probe_check_irq(dev, 0u, TIM6_DAC_IRQn))
       {
         return dac_res(OS_CONFIG_CONFLICT);
@@ -1451,7 +1453,16 @@ static os_result stm32h7_dac_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_dac_driver,
-                    struct stm32h7_dac_driver_config,
-                    stm32h7_dac_priv_storage,
-                    stm32h7_dac_probe);
+static uintptr_t stm32h7_dac_exclusive_mmio(
+    const struct stm32h7_dac_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_dac_driver,
+                       struct stm32h7_dac_driver_config,
+                       stm32h7_dac_priv_storage,
+                       stm32h7_dac_probe,
+                       0u,
+                       1u,
+                       stm32h7_dac_exclusive_mmio);

@@ -414,6 +414,216 @@ static int test_dma_oneshot_tc_plus_error_not_swallowed(void)
   return 0;
 }
 
+static int test_dma_validate_config_and_conflicts(void)
+{
+  stm32h7_dma_route_hw_config dma1_s0;
+  stm32h7_dma_route_hw_config dma1_s1;
+  stm32h7_dma_route_hw_config dma2_s0;
+  stm32h7_dma_route_hw_config dma2_s7;
+  stm32h7_dma_route_hw_config bdma_c0;
+  stm32h7_dma_route_hw_config bdma_c1;
+  stm32h7_dma_route_hw_config alt_req;
+  stm32h7_dma_route_hw_config bad;
+
+  TEST_CHECK(stm32h7_dma.base.validate_config != NULL);
+  TEST_CHECK(stm32h7_dma.base.conflicts != NULL);
+
+  memset(&dma1_s0, 0, sizeof(dma1_s0));
+  dma1_s0.controller_base = (uintptr_t)DMA1_BASE;
+  dma1_s0.stream_number   = 0u;
+  dma1_s0.stream_base     = (uintptr_t)DMA1_Stream0;
+  dma1_s0.master_id       = STM32H7_DMA1_MASTER_ID;
+  dma1_s0.request         = 1u;
+  dma1_s0.priority        = 0u;
+  dma1_s0.irqn            = DMA1_Stream0_IRQn;
+  dma1_s0.irq_priority    = 10u;
+  dma1_s0.is_bdma         = false;
+
+  dma1_s1               = dma1_s0;
+  dma1_s1.stream_number = 1u;
+  dma1_s1.stream_base   = (uintptr_t)DMA1_Stream1;
+  dma1_s1.irqn          = DMA1_Stream1_IRQn;
+
+  memset(&dma2_s0, 0, sizeof(dma2_s0));
+  dma2_s0.controller_base = (uintptr_t)DMA2_BASE;
+  dma2_s0.stream_number   = 0u;
+  dma2_s0.stream_base     = (uintptr_t)DMA2_Stream0;
+  dma2_s0.master_id       = STM32H7_DMA2_MASTER_ID;
+  dma2_s0.request         = 1u;
+  dma2_s0.priority        = 0u;
+  dma2_s0.irqn            = DMA2_Stream0_IRQn;
+  dma2_s0.irq_priority    = 10u;
+  dma2_s0.is_bdma         = false;
+
+  dma2_s7               = dma2_s0;
+  dma2_s7.stream_number = 7u;
+  dma2_s7.stream_base   = (uintptr_t)DMA2_Stream7;
+  dma2_s7.irqn          = DMA2_Stream7_IRQn;
+
+  memset(&bdma_c0, 0, sizeof(bdma_c0));
+  bdma_c0.controller_base = (uintptr_t)BDMA_BASE;
+  bdma_c0.stream_number   = 0u;
+  bdma_c0.stream_base     = (uintptr_t)BDMA_Channel0;
+  bdma_c0.master_id       = STM32H7_BDMA_MASTER_ID;
+  bdma_c0.request         = 1u;
+  bdma_c0.priority        = 0u;
+  bdma_c0.irqn            = BDMA_Channel0_IRQn;
+  bdma_c0.irq_priority    = 10u;
+  bdma_c0.is_bdma         = true;
+
+  bdma_c1               = bdma_c0;
+  bdma_c1.stream_number = 1u;
+  bdma_c1.stream_base   = (uintptr_t)BDMA_Channel1;
+  bdma_c1.irqn          = BDMA_Channel1_IRQn;
+
+  /* Valid configs across DMA1, DMA2, BDMA */
+  TEST_CHECK(stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0));
+  TEST_CHECK(stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s1));
+  TEST_CHECK(stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&dma2_s0));
+  TEST_CHECK(stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&dma2_s7));
+  TEST_CHECK(stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bdma_c0));
+  TEST_CHECK(stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bdma_c1));
+
+  /* NULL guard */
+  TEST_CHECK(!stm32h7_dma.base.validate_config(&stm32h7_dma.base, NULL));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, NULL, (const uint8_t *)&dma1_s0));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0, NULL));
+
+  /* Invalid stream_base */
+  bad = dma1_s0;
+  bad.stream_base = 0u;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma1_s0;
+  bad.stream_base = (uintptr_t)DMA1_Stream1;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma2_s0;
+  bad.stream_base = (uintptr_t)DMA1_Stream0;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = bdma_c0;
+  bad.stream_base = (uintptr_t)BDMA_Channel1;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+
+  /* Invalid controller_base and stream_number */
+  bad = dma1_s0;
+  bad.controller_base = 0u;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma1_s0;
+  bad.stream_number = 8u;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+
+  /* Invalid irqn */
+  bad = dma1_s0;
+  bad.irqn = DMA1_Stream1_IRQn;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma2_s0;
+  bad.irqn = MDMA_IRQn;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = bdma_c0;
+  bad.irqn = BDMA_Channel1_IRQn;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+
+  /* Invalid master_id */
+  bad = dma1_s0;
+  bad.master_id = STM32H7_DMA2_MASTER_ID;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma2_s0;
+  bad.master_id = STM32H7_DMA1_MASTER_ID;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = bdma_c0;
+  bad.master_id = STM32H7_DMA1_MASTER_ID;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+
+  /* Invalid is_bdma flag mismatch */
+  bad = dma1_s0;
+  bad.is_bdma = true;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = bdma_c0;
+  bad.is_bdma = false;
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+
+  /* Invalid irq_priority, priority, request */
+  bad = dma1_s0;
+  bad.irq_priority = (uint8_t)(STM32H7_IRQ_MIN_PRIORITY - 1u);
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma1_s0;
+  bad.irq_priority = (uint8_t)(STM32H7_IRQ_MAX_PRIORITY + 1u);
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma1_s0;
+  bad.priority = UINT32_C(0xDEADBEEF);
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = dma1_s0;
+  bad.request = UINT32_C(0x7FFF);
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+  bad = bdma_c0;
+  bad.request = UINT32_C(0x7FFF);
+  TEST_CHECK(!stm32h7_dma.base.validate_config(
+      &stm32h7_dma.base, (const uint8_t *)&bad));
+
+  /* conflicts(): same stream across DMA1 / DMA2 / BDMA (even with different request) */
+  alt_req = dma1_s0;
+  alt_req.request = 9u;
+  TEST_CHECK(stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0, (const uint8_t *)&alt_req));
+
+  alt_req = dma2_s0;
+  alt_req.request = 12u;
+  TEST_CHECK(stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma2_s0, (const uint8_t *)&alt_req));
+
+  alt_req = bdma_c0;
+  alt_req.request = 5u;
+  TEST_CHECK(stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&bdma_c0, (const uint8_t *)&alt_req));
+
+  /* Same (controller_base, stream_number) also conflicts even if stream_base differs */
+  alt_req = dma1_s0;
+  alt_req.stream_base = (uintptr_t)DMA1_Stream1;
+  TEST_CHECK(stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0, (const uint8_t *)&alt_req));
+
+  /* Distinct streams / distinct controllers do NOT conflict */
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0, (const uint8_t *)&dma1_s1));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0, (const uint8_t *)&dma2_s0));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma1_s0, (const uint8_t *)&bdma_c0));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma2_s0, (const uint8_t *)&dma2_s7));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&dma2_s0, (const uint8_t *)&bdma_c0));
+  TEST_CHECK(!stm32h7_dma.base.conflicts(
+      &stm32h7_dma.base, (const uint8_t *)&bdma_c0, (const uint8_t *)&bdma_c1));
+
+  return 0;
+}
+
 int test_s3_bug4_dma_get_ndtr_vs_release_race(void)
 {
   stm32h7_dma_route_hw_config hw;
@@ -465,6 +675,7 @@ int test_s3_bug4_dma_get_ndtr_vs_release_race(void)
   h7_thread_join(&reader);
 
   TEST_CHECK(bad_reads == 0u);
+  TEST_CHECK(test_dma_validate_config_and_conflicts() == 0);
   TEST_CHECK(test_dma_oneshot_tc_plus_error_not_swallowed() == 0);
   TEST_CHECK(test_dma_7state_fsm_and_fault_quarantine() == 0);
   return 0;

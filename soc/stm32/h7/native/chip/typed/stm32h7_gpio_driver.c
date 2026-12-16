@@ -229,6 +229,11 @@ static os_result stm32h7_gpio_driver_probe(
       return GPIO_DRV_RES(OS_INVALID_ARGUMENT);
     }
 
+  if (dev->family != OS_FAMILY_GPIO)
+    {
+      return GPIO_DRV_RES(OS_TYPE_MISMATCH);
+    }
+
   pin_res = stm32h7_find_gpio_config(dev);
   if (pin_res == NULL || pin_res->pins == NULL || pin_res->pin_count != 1u ||
       !stm32h7_pin_spec_valid(pin_res->pins[0]))
@@ -258,7 +263,12 @@ static os_result stm32h7_gpio_driver_probe(
       return GPIO_DRV_RES(OS_INVALID_ARGUMENT);
     }
 
-  pin_spec   = pin_res->pins[0];
+  pin_spec = pin_res->pins[0];
+  if (cfg->irq_enabled != stm32h7_pin_exti(pin_spec))
+    {
+      return GPIO_DRV_RES(OS_CONFIG_CONFLICT);
+    }
+
   port_index = stm32h7_pin_port(pin_spec);
   pin_line   = stm32h7_pin_line(pin_spec);
   res = stm32h7_gpio_read_claimed_pin(port_index, pin_line, &dummy_high);

@@ -223,12 +223,10 @@ os_result stm32h7_mdma_claim(uint8_t ch,
       g_mdma.irq_listener.on_irq = stm32h7_mdma_isr;
       irq_cfg.irqn     = MDMA_IRQn;
       irq_cfg.priority = irq_prio;
-      rc = stm32h7_irq.attach(&stm32h7_irq,
-                              (const uint8_t *)&irq_cfg,
-                              &g_mdma.irq_listener);
+      rc = stm32h7_irq_attach_internal(&irq_cfg, &g_mdma.irq_listener);
       if (rc.code == OS_OK)
         {
-          rc = stm32h7_irq.enable(&stm32h7_irq, (const uint8_t *)&irq_cfg);
+          rc = stm32h7_irq_enable_internal(&irq_cfg);
           if (rc.code != OS_OK)
             {
               stm32h7_irq_detach(MDMA_IRQn);

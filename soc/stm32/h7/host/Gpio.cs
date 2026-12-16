@@ -108,13 +108,16 @@ public sealed record Gpio : GpioNodeBase
                 GpioPull.Down => PinPull.Down,
                 _ => PinPull.None
             };
-            var pinSpec = Stm32H7Providers.BuildPinSpec(
-                pin,
-                alternate: 0u,
-                mode: pinMode,
-                pull: pinPull,
-                speed: Speed,
-                initialHigh: initialPhysHigh);
+            var pinSpec = new CInt(
+                Stm32H7PinSpec.Pack(
+                    pin,
+                    af: 0u,
+                    mode: pinMode,
+                    pull: pinPull,
+                    speed: Speed,
+                    initialHigh: initialPhysHigh,
+                    exti: EnableIrq),
+                CIntKind.Hex32);
 
             var claims = new List<ResourceKey>(EnableIrq ? 2 : 1)
             {

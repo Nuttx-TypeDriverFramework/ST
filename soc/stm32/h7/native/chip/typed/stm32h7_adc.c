@@ -693,15 +693,13 @@ os_result stm32h7_adc_irq_register(uint32_t instance_number,
     {
       irq_cfg.irqn = irqn;
       irq_cfg.priority = priority;
-      rc = stm32h7_irq.attach(&stm32h7_irq,
-                              (const uint8_t *)&irq_cfg,
-                              &bus->listener);
+      rc = stm32h7_irq_attach_internal(&irq_cfg, &bus->listener);
       if (rc.code != OS_OK)
         {
           goto err_clear_slot;
         }
 
-      rc = stm32h7_irq.enable(&stm32h7_irq, (const uint8_t *)&irq_cfg);
+      rc = stm32h7_irq_enable_internal(&irq_cfg);
       if (rc.code != OS_OK)
         {
           stm32h7_irq_detach(irqn);
@@ -840,6 +838,7 @@ static stm32h7_adc_ctrl *adc_ctrl_find_by_device(const os_device_desc *dev)
 
   if (dev == NULL ||
       dev->driver != &stm32h7_adc_driver ||
+      os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY ||
       dev->drv_priv == 0u)
     {
       return NULL;
@@ -1236,6 +1235,11 @@ static os_result stm32h7_adc_driver_probe(
       return ADC_RES(OS_INVALID_ARGUMENT);
     }
 
+  if (dev->family != OS_FAMILY_NONE || dev->family_config != NULL)
+    {
+      return ADC_RES(OS_TYPE_MISMATCH);
+    }
+
   if (dev->drv_priv == 0u)
     {
       return ADC_RES(OS_UNAVAILABLE);
@@ -1304,10 +1308,19 @@ static os_result stm32h7_adc_driver_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_adc_driver,
-                    struct stm32h7_adc_driver_config,
-                    stm32h7_adc_priv_storage,
-                    stm32h7_adc_driver_probe);
+static uintptr_t stm32h7_adc_exclusive_mmio(
+    const struct stm32h7_adc_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_adc_driver,
+                       struct stm32h7_adc_driver_config,
+                       stm32h7_adc_priv_storage,
+                       stm32h7_adc_driver_probe,
+                       0u,
+                       0u,
+                       stm32h7_adc_exclusive_mmio);
 
 #endif /* CONFIG_STM32H7_ADC */
 

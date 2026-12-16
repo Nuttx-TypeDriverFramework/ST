@@ -1533,7 +1533,7 @@ static os_result iflash_check_no_peer_overlap(
 
       if (other == NULL || other == dev ||
           other->driver != &stm32h7_internal_flash_driver ||
-          other->state != OS_DEVICE_STATE_READY ||
+          os_device_state_load_acq(other) != OS_DEVICE_STATE_READY ||
           other->hw_config == NULL)
         {
           continue;

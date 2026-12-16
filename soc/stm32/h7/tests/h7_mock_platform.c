@@ -437,6 +437,22 @@ void stm32h7_irq_detach(IRQn_Type irqn)
     }
 }
 
+os_result stm32h7_irq_attach_internal(const struct stm32h7_irq_config *hw,
+                                      os_irq_listener *listener)
+{
+  return mock_irq_attach(hw, listener);
+}
+
+os_result stm32h7_irq_enable_internal(const struct stm32h7_irq_config *hw)
+{
+  return mock_irq_enable(hw);
+}
+
+os_result stm32h7_irq_disable_internal(const struct stm32h7_irq_config *hw)
+{
+  return mock_irq_disable(hw);
+}
+
 bool stm32h7_ll_bus_clock_control(uint8_t bus_group,
                                   uint32_t periph_mask,
                                   bool enable,

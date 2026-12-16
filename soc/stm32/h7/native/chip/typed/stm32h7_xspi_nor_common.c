@@ -1044,6 +1044,11 @@ os_result stm32h7_xspi_validate_common_config(const os_device_desc *dev,
       return STM32H7_XSPI_ERR(OS_INVALID_ARGUMENT, XSPI_ERR_CFG_NULL);
     }
 
+  if (dev->family != OS_FAMILY_MTD)
+    {
+      return STM32H7_XSPI_RES(OS_TYPE_MISMATCH);
+    }
+
   is_dual   = cfg->is_dual_flash;
   min_bytes = is_dual ? (STM32H7_XSPI_MIN_BYTES * 2u) : STM32H7_XSPI_MIN_BYTES;
   min_erase = is_dual ? 8192u : 4096u;
@@ -1140,8 +1145,15 @@ os_result stm32h7_xspi_validate_common_config(const os_device_desc *dev,
       return STM32H7_XSPI_ERR(OS_INVALID_ARGUMENT, XSPI_ERR_TRANSPORT);
     }
 
-  if (cfg->transport_mode == OS_TRANSPORT_IRQ &&
-      !stm32h7_probe_check_irq(dev, 0u, cfg->irqn))
+  if (cfg->transport_mode == OS_TRANSPORT_IRQ)
+    {
+      if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+          !stm32h7_probe_check_irq(dev, 0u, cfg->irqn))
+        {
+          return STM32H7_XSPI_ERR(OS_INVALID_ARGUMENT, XSPI_ERR_IRQ_RESOURCE);
+        }
+    }
+  else if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
     {
       return STM32H7_XSPI_ERR(OS_INVALID_ARGUMENT, XSPI_ERR_IRQ_RESOURCE);
     }

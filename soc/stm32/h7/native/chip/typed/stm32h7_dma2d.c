@@ -885,6 +885,7 @@ static os_result stm32h7_dma2d_probe(
 
   if (cfg->instance != DMA2D ||
       cfg->dma_master_id != STM32H7_DMA2D_MASTER_ID ||
+      stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
       !stm32h7_probe_check_irq(dev, 0u, DMA2D_IRQn))
     {
       return dma2d_res(OS_CONFIG_CONFLICT);
@@ -937,7 +938,16 @@ static os_result stm32h7_dma2d_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_dma2d_driver,
-                    struct stm32h7_dma2d_driver_config,
-                    stm32h7_dma2d_priv_storage,
-                    stm32h7_dma2d_probe);
+static uintptr_t stm32h7_dma2d_exclusive_mmio(
+    const struct stm32h7_dma2d_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_dma2d_driver,
+                       struct stm32h7_dma2d_driver_config,
+                       stm32h7_dma2d_priv_storage,
+                       stm32h7_dma2d_probe,
+                       0u,
+                       1u,
+                       stm32h7_dma2d_exclusive_mmio);

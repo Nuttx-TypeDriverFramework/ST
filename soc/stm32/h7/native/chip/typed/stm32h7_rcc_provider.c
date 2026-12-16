@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stm32h7xx_ll_bus.h>
 
 #define RCC_RESULT(c) ((os_result){ (c), OS_DOMAIN_PLATFORM, 0u, 0u })
 
@@ -18,11 +19,256 @@ static spinlock_t g_rcc_lock = SP_UNLOCKED;
 static uint8_t g_rcc_refcount[STM32H7_LL_BUS_GROUP_COUNT][32u];
 static uint32_t g_rcc_early_mask[STM32H7_LL_BUS_GROUP_COUNT];
 
+/* Strict allowlist of device-owned peripheral clock gates per STM32H7 bus group.
+ * Explicitly excludes all chip-wide infrastructure clocks (DMA1/2, D2SRAM1/2/3,
+ * MDMA, GPIOA..GPIOK, BDMA, BKPRAM, SRDSRAM/SRAM4, SYSCFG, CRS, HSEM, VREF)
+ * and all reserved/undefined register bits.
+ */
+static uint32_t rcc_allowed_periph_mask(uint32_t bus_group)
+{
+  uint32_t mask = 0u;
+
+  switch (bus_group)
+    {
+      case STM32H7_LL_BUS_AHB1_GRP1:
+#ifdef LL_AHB1_GRP1_PERIPH_ADC12
+        mask |= LL_AHB1_GRP1_PERIPH_ADC12;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_ETH1MAC
+        mask |= LL_AHB1_GRP1_PERIPH_ETH1MAC;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_ETH1TX
+        mask |= LL_AHB1_GRP1_PERIPH_ETH1TX;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_ETH1RX
+        mask |= LL_AHB1_GRP1_PERIPH_ETH1RX;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_USB1OTGHS
+        mask |= LL_AHB1_GRP1_PERIPH_USB1OTGHS;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_USB1OTGHSULPI
+        mask |= LL_AHB1_GRP1_PERIPH_USB1OTGHSULPI;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_USB2OTGHS
+        mask |= LL_AHB1_GRP1_PERIPH_USB2OTGHS;
+#endif
+#ifdef LL_AHB1_GRP1_PERIPH_USB2OTGHSULPI
+        mask |= LL_AHB1_GRP1_PERIPH_USB2OTGHSULPI;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_AHB2_GRP1:
+#ifdef LL_AHB2_GRP1_PERIPH_RNG
+        mask |= LL_AHB2_GRP1_PERIPH_RNG;
+#endif
+#ifdef LL_AHB2_GRP1_PERIPH_SDMMC2
+        mask |= LL_AHB2_GRP1_PERIPH_SDMMC2;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_AHB3_GRP1:
+#ifdef LL_AHB3_GRP1_PERIPH_DMA2D
+        mask |= LL_AHB3_GRP1_PERIPH_DMA2D;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_JPGDEC
+        mask |= LL_AHB3_GRP1_PERIPH_JPGDEC;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_FMC
+        mask |= LL_AHB3_GRP1_PERIPH_FMC;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_QSPI
+        mask |= LL_AHB3_GRP1_PERIPH_QSPI;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_OSPI1
+        mask |= LL_AHB3_GRP1_PERIPH_OSPI1;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_OSPI2
+        mask |= LL_AHB3_GRP1_PERIPH_OSPI2;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_OCTOSPIM
+        mask |= LL_AHB3_GRP1_PERIPH_OCTOSPIM;
+#endif
+#ifdef LL_AHB3_GRP1_PERIPH_SDMMC1
+        mask |= LL_AHB3_GRP1_PERIPH_SDMMC1;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_AHB4_GRP1:
+#ifdef LL_AHB4_GRP1_PERIPH_CRC
+        mask |= LL_AHB4_GRP1_PERIPH_CRC;
+#endif
+#ifdef LL_AHB4_GRP1_PERIPH_ADC3
+        mask |= LL_AHB4_GRP1_PERIPH_ADC3;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_APB1_GRP1:
+#ifdef LL_APB1_GRP1_PERIPH_TIM2
+        mask |= LL_APB1_GRP1_PERIPH_TIM2;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM3
+        mask |= LL_APB1_GRP1_PERIPH_TIM3;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM4
+        mask |= LL_APB1_GRP1_PERIPH_TIM4;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM5
+        mask |= LL_APB1_GRP1_PERIPH_TIM5;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM6
+        mask |= LL_APB1_GRP1_PERIPH_TIM6;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM7
+        mask |= LL_APB1_GRP1_PERIPH_TIM7;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM12
+        mask |= LL_APB1_GRP1_PERIPH_TIM12;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM13
+        mask |= LL_APB1_GRP1_PERIPH_TIM13;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_TIM14
+        mask |= LL_APB1_GRP1_PERIPH_TIM14;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_SPI2
+        mask |= LL_APB1_GRP1_PERIPH_SPI2;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_SPI3
+        mask |= LL_APB1_GRP1_PERIPH_SPI3;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_USART2
+        mask |= LL_APB1_GRP1_PERIPH_USART2;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_USART3
+        mask |= LL_APB1_GRP1_PERIPH_USART3;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_UART4
+        mask |= LL_APB1_GRP1_PERIPH_UART4;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_UART5
+        mask |= LL_APB1_GRP1_PERIPH_UART5;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_I2C1
+        mask |= LL_APB1_GRP1_PERIPH_I2C1;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_I2C2
+        mask |= LL_APB1_GRP1_PERIPH_I2C2;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_I2C3
+        mask |= LL_APB1_GRP1_PERIPH_I2C3;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_I2C5
+        mask |= LL_APB1_GRP1_PERIPH_I2C5;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_DAC12
+        mask |= LL_APB1_GRP1_PERIPH_DAC12;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_UART7
+        mask |= LL_APB1_GRP1_PERIPH_UART7;
+#endif
+#ifdef LL_APB1_GRP1_PERIPH_UART8
+        mask |= LL_APB1_GRP1_PERIPH_UART8;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_APB1_GRP2:
+#ifdef LL_APB1_GRP2_PERIPH_FDCAN
+        mask |= LL_APB1_GRP2_PERIPH_FDCAN;
+#endif
+#ifdef LL_APB1_GRP2_PERIPH_TIM23
+        mask |= LL_APB1_GRP2_PERIPH_TIM23;
+#endif
+#ifdef LL_APB1_GRP2_PERIPH_TIM24
+        mask |= LL_APB1_GRP2_PERIPH_TIM24;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_APB2_GRP1:
+#ifdef LL_APB2_GRP1_PERIPH_TIM1
+        mask |= LL_APB2_GRP1_PERIPH_TIM1;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_TIM8
+        mask |= LL_APB2_GRP1_PERIPH_TIM8;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_USART1
+        mask |= LL_APB2_GRP1_PERIPH_USART1;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_USART6
+        mask |= LL_APB2_GRP1_PERIPH_USART6;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_UART9
+        mask |= LL_APB2_GRP1_PERIPH_UART9;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_USART10
+        mask |= LL_APB2_GRP1_PERIPH_USART10;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_SPI1
+        mask |= LL_APB2_GRP1_PERIPH_SPI1;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_SPI4
+        mask |= LL_APB2_GRP1_PERIPH_SPI4;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_TIM15
+        mask |= LL_APB2_GRP1_PERIPH_TIM15;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_TIM16
+        mask |= LL_APB2_GRP1_PERIPH_TIM16;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_TIM17
+        mask |= LL_APB2_GRP1_PERIPH_TIM17;
+#endif
+#ifdef LL_APB2_GRP1_PERIPH_SPI5
+        mask |= LL_APB2_GRP1_PERIPH_SPI5;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_APB3_GRP1:
+#ifdef LL_APB3_GRP1_PERIPH_LTDC
+        mask |= LL_APB3_GRP1_PERIPH_LTDC;
+#endif
+#ifdef LL_APB3_GRP1_PERIPH_WWDG1
+        mask |= LL_APB3_GRP1_PERIPH_WWDG1;
+#endif
+        return mask;
+
+      case STM32H7_LL_BUS_APB4_GRP1:
+#ifdef LL_APB4_GRP1_PERIPH_LPUART1
+        mask |= LL_APB4_GRP1_PERIPH_LPUART1;
+#endif
+#ifdef LL_APB4_GRP1_PERIPH_SPI6
+        mask |= LL_APB4_GRP1_PERIPH_SPI6;
+#endif
+#ifdef LL_APB4_GRP1_PERIPH_I2C4
+        mask |= LL_APB4_GRP1_PERIPH_I2C4;
+#endif
+#ifdef LL_APB4_GRP1_PERIPH_RTCAPB
+        mask |= LL_APB4_GRP1_PERIPH_RTCAPB;
+#endif
+        return mask;
+
+      default:
+        return 0u;
+    }
+}
+
 static bool rcc_bus_valid(uint32_t bus_group, uint32_t periph_mask)
 {
-  return bus_group >= (uint32_t)STM32H7_LL_BUS_AHB1_GRP1 &&
-         bus_group < STM32H7_LL_BUS_GROUP_COUNT &&
-         periph_mask != 0u;
+  uint32_t allowed;
+
+  if (bus_group < (uint32_t)STM32H7_LL_BUS_AHB1_GRP1 ||
+      bus_group >= STM32H7_LL_BUS_GROUP_COUNT ||
+      periph_mask == 0u)
+    {
+      return false;
+    }
+
+  allowed = rcc_allowed_periph_mask(bus_group);
+  return allowed != 0u && (periph_mask & ~allowed) == 0u;
+}
+
+static bool rcc_validate_config(const struct stm32h7_rcc_config *hw)
+{
+  return hw != NULL && rcc_bus_valid((uint32_t)hw->bus_group, hw->ll_bus_periph);
 }
 
 static uint32_t rcc_dec_mask_locked(uint8_t bus_group, uint32_t mask)
@@ -315,5 +561,6 @@ static os_result rcc_get_rate_hz(const struct stm32h7_rcc_config *hw,
   return OS_RESULT_OK;
 }
 
-OS_CLOCK_PROVIDER(stm32h7_rcc, struct stm32h7_rcc_config,
-                  rcc_enable, rcc_disable, rcc_get_rate_hz);
+OS_CLOCK_PROVIDER_VALIDATE(stm32h7_rcc, struct stm32h7_rcc_config,
+                           rcc_enable, rcc_disable, rcc_get_rate_hz,
+                           rcc_validate_config);

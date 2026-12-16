@@ -280,6 +280,7 @@ stm32h7_tim_host *stm32h7_tim_find_by_device(const os_device_desc *dev)
 
   if (dev == NULL ||
       dev->driver != &stm32h7_tim_driver ||
+      os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY ||
       dev->drv_priv == 0u)
     {
       return NULL;
@@ -801,6 +802,11 @@ static os_result stm32h7_tim_driver_probe(
       return TIM_RES(OS_INVALID_ARGUMENT);
     }
 
+  if (dev->family != OS_FAMILY_NONE || dev->family_config != NULL)
+    {
+      return TIM_RES(OS_TYPE_MISMATCH);
+    }
+
   if (dev->drv_priv == 0u)
     {
       return TIM_RES(OS_UNAVAILABLE);
@@ -861,8 +867,17 @@ static os_result stm32h7_tim_driver_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_tim_driver,
-                    struct stm32h7_tim_driver_config,
-                    stm32h7_tim_priv_storage,
-                    stm32h7_tim_driver_probe);
+static uintptr_t stm32h7_tim_exclusive_mmio(
+    const struct stm32h7_tim_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_tim_driver,
+                       struct stm32h7_tim_driver_config,
+                       stm32h7_tim_priv_storage,
+                       stm32h7_tim_driver_probe,
+                       0u,
+                       0u,
+                       stm32h7_tim_exclusive_mmio);
 #endif

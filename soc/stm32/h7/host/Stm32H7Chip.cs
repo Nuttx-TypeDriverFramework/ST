@@ -98,6 +98,27 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
         InternalFlash.CompilePartitions(platform, ctx);
     }
 
+    public void CompileOverlayDevices(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(basePlatform);
+        ArgumentNullException.ThrowIfNull(overlayDevices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        foreach (var ltdc in overlayDevices.OfType<Ltdc>())
+        {
+            ctx.Error(
+                ltdc.Source,
+                "OSCFG_TOPOLOGY",
+                $"LTDC display controller '{ltdc.Name}' is forbidden in a runtime DTB overlay (PLL3 pixel clock is immutable after Stage 0).");
+        }
+
+        Fdcan.CompileOverlayMessageRam(basePlatform, overlayDevices, ctx);
+        InternalFlash.CompileOverlayPartitions(basePlatform, overlayDevices, ctx);
+    }
+
     public void ValidateDerivedDevices(
         IPlatform mainPlatform,
         IReadOnlyList<IDeviceNode> derivedDevices,
@@ -115,6 +136,24 @@ public sealed partial class PartSelection : IChip, INuttXChipSymbols
                 ctx,
                 mainPlatform.Firmware.AlsoSupport);
         }
+    }
+
+    public void ValidateOverlayDevices(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(basePlatform);
+        ArgumentNullException.ThrowIfNull(overlayDevices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        // LTDC is already rejected with OSCFG_TOPOLOGY in CompileOverlayDevices;
+        // omit it here so boards without explicit Pll3M/Pll3N do not emit a
+        // contradictory derived-board PLL3 suggestion.
+        IReadOnlyList<IDeviceNode> nonLtdc = overlayDevices.Any(static d => d is Ltdc)
+            ? overlayDevices.Where(static d => d is not Ltdc).ToArray()
+            : overlayDevices;
+        ValidateDerivedDevices(basePlatform, nonLtdc, ctx);
     }
 
     public IReadOnlyList<CObjectDecl> BuildFirmwareObjects(

@@ -23,6 +23,10 @@ struct stm32h7_irq_config
 OS_IRQ_PROVIDER_DECLARE(stm32h7_irq, struct stm32h7_irq_config);
 
 void stm32h7_irq_detach(IRQn_Type irqn);
+os_result stm32h7_irq_attach_internal(const struct stm32h7_irq_config *hw,
+                                      os_irq_listener *listener);
+os_result stm32h7_irq_enable_internal(const struct stm32h7_irq_config *hw);
+os_result stm32h7_irq_disable_internal(const struct stm32h7_irq_config *hw);
 
 #endif /* USE_HAL_DRIVER */
 

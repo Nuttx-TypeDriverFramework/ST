@@ -182,7 +182,16 @@ static os_result stm32h7_iwdg_probe(const os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_iwdg_driver,
-                    struct stm32h7_iwdg_driver_config,
-                    stm32h7_iwdg_priv_storage,
-                    stm32h7_iwdg_probe);
+static uintptr_t stm32h7_iwdg_exclusive_mmio(
+    const struct stm32h7_iwdg_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_iwdg_driver,
+                       struct stm32h7_iwdg_driver_config,
+                       stm32h7_iwdg_priv_storage,
+                       stm32h7_iwdg_probe,
+                       0u,
+                       0u,
+                       stm32h7_iwdg_exclusive_mmio);

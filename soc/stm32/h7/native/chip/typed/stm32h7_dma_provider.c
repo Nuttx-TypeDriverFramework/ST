@@ -922,14 +922,13 @@ static os_result dma_reserve(const stm32h7_dma_route_hw_config *hw,
 
   irq_cfg.irqn = hw->irqn;
   irq_cfg.priority = hw->irq_priority;
-  rc = stm32h7_irq.attach(&stm32h7_irq, (const uint8_t *)&irq_cfg,
-                          &slot->irq_listener);
+  rc = stm32h7_irq_attach_internal(&irq_cfg, &slot->irq_listener);
   if (rc.code != OS_OK)
     {
       goto err_deinit;
     }
 
-  rc = stm32h7_irq.enable(&stm32h7_irq, (const uint8_t *)&irq_cfg);
+  rc = stm32h7_irq_enable_internal(&irq_cfg);
   if (rc.code != OS_OK)
     {
       goto err_detach;
@@ -1097,8 +1096,40 @@ fault_exit_locked:
   return DMA_RESULT(OS_IO_ERROR);
 }
 
-OS_DMA_PROVIDER(stm32h7_dma, struct stm32h7_dma_route_hw_config,
-                dma_reserve, dma_release);
+static bool dma_validate_config(const stm32h7_dma_route_hw_config *hw)
+{
+  uint8_t bus_group = 0u;
+  uint32_t bus_periph = 0u;
+
+  return hw != NULL &&
+         hw->controller_base != 0u &&
+         hw->stream_base != 0u &&
+         hw->stream_number < 8u &&
+         controller_bus_info(hw, &bus_group, &bus_periph) &&
+         hw->irq_priority >= STM32H7_IRQ_MIN_PRIORITY &&
+         hw->irq_priority <= STM32H7_IRQ_MAX_PRIORITY &&
+         IS_DMA_PRIORITY(hw->priority) &&
+         (hw->is_bdma ? IS_BDMA_REQUEST(hw->request)
+                      : IS_DMA_REQUEST(hw->request));
+}
+
+static bool dma_conflicts(const stm32h7_dma_route_hw_config *a,
+                          const stm32h7_dma_route_hw_config *b)
+{
+  if (a == NULL || b == NULL)
+    {
+      return false;
+    }
+
+  return (a->stream_base != 0u && a->stream_base == b->stream_base) ||
+         (a->controller_base != 0u &&
+          a->controller_base == b->controller_base &&
+          a->stream_number == b->stream_number);
+}
+
+OS_DMA_PROVIDER_EX(stm32h7_dma, struct stm32h7_dma_route_hw_config,
+                   dma_reserve, dma_release,
+                   dma_validate_config, dma_conflicts);
 
 static inline bool dma_addrs_aligned(uintptr_t periph_addr,
                                      uintptr_t mem_bus_addr,

@@ -110,7 +110,7 @@ static void sdram_collect_active_banks(const os_device_desc *self_dev,
 
       if (other == NULL || other == self_dev ||
           other->driver != &stm32h7_fmc_sdram_driver ||
-          other->state != OS_DEVICE_STATE_READY ||
+          os_device_state_load_acq(other) != OS_DEVICE_STATE_READY ||
           other->hw_config == NULL)
         {
           continue;
@@ -821,6 +821,11 @@ static os_result stm32h7_fmc_sdram_probe(
       return SDRAM_RES_DET(OS_INVALID_ARGUMENT, SDRAM_ERR_DEV_NULL);
     }
 
+  if (dev->family != OS_FAMILY_NONE || dev->family_config != NULL)
+    {
+      return SDRAM_RES_DET(OS_TYPE_MISMATCH, SDRAM_ERR_DEV_NULL);
+    }
+
   sdram_collect_active_banks(dev, &active);
   has_peer_bank = (active.bank_mask != 0u);
   OS_TRY(validate_hw_config(cfg, &active));
@@ -875,6 +880,16 @@ static os_result stm32h7_fmc_sdram_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER(stm32h7_fmc_sdram_driver,
-          struct stm32h7_fmc_sdram_hw_config,
-          stm32h7_fmc_sdram_probe);
+static uintptr_t stm32h7_fmc_sdram_exclusive_mmio(
+    const struct stm32h7_fmc_sdram_hw_config *cfg)
+{
+  (void)cfg;
+  return (uintptr_t)FMC_R_BASE;
+}
+
+OS_DRIVER_EX(stm32h7_fmc_sdram_driver,
+             struct stm32h7_fmc_sdram_hw_config,
+             stm32h7_fmc_sdram_probe,
+             OS_DRIVER_FLAG_NO_OVERLAY,
+             0u,
+             stm32h7_fmc_sdram_exclusive_mmio);

@@ -1840,13 +1840,18 @@ static os_result i2c_validate_probe_resources(
     {
       IRQn_Type ev_irqn;
       IRQn_Type er_irqn;
-      if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
+      if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 2u ||
+          !stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
                                         &ev_irqn, &er_irqn) ||
           !stm32h7_probe_check_irq(dev, 0u, ev_irqn) ||
           !stm32h7_probe_check_irq(dev, 1u, er_irqn))
         {
           return I2C_HW_RES(OS_CONFIG_CONFLICT);
         }
+    }
+  else if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
+    {
+      return I2C_HW_RES(OS_CONFIG_CONFLICT);
     }
 
   if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA)
@@ -1999,7 +2004,16 @@ fail:
   return res;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_i2c_driver,
-                    struct stm32h7_i2c_driver_config,
-                    stm32h7_i2c_priv_storage,
-                    stm32h7_i2c_probe);
+static uintptr_t stm32h7_i2c_exclusive_mmio(
+    const struct stm32h7_i2c_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_i2c_driver,
+                       struct stm32h7_i2c_driver_config,
+                       stm32h7_i2c_priv_storage,
+                       stm32h7_i2c_probe,
+                       0u,
+                       2u,
+                       stm32h7_i2c_exclusive_mmio);

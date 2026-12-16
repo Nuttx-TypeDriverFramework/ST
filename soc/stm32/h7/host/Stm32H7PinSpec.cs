@@ -14,12 +14,14 @@ namespace ST.STM32.STM32H7.Host;
 ///   <item>[19:16] af (0..15)</item>
 ///   <item>[20]    initial_high (0/1)</item>
 ///   <item>[21]    analog_switch (0/1)</item>
-///   <item>[31:22] reserved (0)</item>
+///   <item>[22]    exti (0/1)</item>
+///   <item>[31:23] reserved (0)</item>
 /// </list>
 /// </summary>
 public static class Stm32H7PinSpec
 {
-    public const uint ReservedMask = 0xFFC00000u;
+    public const uint ExtiBit = 1u << 22;
+    public const uint ReservedMask = 0xFF800000u;
     public const uint None = 0xFFFFFFFFu;
 
     public static uint Pack(
@@ -30,7 +32,8 @@ public static class Stm32H7PinSpec
         PinSpeed speed,
         uint af = 0u,
         bool initialHigh = false,
-        bool analogSwitch = false)
+        bool analogSwitch = false,
+        bool exti = false)
     {
         if (portIndex >= 11u)
             throw new InvalidDataException($"OSCFG_PIN_CONFLICT: STM32H7 port index {portIndex} out of range 0..10.");
@@ -42,15 +45,17 @@ public static class Stm32H7PinSpec
         uint pullVal = pull switch
         {
             PinPull.None => 0u,
+            PinPull.Up => 1u,
             PinPull.Down => 2u,
-            _ => 1u
+            _ => throw new InvalidDataException($"OSCFG_PIN_CONFLICT: Unsupported STM32H7 GPIO pin pull '{pull}'.")
         };
         uint speedVal = speed switch
         {
             PinSpeed.Low => 0u,
             PinSpeed.Medium => 1u,
             PinSpeed.High => 2u,
-            _ => 3u
+            PinSpeed.VeryHigh => 3u,
+            _ => throw new InvalidDataException($"OSCFG_PIN_CONFLICT: Unsupported STM32H7 GPIO pin speed '{speed}'.")
         };
         if (af > 15u)
             throw new InvalidDataException($"OSCFG_PIN_CONFLICT: STM32H7 pin AF {af} out of range 0..15.");
@@ -62,7 +67,8 @@ public static class Stm32H7PinSpec
              | ((speedVal & 0x03u) << 14)
              | ((af & 0x0Fu) << 16)
              | ((initialHigh ? 1u : 0u) << 20)
-             | ((analogSwitch ? 1u : 0u) << 21);
+             | ((analogSwitch ? 1u : 0u) << 21)
+             | ((exti ? 1u : 0u) << 22);
     }
 
     public static uint Pack(
@@ -72,11 +78,12 @@ public static class Stm32H7PinSpec
         PinPull pull,
         PinSpeed speed,
         bool initialHigh = false,
-        bool? closeAnalogSwitch = null)
+        bool? closeAnalogSwitch = null,
+        bool exti = false)
     {
         ArgumentNullException.ThrowIfNull(pin);
         bool analogSwitch = closeAnalogSwitch ?? (mode == Stm32H7GpioPinMode.Analog ? false : pin.IsAnalogSwitchPad);
-        return Pack(pin.PortIndex, pin.Line, mode, pull, speed, af, initialHigh, analogSwitch);
+        return Pack(pin.PortIndex, pin.Line, mode, pull, speed, af, initialHigh, analogSwitch, exti);
     }
 
     public static uint Line(uint spec) => spec & 0x0Fu;
@@ -87,4 +94,5 @@ public static class Stm32H7PinSpec
     public static uint Alternate(uint spec) => (spec >> 16) & 0x0Fu;
     public static bool InitialHigh(uint spec) => ((spec >> 20) & 0x01u) != 0u;
     public static bool AnalogSwitch(uint spec) => ((spec >> 21) & 0x01u) != 0u;
+    public static bool Exti(uint spec) => ((spec >> 22) & 0x01u) != 0u;
 }

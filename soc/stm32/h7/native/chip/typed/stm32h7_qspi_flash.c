@@ -558,7 +558,16 @@ err_clear:
   return res;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_qspi_flash_driver,
-                    struct stm32h7_qspi_flash_driver_config,
-                    stm32h7_qspi_flash_priv_storage,
-                    stm32h7_qspi_flash_probe);
+static uintptr_t stm32h7_qspi_flash_exclusive_mmio(
+    const struct stm32h7_qspi_flash_driver_config *cfg)
+{
+  return cfg->reg_base;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_qspi_flash_driver,
+                       struct stm32h7_qspi_flash_driver_config,
+                       stm32h7_qspi_flash_priv_storage,
+                       stm32h7_qspi_flash_probe,
+                       OS_DRIVER_FLAG_NO_OVERLAY,
+                       1u,
+                       stm32h7_qspi_flash_exclusive_mmio);

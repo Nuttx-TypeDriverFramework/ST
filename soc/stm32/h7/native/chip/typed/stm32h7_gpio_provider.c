@@ -911,5 +911,85 @@ static os_result gpio_release(const struct stm32h7_gpio_config *hw)
   return OS_RESULT_OK;
 }
 
-OS_PIN_PROVIDER(stm32h7_gpio, struct stm32h7_gpio_config,
-                gpio_apply, gpio_release);
+static bool gpio_validate_config(const struct stm32h7_gpio_config *hw)
+{
+  uint16_t seen_port[STM32H7_GPIO_PORT_COUNT];
+  uint16_t seen_exti = 0u;
+  uint32_t i;
+
+  if (hw == NULL || hw->pins == NULL || hw->pin_count == 0u)
+    {
+      return false;
+    }
+
+  memset(seen_port, 0, sizeof(seen_port));
+  for (i = 0u; i < hw->pin_count; i++)
+    {
+      stm32h7_pin_spec spec = hw->pins[i];
+      uint8_t port;
+      uint8_t line;
+      uint16_t bit;
+
+      if (!stm32h7_pin_spec_valid(spec))
+        {
+          return false;
+        }
+
+      port = stm32h7_pin_port(spec);
+      line = stm32h7_pin_line(spec);
+      bit  = (uint16_t)(1u << line);
+      if ((seen_port[port] & bit) != 0u)
+        {
+          return false;
+        }
+      seen_port[port] |= bit;
+
+      if (stm32h7_pin_exti(spec))
+        {
+          if ((seen_exti & bit) != 0u)
+            {
+              return false;
+            }
+          seen_exti |= bit;
+        }
+    }
+
+  return true;
+}
+
+static bool gpio_conflicts(const struct stm32h7_gpio_config *a,
+                           const struct stm32h7_gpio_config *b)
+{
+  uint32_t ia;
+  uint32_t ib;
+
+  if (a == NULL || b == NULL || a->pins == NULL || b->pins == NULL)
+    {
+      return false;
+    }
+
+  for (ia = 0u; ia < a->pin_count; ia++)
+    {
+      uint8_t pa = stm32h7_pin_port(a->pins[ia]);
+      uint8_t la = stm32h7_pin_line(a->pins[ia]);
+      bool ea = stm32h7_pin_exti(a->pins[ia]);
+
+      for (ib = 0u; ib < b->pin_count; ib++)
+        {
+          uint8_t pb = stm32h7_pin_port(b->pins[ib]);
+          uint8_t lb = stm32h7_pin_line(b->pins[ib]);
+          bool eb = stm32h7_pin_exti(b->pins[ib]);
+
+          if ((pa == pb && la == lb) || (ea && eb && la == lb))
+            {
+              return true;
+            }
+        }
+    }
+
+  return false;
+}
+
+OS_PIN_PROVIDER_EX(stm32h7_gpio, struct stm32h7_gpio_config,
+                   gpio_apply, gpio_release,
+                   gpio_validate_config, gpio_conflicts);

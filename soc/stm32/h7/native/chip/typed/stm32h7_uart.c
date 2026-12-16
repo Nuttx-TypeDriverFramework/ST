@@ -1579,12 +1579,17 @@ static os_result uart_validate_probe_resources(
   if (needs_irq)
     {
       IRQn_Type expected_irqn;
-      if (!stm32h7_periph_expected_irqn((uintptr_t)hw_cfg->instance,
+      if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+          !stm32h7_periph_expected_irqn((uintptr_t)hw_cfg->instance,
                                         &expected_irqn, NULL) ||
           !stm32h7_probe_check_irq(dev, 0u, expected_irqn))
         {
           return UART_RES(OS_CONFIG_CONFLICT);
         }
+    }
+  else if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
+    {
+      return UART_RES(OS_CONFIG_CONFLICT);
     }
 
 #ifdef CONFIG_OS_DMA
@@ -1713,7 +1718,16 @@ static os_result stm32h7_uart_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_uart_driver,
-                    struct stm32h7_uart_driver_config,
-                    stm32h7_uart_priv_storage,
-                    stm32h7_uart_probe);
+static uintptr_t stm32h7_uart_exclusive_mmio(
+    const struct stm32h7_uart_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_uart_driver,
+                       struct stm32h7_uart_driver_config,
+                       stm32h7_uart_priv_storage,
+                       stm32h7_uart_probe,
+                       0u,
+                       1u,
+                       stm32h7_uart_exclusive_mmio);

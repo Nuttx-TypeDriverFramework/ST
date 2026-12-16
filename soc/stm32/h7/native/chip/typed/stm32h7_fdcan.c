@@ -1674,12 +1674,17 @@ static os_result fdcan_validate_family_config(
   if (cfg->transport_mode == OS_TRANSPORT_IRQ)
     {
       IRQn_Type expected_irqn;
-      if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
+      if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+          !stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
                                         &expected_irqn, NULL) ||
           !stm32h7_probe_check_irq(dev, 0u, expected_irqn))
         {
           return CAN_HW_RES(OS_CONFIG_CONFLICT);
         }
+    }
+  else if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
+    {
+      return CAN_HW_RES(OS_CONFIG_CONFLICT);
     }
 
   return OS_RESULT_OK;
@@ -1852,7 +1857,16 @@ fail:
   return rc;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_fdcan_driver,
-                    struct stm32h7_fdcan_driver_config,
-                    stm32h7_fdcan_priv_storage,
-                    stm32h7_fdcan_probe);
+static uintptr_t stm32h7_fdcan_exclusive_mmio(
+    const struct stm32h7_fdcan_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_fdcan_driver,
+                       struct stm32h7_fdcan_driver_config,
+                       stm32h7_fdcan_priv_storage,
+                       stm32h7_fdcan_probe,
+                       0u,
+                       1u,
+                       stm32h7_fdcan_exclusive_mmio);

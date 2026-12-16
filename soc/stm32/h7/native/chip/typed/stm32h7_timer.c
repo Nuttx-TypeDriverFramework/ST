@@ -1622,7 +1622,9 @@ static os_result h7tim_validate_probe_cfg(
       return h7tim_res(OS_INVALID_ARGUMENT);
     }
 
-  if (!h7tim_expected_irqs(cfg->instance_number, &up_irqn, &cc_irqn) ||
+  if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) !=
+        (cfg->has_split_cc_irq ? 2u : 1u) ||
+      !h7tim_expected_irqs(cfg->instance_number, &up_irqn, &cc_irqn) ||
       !stm32h7_probe_check_irq(dev, 0u, up_irqn) ||
       (cfg->has_split_cc_irq && !stm32h7_probe_check_irq(dev, 1u, cc_irqn)))
     {
@@ -1780,7 +1782,16 @@ static os_result stm32h7_timer_probe(
   return rc;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_timer_driver,
-                    struct stm32h7_timer_driver_config,
-                    stm32h7_timer_priv_storage,
-                    stm32h7_timer_probe);
+static uintptr_t stm32h7_timer_exclusive_mmio(
+    const struct stm32h7_timer_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_timer_driver,
+                       struct stm32h7_timer_driver_config,
+                       stm32h7_timer_priv_storage,
+                       stm32h7_timer_probe,
+                       0u,
+                       2u,
+                       stm32h7_timer_exclusive_mmio);

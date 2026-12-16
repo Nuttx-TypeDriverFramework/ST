@@ -33,31 +33,6 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         Apb4Divider == 0 ||
         HasZeroDividerCore;
 
-    internal static string StripOscfgPrefix(string message)
-    {
-        string current = message.TrimStart();
-        while (current.StartsWith("OSCFG_", StringComparison.Ordinal))
-        {
-            int colon = current.IndexOf(':');
-            if (colon <= 0)
-                break;
-            bool isTag = true;
-            for (int i = 0; i < colon; i++)
-            {
-                char c = current[i];
-                if (!(char.IsAsciiLetterUpper(c) || char.IsAsciiDigit(c) || c == '_'))
-                {
-                    isTag = false;
-                    break;
-                }
-            }
-            if (!isTag)
-                break;
-            current = current[(colon + 1)..].TrimStart();
-        }
-        return current;
-    }
-
     public ulong SystemClockHz => HasZeroDivider() ? 0UL : CpuHz;
 
     public CValue Config => BuildClockStruct(
@@ -719,7 +694,7 @@ public abstract partial class Stm32H7ClockPlan : IClockPlan
         catch (InvalidDataException ex)
         {
             reportedClockError = true;
-            ctx.Error(source, "OSCFG_CLOCK_CONFLICT", StripOscfgPrefix(ex.Message));
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
         }
 
         if (!reportedClockError && HasZeroDivider())

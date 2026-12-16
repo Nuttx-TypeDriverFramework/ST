@@ -132,18 +132,6 @@ static void w1_set_primask(uint32_t pm)
 #define GPIO_PIN_15              ((uint16_t)0x8000u)
 #define GPIO_PIN_All             ((uint16_t)0xFFFFu)
 
-#define LL_AHB4_GRP1_PERIPH_GPIOA  (UINT32_C(1) << 0)
-#define LL_AHB4_GRP1_PERIPH_GPIOB  (UINT32_C(1) << 1)
-#define LL_AHB4_GRP1_PERIPH_GPIOC  (UINT32_C(1) << 2)
-#define LL_AHB4_GRP1_PERIPH_GPIOD  (UINT32_C(1) << 3)
-#define LL_AHB4_GRP1_PERIPH_GPIOE  (UINT32_C(1) << 4)
-#define LL_AHB4_GRP1_PERIPH_GPIOF  (UINT32_C(1) << 5)
-#define LL_AHB4_GRP1_PERIPH_GPIOG  (UINT32_C(1) << 6)
-#define LL_AHB4_GRP1_PERIPH_GPIOH  (UINT32_C(1) << 7)
-#define LL_AHB4_GRP1_PERIPH_GPIOJ  (UINT32_C(1) << 9)
-#define LL_AHB4_GRP1_PERIPH_GPIOK  (UINT32_C(1) << 10)
-#define LL_APB4_GRP1_PERIPH_SYSCFG (UINT32_C(1) << 1)
-
 #define SYSCFG_SWITCH_PA0          0u
 #define SYSCFG_SWITCH_PA1          1u
 #define SYSCFG_SWITCH_PC2          2u
@@ -156,14 +144,6 @@ static void w1_set_primask(uint32_t pm)
 #define SYSCFG_SWITCH_PC2_OPEN     0x22u
 #define SYSCFG_SWITCH_PC3_CLOSE    0x13u
 #define SYSCFG_SWITCH_PC3_OPEN     0x23u
-
-#define EXTI0_IRQn                 ((IRQn_Type)6)
-#define EXTI1_IRQn                 ((IRQn_Type)7)
-#define EXTI2_IRQn                 ((IRQn_Type)8)
-#define EXTI3_IRQn                 ((IRQn_Type)9)
-#define EXTI4_IRQn                 ((IRQn_Type)10)
-#define EXTI9_5_IRQn               ((IRQn_Type)23)
-#define EXTI15_10_IRQn             ((IRQn_Type)40)
 
 typedef struct
 {
@@ -1150,7 +1130,10 @@ static void w1_exti_clr_flag(uint32_t m)
 static os_result w1_gpio_register_device(const os_device_desc *d,
                                          os_gpio_backend *hw)
 {
-  (void)d;
+  if (d == NULL || d->family != OS_FAMILY_GPIO)
+    {
+      return (os_result){ OS_TYPE_MISMATCH, OS_DOMAIN_GPIO, 0u, 0u };
+    }
   if (hw != NULL)
     {
       __atomic_store_n(&hw->owner,
@@ -1176,6 +1159,9 @@ static void w1_gpio_backend_irq_ev(os_gpio_dev *l,
 #define irq_detach                    w1_irq_detach
 #define stm32h7_irq                   w1_stm32h7_irq
 #define stm32h7_irq_detach            w1_stm32h7_irq_detach
+#define stm32h7_irq_attach_internal   w1_stm32h7_irq_attach_internal
+#define stm32h7_irq_enable_internal   w1_stm32h7_irq_enable_internal
+#define stm32h7_irq_disable_internal  w1_stm32h7_irq_disable_internal
 #define HAL_GPIO_Init                 w1_hal_gpio_init
 #define HAL_GPIO_DeInit               w1_hal_gpio_deinit
 #define HAL_GPIO_WritePin             w1_hal_gpio_write
@@ -1833,9 +1819,11 @@ int test_w1_rcc_irq_and_gpio_providers(void)
   struct stm32h7_rcc_config rcc_cfg;
   struct stm32h7_irq_config irq_cfg;
   uint64_t rate_hz = 0u;
-  stm32h7_pin_spec pa0_spec = STM32H7_PIN_SPEC(0u, 0u, STM32H7_PIN_MODE_INPUT,
-                                               GPIO_NOPULL, GPIO_SPEED_FREQ_LOW,
-                                               0u, false, true);
+  stm32h7_pin_spec pa0_spec =
+      (stm32h7_pin_spec)(STM32H7_PIN_SPEC(0u, 0u, STM32H7_PIN_MODE_INPUT,
+                                          GPIO_NOPULL, GPIO_SPEED_FREQ_LOW,
+                                          0u, false, true) |
+                         STM32H7_PIN_SPEC_EXTI);
   stm32h7_pin_spec pa15_spec = STM32H7_PIN_SPEC(0u, 15u, STM32H7_PIN_MODE_AF_PP,
                                                 GPIO_NOPULL, GPIO_SPEED_FREQ_LOW,
                                                 7u, false, false);
@@ -1881,6 +1869,107 @@ int test_w1_rcc_irq_and_gpio_providers(void)
   rcc_cfg.bus_group = (stm32h7_ll_bus_group)99u;
   TEST_CHECK(rcc_get_rate_hz(&rcc_cfg, &rate_hz).code == OS_INVALID_ARGUMENT);
 
+  /* P1-3: stm32h7_rcc validate_config & runtime strict device-clock allowlist */
+  {
+    static const struct
+    {
+      stm32h7_ll_bus_group bus;
+      uint32_t             mask;
+    } k_blocked_clks[] =
+    {
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_DMA1 },
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_DMA2 },
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_ETH1MAC | LL_AHB1_GRP1_PERIPH_DMA1 },
+      { STM32H7_LL_BUS_AHB1_GRP1, UINT32_C(1) << 31 },
+      { STM32H7_LL_BUS_AHB2_GRP1, LL_AHB2_GRP1_PERIPH_D2SRAM1 },
+      { STM32H7_LL_BUS_AHB2_GRP1, LL_AHB2_GRP1_PERIPH_D2SRAM2 },
+      { STM32H7_LL_BUS_AHB2_GRP1, UINT32_C(0x80000000) }, /* D2SRAM3 (H743) / reserved (H723) */
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_MDMA },
+      { STM32H7_LL_BUS_AHB3_GRP1, UINT32_C(0x00000020) }, /* JPGDEC absent on H723 */
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOA },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOB },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOC },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOD },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOE },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOF },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOG },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOH },
+      { STM32H7_LL_BUS_AHB4_GRP1, UINT32_C(1) << 8 },     /* GPIOI absent on H723 */
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOJ },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_GPIOK },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_BDMA },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_BKPRAM },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_SRDSRAM },
+      { STM32H7_LL_BUS_APB1_GRP1, UINT32_C(0x00000800) }, /* WWDG2 / reserved */
+      { STM32H7_LL_BUS_APB1_GRP2, LL_APB1_GRP2_PERIPH_CRS },
+      { STM32H7_LL_BUS_APB2_GRP1, UINT32_C(1) << 31 },
+      { STM32H7_LL_BUS_APB3_GRP1, UINT32_C(1) << 0 },
+      { STM32H7_LL_BUS_APB4_GRP1, LL_APB4_GRP1_PERIPH_SYSCFG },
+      { STM32H7_LL_BUS_APB4_GRP1, LL_APB4_GRP1_PERIPH_LPUART1 | LL_APB4_GRP1_PERIPH_SYSCFG },
+      { (stm32h7_ll_bus_group)0u, LL_APB1_GRP1_PERIPH_TIM2 },
+      { (stm32h7_ll_bus_group)STM32H7_LL_BUS_GROUP_COUNT, LL_APB1_GRP1_PERIPH_TIM2 },
+      { (stm32h7_ll_bus_group)99u, LL_APB1_GRP1_PERIPH_TIM2 },
+      { STM32H7_LL_BUS_APB1_GRP1, 0u }
+    };
+    static const struct
+    {
+      stm32h7_ll_bus_group bus;
+      uint32_t             mask;
+    } k_allowed_clks[] =
+    {
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_ADC12 },
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_ETH1MAC | LL_AHB1_GRP1_PERIPH_ETH1TX | LL_AHB1_GRP1_PERIPH_ETH1RX },
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_USB1OTGHS },
+      { STM32H7_LL_BUS_AHB1_GRP1, LL_AHB1_GRP1_PERIPH_USB1OTGHSULPI },
+      { STM32H7_LL_BUS_AHB2_GRP1, LL_AHB2_GRP1_PERIPH_RNG },
+      { STM32H7_LL_BUS_AHB2_GRP1, LL_AHB2_GRP1_PERIPH_SDMMC2 },
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_DMA2D },
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_FMC },
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_OSPI1 },
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_OSPI2 },
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_OCTOSPIM },
+      { STM32H7_LL_BUS_AHB3_GRP1, LL_AHB3_GRP1_PERIPH_SDMMC1 },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_CRC },
+      { STM32H7_LL_BUS_AHB4_GRP1, LL_AHB4_GRP1_PERIPH_ADC3 },
+      { STM32H7_LL_BUS_APB1_GRP1, LL_APB1_GRP1_PERIPH_USART2 },
+      { STM32H7_LL_BUS_APB1_GRP1, LL_APB1_GRP1_PERIPH_I2C5 },
+      { STM32H7_LL_BUS_APB1_GRP1, LL_APB1_GRP1_PERIPH_DAC12 },
+      { STM32H7_LL_BUS_APB1_GRP2, LL_APB1_GRP2_PERIPH_FDCAN },
+      { STM32H7_LL_BUS_APB1_GRP2, LL_APB1_GRP2_PERIPH_TIM23 | LL_APB1_GRP2_PERIPH_TIM24 },
+      { STM32H7_LL_BUS_APB2_GRP1, LL_APB2_GRP1_PERIPH_USART1 },
+      { STM32H7_LL_BUS_APB2_GRP1, LL_APB2_GRP1_PERIPH_UART9 | LL_APB2_GRP1_PERIPH_USART10 },
+      { STM32H7_LL_BUS_APB2_GRP1, LL_APB2_GRP1_PERIPH_SPI1 },
+      { STM32H7_LL_BUS_APB3_GRP1, LL_APB3_GRP1_PERIPH_LTDC },
+      { STM32H7_LL_BUS_APB3_GRP1, LL_APB3_GRP1_PERIPH_WWDG1 },
+      { STM32H7_LL_BUS_APB4_GRP1, LL_APB4_GRP1_PERIPH_LPUART1 },
+      { STM32H7_LL_BUS_APB4_GRP1, LL_APB4_GRP1_PERIPH_SPI6 },
+      { STM32H7_LL_BUS_APB4_GRP1, LL_APB4_GRP1_PERIPH_I2C4 },
+      { STM32H7_LL_BUS_APB4_GRP1, LL_APB4_GRP1_PERIPH_RTCAPB }
+    };
+    size_t k;
+
+    TEST_CHECK(stm32h7_rcc.base.validate_config != NULL);
+    TEST_CHECK(!stm32h7_rcc.base.validate_config(&stm32h7_rcc.base, NULL));
+    for (k = 0u; k < sizeof(k_blocked_clks) / sizeof(k_blocked_clks[0]); k++)
+      {
+        struct stm32h7_rcc_config bad = { k_blocked_clks[k].bus, k_blocked_clks[k].mask, 0u };
+        TEST_CHECK(!stm32h7_rcc.base.validate_config(
+            &stm32h7_rcc.base, (const uint8_t *)&bad));
+        TEST_CHECK(rcc_enable(&bad).code == OS_INVALID_ARGUMENT);
+        TEST_CHECK(rcc_disable(&bad).code == OS_INVALID_ARGUMENT);
+      }
+
+    for (k = 0u; k < sizeof(k_allowed_clks) / sizeof(k_allowed_clks[0]); k++)
+      {
+        struct stm32h7_rcc_config ok = { k_allowed_clks[k].bus, k_allowed_clks[k].mask, 0u };
+        TEST_CHECK(stm32h7_rcc.base.validate_config(
+            &stm32h7_rcc.base, (const uint8_t *)&ok));
+      }
+
+    /* Shared peripheral clocks never conflict via stm32h7_rcc (genuine NULL fast-path) */
+    TEST_CHECK(stm32h7_rcc.base.conflicts == NULL);
+  }
+
   /* P2-11: IRQ provider AN321 __DSB/__ISB & STM32H7_EXT_IRQ_COUNT (163) */
   w1_trace_reset();
   w1_stm32h7_irq_detach((IRQn_Type)162);
@@ -1906,9 +1995,12 @@ int test_w1_rcc_irq_and_gpio_providers(void)
     TEST_CHECK(find_trace_subseq(k_dis, 3u));
   }
 
-  /* R1-P2-2: ARMv7-M B3.4.9 disable/barriers/setprio/re-enable only when enabled */
+  /* R1-P2-2 + Overlay IRQ hardening: ARMv7-M B3.4.9, owner table, and
+   * public rejection of chip-internal dispatcher vectors (EXTI/DMA/BDMA/MDMA/ADC).
+   */
   {
     os_irq_listener dummy_listener = { .on_irq = w1_dummy_irq_cb };
+    os_irq_listener other_listener = { .on_irq = w1_dummy_irq_cb };
     static const w1_trace_evt k_att_en[] =
     {
       EVT_NVIC_DISABLE, EVT_DSB, EVT_ISB,
@@ -1918,10 +2010,66 @@ int test_w1_rcc_irq_and_gpio_providers(void)
     {
       EVT_NVIC_DISABLE, EVT_DSB, EVT_ISB, EVT_NVIC_SET_PRIO, EVT_NVIC_ENABLE
     };
+    static const IRQn_Type k_blocked_vecs[] =
+    {
+      EXTI0_IRQn, EXTI4_IRQn, EXTI9_5_IRQn, EXTI15_10_IRQn,
+      DMA1_Stream0_IRQn, DMA1_Stream7_IRQn, DMA2_Stream0_IRQn, DMA2_Stream7_IRQn,
+      BDMA_Channel0_IRQn, BDMA_Channel7_IRQn,
+      MDMA_IRQn, ADC_IRQn, ADC3_IRQn
+    };
+    size_t b;
 
     memset(g_w1_nvic_enabled, 0, sizeof(g_w1_nvic_enabled));
-    irq_cfg.irqn     = (IRQn_Type)40;
+    memset(g_irq_owners, 0, sizeof(g_irq_owners));
+
+    /* All chip-internal dispatcher vectors rejected by public os_irq_provider */
+    for (b = 0u; b < sizeof(k_blocked_vecs) / sizeof(k_blocked_vecs[0]); b++)
+      {
+        irq_cfg.irqn     = k_blocked_vecs[b];
+        irq_cfg.priority = STM32H7_IRQ_MIN_PRIORITY;
+        TEST_CHECK(!w1_stm32h7_irq.base.validate_config(
+            &w1_stm32h7_irq.base, (const uint8_t *)&irq_cfg));
+        TEST_CHECK(nvic_attach(&irq_cfg, &dummy_listener).code == OS_CONFIG_CONFLICT);
+        TEST_CHECK(nvic_enable(&irq_cfg).code == OS_CONFIG_CONFLICT);
+        TEST_CHECK(nvic_disable(&irq_cfg).code == OS_CONFIG_CONFLICT);
+      }
+
+    /* Internal helper allows dispatcher vectors, requires owner before enable */
+    irq_cfg.irqn     = DMA1_Stream0_IRQn;
     irq_cfg.priority = STM32H7_IRQ_MIN_PRIORITY;
+    g_w1_nvic_enable_calls  = 0u;
+    g_w1_nvic_setprio_calls = 0u;
+    TEST_CHECK(w1_stm32h7_irq_enable_internal(&irq_cfg).code == OS_INVALID_CONTEXT);
+    TEST_CHECK(g_w1_nvic_enable_calls == 0u);
+    TEST_CHECK(g_w1_nvic_setprio_calls == 0u);
+    TEST_CHECK(!g_w1_nvic_enabled[(uint32_t)DMA1_Stream0_IRQn]);
+    TEST_CHECK(w1_stm32h7_irq_attach_internal(&irq_cfg, &dummy_listener).code == OS_OK);
+    TEST_CHECK(w1_stm32h7_irq_attach_internal(&irq_cfg, &other_listener).code == OS_BUSY);
+    TEST_CHECK(w1_stm32h7_irq_enable_internal(&irq_cfg).code == OS_OK);
+    TEST_CHECK(w1_stm32h7_irq_disable_internal(&irq_cfg).code == OS_OK);
+    w1_stm32h7_irq_detach(DMA1_Stream0_IRQn);
+    TEST_CHECK(w1_stm32h7_irq_enable_internal(&irq_cfg).code == OS_INVALID_CONTEXT);
+    TEST_CHECK(w1_stm32h7_irq_attach_internal(&irq_cfg, &other_listener).code == OS_OK);
+    w1_stm32h7_irq_detach(DMA1_Stream0_IRQn);
+
+    /* Non-dispatcher peripheral IRQ (USART1_IRQn = 37) passes public provider,
+     * but nvic_enable rejects unattached vectors while nvic_disable remains safe.
+     */
+    irq_cfg.irqn     = USART1_IRQn;
+    irq_cfg.priority = STM32H7_IRQ_MIN_PRIORITY;
+    TEST_CHECK(w1_stm32h7_irq.base.validate_config(
+        &w1_stm32h7_irq.base, (const uint8_t *)&irq_cfg));
+    TEST_CHECK(w1_stm32h7_irq.base.conflicts(
+        &w1_stm32h7_irq.base, (const uint8_t *)&irq_cfg, (const uint8_t *)&irq_cfg));
+
+    g_w1_nvic_disable_calls = 0u;
+    g_w1_nvic_enable_calls  = 0u;
+    g_w1_nvic_setprio_calls = 0u;
+    TEST_CHECK(nvic_enable(&irq_cfg).code == OS_INVALID_CONTEXT);
+    TEST_CHECK(g_w1_nvic_enable_calls == 0u);
+    TEST_CHECK(g_w1_nvic_setprio_calls == 0u);
+    TEST_CHECK(!g_w1_nvic_enabled[(uint32_t)USART1_IRQn]);
+    TEST_CHECK(nvic_disable(&irq_cfg).code == OS_OK);
 
     g_w1_nvic_disable_calls = 0u;
     g_w1_nvic_enable_calls  = 0u;
@@ -1931,18 +2079,22 @@ int test_w1_rcc_irq_and_gpio_providers(void)
     TEST_CHECK(g_w1_nvic_enable_calls == 0u);
     TEST_CHECK(g_w1_nvic_setprio_calls == 1u);
 
-    g_w1_nvic_enabled[40] = true;
+    /* Different listener on same IRQn -> OS_BUSY */
+    TEST_CHECK(nvic_attach(&irq_cfg, &other_listener).code == OS_BUSY);
+
+    /* Same listener idempotent re-attach while enabled preserves ARMv7-M B3.4.9 */
+    g_w1_nvic_enabled[(uint32_t)USART1_IRQn] = true;
     w1_trace_reset();
     TEST_CHECK(nvic_attach(&irq_cfg, &dummy_listener).code == OS_OK);
     TEST_CHECK(find_trace_subseq(k_att_en, 6u));
-    TEST_CHECK(g_w1_nvic_enabled[40]);
+    TEST_CHECK(g_w1_nvic_enabled[(uint32_t)USART1_IRQn]);
 
     w1_trace_reset();
     TEST_CHECK(nvic_enable(&irq_cfg).code == OS_OK);
     TEST_CHECK(find_trace_subseq(k_en_en, 5u));
-    TEST_CHECK(g_w1_nvic_enabled[40]);
+    TEST_CHECK(g_w1_nvic_enabled[(uint32_t)USART1_IRQn]);
 
-    g_w1_nvic_enabled[40]   = false;
+    g_w1_nvic_enabled[(uint32_t)USART1_IRQn] = false;
     g_w1_nvic_disable_calls = 0u;
     g_w1_nvic_enable_calls  = 0u;
     g_w1_nvic_setprio_calls = 0u;
@@ -1950,7 +2102,15 @@ int test_w1_rcc_irq_and_gpio_providers(void)
     TEST_CHECK(g_w1_nvic_disable_calls == 0u);
     TEST_CHECK(g_w1_nvic_setprio_calls == 1u);
     TEST_CHECK(g_w1_nvic_enable_calls == 1u);
-    g_w1_nvic_enabled[40] = false;
+    w1_stm32h7_irq_detach(USART1_IRQn);
+    TEST_CHECK(g_irq_owners[(uint32_t)USART1_IRQn] == NULL);
+    g_w1_nvic_enabled[(uint32_t)USART1_IRQn] = false;
+    g_w1_nvic_enable_calls  = 0u;
+    g_w1_nvic_setprio_calls = 0u;
+    TEST_CHECK(nvic_enable(&irq_cfg).code == OS_INVALID_CONTEXT);
+    TEST_CHECK(g_w1_nvic_enable_calls == 0u);
+    TEST_CHECK(g_w1_nvic_setprio_calls == 0u);
+    TEST_CHECK(!g_w1_nvic_enabled[(uint32_t)USART1_IRQn]);
   }
 
   /* P2-13 + P3-12: GPIO provider claim consistency, unclaimed skip,
@@ -2001,12 +2161,66 @@ int test_w1_rcc_irq_and_gpio_providers(void)
     res_desc.kind        = OS_RESOURCE_PIN;
     res_desc.config      = (const uint8_t *)&pin_cfg;
     res_desc.config_size = sizeof(pin_cfg);
-    drv_cfg.irq_enabled  = true;
+    drv_cfg.irq_enabled  = false;
     drv_cfg.irq_priority = 10u;
+    dev.family           = OS_FAMILY_GPIO;
     dev.resources        = &res_desc;
     dev.resource_count   = 1u;
     dev.drv_priv         = (uintptr_t)&priv;
 
+    /* P1-2: Wrong family rejected with OS_TYPE_MISMATCH BEFORE dereferencing family_config */
+    {
+      uint8_t foreign_fam_cfg[32];
+      memset(foreign_fam_cfg, 0xFF, sizeof(foreign_fam_cfg));
+      dev.family        = OS_FAMILY_UART;
+      dev.family_config = foreign_fam_cfg;
+      TEST_CHECK(stm32h7_gpio_driver_probe(&dev, &drv_cfg).code == OS_TYPE_MISMATCH);
+      dev.family        = OS_FAMILY_NONE;
+      TEST_CHECK(stm32h7_gpio_driver_probe(&dev, &drv_cfg).code == OS_TYPE_MISMATCH);
+      dev.family        = OS_FAMILY_GPIO;
+      dev.family_config = NULL;
+    }
+
+    /* Bit-22 EXTI mismatch (pin has EXTI bit set, drv_cfg.irq_enabled == false) -> OS_CONFIG_CONFLICT */
+    TEST_CHECK(stm32h7_gpio_driver_probe(&dev, &drv_cfg).code == OS_CONFIG_CONFLICT);
+
+    /* stm32h7_pin_spec_reconfig preserves bit 22 EXTI */
+    TEST_CHECK(stm32h7_pin_exti(stm32h7_pin_spec_reconfig(
+        pa0_spec, STM32H7_PIN_MODE_OUTPUT_PP, 0u, true)));
+    TEST_CHECK(!stm32h7_pin_exti(stm32h7_pin_spec_reconfig(
+        pa2_spec, STM32H7_PIN_MODE_INPUT, 0u, false)));
+
+    /* GPIO provider validate_config & conflicts (pins + EXTI lines + reserved bits) */
+    {
+      stm32h7_pin_spec bad_resv = (stm32h7_pin_spec)(pa2_spec | (UINT32_C(1) << 23u));
+      stm32h7_pin_spec dup_pin[2] = { pa2_spec, pa2_spec };
+      stm32h7_pin_spec pb0_exti =
+          (stm32h7_pin_spec)(STM32H7_PIN_SPEC(1u, 0u, STM32H7_PIN_MODE_INPUT,
+                                              GPIO_NOPULL, GPIO_SPEED_FREQ_LOW,
+                                              0u, false, false) |
+                             STM32H7_PIN_SPEC_EXTI);
+      stm32h7_pin_spec pb0_noexti =
+          STM32H7_PIN_SPEC(1u, 0u, STM32H7_PIN_MODE_INPUT,
+                           GPIO_NOPULL, GPIO_SPEED_FREQ_LOW, 0u, false, false);
+      stm32h7_pin_spec dup_exti[2] = { pa0_spec, pb0_exti };
+      struct stm32h7_gpio_config c_bad = { &bad_resv, 1u };
+      struct stm32h7_gpio_config c_dup = { dup_pin, 2u };
+      struct stm32h7_gpio_config c_dexti = { dup_exti, 2u };
+      struct stm32h7_gpio_config c_pa0 = { &pa0_spec, 1u };
+      struct stm32h7_gpio_config c_pb0e = { &pb0_exti, 1u };
+      struct stm32h7_gpio_config c_pb0n = { &pb0_noexti, 1u };
+
+      TEST_CHECK(!stm32h7_gpio.base.validate_config(&stm32h7_gpio.base, (const uint8_t *)&c_bad));
+      TEST_CHECK(!stm32h7_gpio.base.validate_config(&stm32h7_gpio.base, (const uint8_t *)&c_dup));
+      TEST_CHECK(!stm32h7_gpio.base.validate_config(&stm32h7_gpio.base, (const uint8_t *)&c_dexti));
+      TEST_CHECK(stm32h7_gpio.base.validate_config(&stm32h7_gpio.base, (const uint8_t *)&c_pa0));
+      TEST_CHECK(stm32h7_gpio.base.conflicts(&stm32h7_gpio.base,
+                                             (const uint8_t *)&c_pa0, (const uint8_t *)&c_pb0e));
+      TEST_CHECK(!stm32h7_gpio.base.conflicts(&stm32h7_gpio.base,
+                                              (const uint8_t *)&c_pa0, (const uint8_t *)&c_pb0n));
+    }
+
+    drv_cfg.irq_enabled  = true;
     TEST_CHECK(stm32h7_gpio_driver_probe(&dev, &drv_cfg).code == OS_OK);
     hw = (stm32h7_gpio_hw *)&priv;
 

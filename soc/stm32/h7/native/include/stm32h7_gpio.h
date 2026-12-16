@@ -22,7 +22,8 @@ extern "C" {
  *   [19:16] af            (0..15)
  *   [20]    initial_high  (0/1, pre-latched into BSRR before switching MODER)
  *   [21]    analog_switch (0/1, 1=close *_C analog switch; 0=open)
- *   [31:22] reserved      (MUST be 0 for valid specs)
+ *   [22]    exti          (0/1, 1=pin claims its EXTI line; 0=no EXTI)
+ *   [31:23] reserved      (MUST be 0 for valid specs)
  */
 typedef uint32_t stm32h7_pin_spec;
 
@@ -38,7 +39,8 @@ typedef enum stm32h7_pin_mode_e
   STM32H7_PIN_MODE_ANALOG    = 5u
 } stm32h7_pin_mode_t;
 
-#define STM32H7_PIN_SPEC_RESERVED_MASK  UINT32_C(0xFFC00000)
+#define STM32H7_PIN_SPEC_EXTI           (UINT32_C(1) << 22u)
+#define STM32H7_PIN_SPEC_RESERVED_MASK  UINT32_C(0xFF800000)
 #define STM32H7_PIN_SPEC_NONE           UINT32_C(0xFFFFFFFF)
 
 #define STM32H7_PIN_SPEC(port, line, mode, pull, speed, af, init_hi, an_sw) \
@@ -92,20 +94,27 @@ static inline bool stm32h7_pin_analog_switch(stm32h7_pin_spec spec)
   return ((spec >> 21u) & 0x01u) != 0u;
 }
 
+static inline bool stm32h7_pin_exti(stm32h7_pin_spec spec)
+{
+  return (spec & STM32H7_PIN_SPEC_EXTI) != 0u;
+}
+
 static inline stm32h7_pin_spec stm32h7_pin_spec_reconfig(stm32h7_pin_spec base,
                                                          stm32h7_pin_mode_t mode,
                                                          uint8_t af,
                                                          bool initial_high)
 {
-  return STM32H7_PIN_SPEC(
-      stm32h7_pin_port(base),
-      stm32h7_pin_line(base),
-      mode,
-      stm32h7_pin_pull(base),
-      stm32h7_pin_speed(base),
-      af,
-      initial_high,
-      stm32h7_pin_analog_switch(base));
+  return (stm32h7_pin_spec)(
+      STM32H7_PIN_SPEC(
+          stm32h7_pin_port(base),
+          stm32h7_pin_line(base),
+          mode,
+          stm32h7_pin_pull(base),
+          stm32h7_pin_speed(base),
+          af,
+          initial_high,
+          stm32h7_pin_analog_switch(base)) |
+      (base & STM32H7_PIN_SPEC_EXTI));
 }
 
 struct stm32h7_gpio_config

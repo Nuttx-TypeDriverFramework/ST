@@ -1135,6 +1135,7 @@ static os_result stm32h7_eth_probe(
       !fcfg->rmii ||
       !eth_compute_slab_bytes(fcfg->tx_desc_count, fcfg->rx_desc_count,
                               NULL, NULL, NULL, NULL) ||
+      stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
       !stm32h7_probe_check_irq(dev, 0u, ETH_IRQn))
     {
       return ETH_RES(OS_CONFIG_CONFLICT);
@@ -1181,9 +1182,16 @@ static os_result stm32h7_eth_probe(
     }
   st->irq_attached = true;
 
+  rc = os_device_irq_enable(dev);
+  if (rc.code != OS_OK)
+    {
+      goto fail;
+    }
+
   rc = os_eth_register_device(dev, &st->backend);
   if (rc.code != OS_OK)
     {
+      os_device_irq_disable(dev);
       goto fail;
     }
 
@@ -1198,7 +1206,16 @@ fail:
   return rc;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_eth_driver,
-                    struct stm32h7_eth_driver_config,
-                    stm32h7_eth_priv_storage,
-                    stm32h7_eth_probe);
+static uintptr_t stm32h7_eth_exclusive_mmio(
+    const struct stm32h7_eth_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_eth_driver,
+                       struct stm32h7_eth_driver_config,
+                       stm32h7_eth_priv_storage,
+                       stm32h7_eth_probe,
+                       0u,
+                       1u,
+                       stm32h7_eth_exclusive_mmio);

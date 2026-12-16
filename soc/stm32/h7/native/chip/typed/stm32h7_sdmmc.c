@@ -552,9 +552,9 @@ static void stm32h7_sdmmc_deinit_hw(os_sdmmc_hc_backend *hc)
           }
         (void)os_device_irq_synchronize_all(port->dev);
       }
-    if (irq_attached)
+    if (irq_attached && port->dev != NULL)
       {
-        stm32h7_irq_detach(port->attached_irqn);
+        (void)os_device_irq_detach(port->dev, 0u);
       }
   }
   if (sdmmc_flag_get(port, SDMMC_PF_BUSY_SEM_INIT))
@@ -596,7 +596,7 @@ static bool sdmmc_has_active_peer_instance(const os_device_desc *self_dev,
 
       if (other == NULL || other == self_dev ||
           other->driver != &stm32h7_sdmmc_driver ||
-          other->state != OS_DEVICE_STATE_READY ||
+          os_device_state_load_acq(other) != OS_DEVICE_STATE_READY ||
           other->hw_config == NULL)
         {
           continue;
@@ -605,6 +605,27 @@ static bool sdmmc_has_active_peer_instance(const os_device_desc *self_dev,
       ocfg = (const struct stm32h7_sdmmc_driver_config *)(uintptr_t)
              other->hw_config;
       if (ocfg->instance_number == instance_number)
+        {
+          return true;
+        }
+    }
+
+  return false;
+}
+
+static bool sdmmc_pin_in_config(const struct stm32h7_gpio_config *pin_cfg,
+                                stm32h7_pin_spec spec)
+{
+  uint32_t i;
+
+  if (pin_cfg == NULL || pin_cfg->pins == NULL)
+    {
+      return false;
+    }
+
+  for (i = 0u; i < pin_cfg->pin_count; i++)
+    {
+      if (pin_cfg->pins[i] == spec)
         {
           return true;
         }
@@ -671,8 +692,15 @@ static bool validate_hw_config(const os_device_desc *dev,
   out->rcc_bus_group  = k_sdmmc_hw[idx].bus_group;
   out->rcc_bus_periph = k_sdmmc_hw[idx].ll_bus_periph;
 
-  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL &&
-      !stm32h7_probe_check_irq(dev, 0u, out->irqn))
+  if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
+    {
+      if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+          !stm32h7_probe_check_irq(dev, 0u, out->irqn))
+        {
+          return false;
+        }
+    }
+  else if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
     {
       return false;
     }
@@ -691,12 +719,22 @@ static bool validate_hw_config(const os_device_desc *dev,
       return false;
     }
 
-  if ((cfg->cd_pin != STM32H7_PIN_SPEC_NONE &&
-       !extract_pin_port_line(cfg->cd_pin, &out->cd)) ||
-      (cfg->wp_pin != STM32H7_PIN_SPEC_NONE &&
-       !extract_pin_port_line(cfg->wp_pin, &out->wp)))
+  if (cfg->cd_pin != STM32H7_PIN_SPEC_NONE)
     {
-      return false;
+      if (!extract_pin_port_line(cfg->cd_pin, &out->cd) ||
+          !sdmmc_pin_in_config(pin_cfg, cfg->cd_pin) ||
+          (cfg->removable && !stm32h7_pin_exti(cfg->cd_pin)))
+        {
+          return false;
+        }
+    }
+  if (cfg->wp_pin != STM32H7_PIN_SPEC_NONE)
+    {
+      if (!extract_pin_port_line(cfg->wp_pin, &out->wp) ||
+          !sdmmc_pin_in_config(pin_cfg, cfg->wp_pin))
+        {
+          return false;
+        }
     }
   out->has_cd = (cfg->cd_pin != STM32H7_PIN_SPEC_NONE);
   out->has_wp = (cfg->wp_pin != STM32H7_PIN_SPEC_NONE);
@@ -928,7 +966,16 @@ err_deinit:
   return res;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_sdmmc_driver,
-                    struct stm32h7_sdmmc_driver_config,
-                    stm32h7_sdmmc_priv_storage,
-                    stm32h7_sdmmc_probe);
+static uintptr_t stm32h7_sdmmc_exclusive_mmio(
+    const struct stm32h7_sdmmc_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_sdmmc_driver,
+                       struct stm32h7_sdmmc_driver_config,
+                       stm32h7_sdmmc_priv_storage,
+                       stm32h7_sdmmc_probe,
+                       0u,
+                       1u,
+                       stm32h7_sdmmc_exclusive_mmio);

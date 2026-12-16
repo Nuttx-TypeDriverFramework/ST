@@ -151,7 +151,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
 
                 if (Cd is { } cdPin)
                 {
-                    pins.Add(BuildDetectPinSpec(cdPin, CdActiveLow));
+                    pins.Add(BuildDetectPinSpec(cdPin, CdActiveLow, exti: Removable));
                     pinKeys.Add(new ResourceKey("pin", cdPin.GpioName));
                     if (Removable)
                     {
@@ -161,7 +161,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
 
                 if (Wp is { } wpPin)
                 {
-                    pins.Add(BuildDetectPinSpec(wpPin, WpActiveLow));
+                    pins.Add(BuildDetectPinSpec(wpPin, WpActiveLow, exti: false));
                     pinKeys.Add(new ResourceKey("pin", wpPin.GpioName));
                 }
 
@@ -197,8 +197,8 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             new CField("removable", new CBool(Removable)),
             new CField("cd_active_low", new CBool(CdActiveLow)),
             new CField("wp_active_low", new CBool(WpActiveLow)),
-            new CField("cd_pin", Cd is { } cdPin ? BuildDetectPinSpec(cdPin, CdActiveLow) : new CInt(Stm32H7PinSpec.None, CIntKind.Hex32)),
-            new CField("wp_pin", Wp is { } wpPin ? BuildDetectPinSpec(wpPin, WpActiveLow) : new CInt(Stm32H7PinSpec.None, CIntKind.Hex32))
+            new CField("cd_pin", Cd is { } cdPin ? BuildDetectPinSpec(cdPin, CdActiveLow, exti: Removable) : new CInt(Stm32H7PinSpec.None, CIntKind.Hex32)),
+            new CField("wp_pin", Wp is { } wpPin ? BuildDetectPinSpec(wpPin, WpActiveLow, exti: false) : new CInt(Stm32H7PinSpec.None, CIntKind.Hex32))
         ]);
 
     public void ValidateAgainstClockPlan(Stm32H7ClockPlan plan, ValidationContext ctx)
@@ -338,7 +338,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -419,7 +419,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
     }
@@ -446,13 +446,15 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
             speed: PinSpeed);
     }
 
-    private static CInt BuildDetectPinSpec(ChipPin pin, bool activeLow) =>
-        Stm32H7Providers.BuildPinSpec(
-            pin,
-            alternate: 0u,
-            mode: Stm32H7GpioPinMode.Input,
-            pull: activeLow ? PinPull.Up : PinPull.Down,
-            speed: PinSpeed.Low);
+    private static CInt BuildDetectPinSpec(ChipPin pin, bool activeLow, bool exti) =>
+        new(Stm32H7PinSpec.Pack(
+                pin,
+                af: 0u,
+                mode: Stm32H7GpioPinMode.Input,
+                pull: activeLow ? PinPull.Up : PinPull.Down,
+                speed: PinSpeed.Low,
+                exti: exti),
+            CIntKind.Hex32);
 
     private static uint TryLookupAf(ChipPin pin, string signal)
     {

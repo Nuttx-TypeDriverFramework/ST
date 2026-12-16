@@ -1404,12 +1404,17 @@ static os_result spi_validate_probe_resources(
   if (fam_cfg->dma.tx_mode != OS_TRANSPORT_POLL)
     {
       IRQn_Type expected_irqn;
-      if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
+      if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+          !stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
                                         &expected_irqn, NULL) ||
           !stm32h7_probe_check_irq(dev, 0u, expected_irqn))
         {
           return SPI_HW_RES(OS_CONFIG_CONFLICT);
         }
+    }
+  else if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 0u)
+    {
+      return SPI_HW_RES(OS_CONFIG_CONFLICT);
     }
 
   if (fam_cfg->dma.tx_mode == OS_TRANSPORT_DMA)
@@ -1505,7 +1510,16 @@ static os_result stm32h7_spi_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_spi_driver,
-                    struct stm32h7_spi_driver_config,
-                    stm32h7_spi_priv_storage,
-                    stm32h7_spi_probe);
+static uintptr_t stm32h7_spi_exclusive_mmio(
+    const struct stm32h7_spi_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_spi_driver,
+                       struct stm32h7_spi_driver_config,
+                       stm32h7_spi_priv_storage,
+                       stm32h7_spi_probe,
+                       0u,
+                       1u,
+                       stm32h7_spi_exclusive_mmio);

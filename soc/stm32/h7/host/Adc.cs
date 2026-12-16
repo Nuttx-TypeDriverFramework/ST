@@ -465,7 +465,7 @@ internal static class Stm32H7AdcHelpers
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+            ctx.Error(source, "OSCFG_CLOCK_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             return;
         }
 

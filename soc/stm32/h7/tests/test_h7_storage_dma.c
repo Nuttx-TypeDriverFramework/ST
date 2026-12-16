@@ -571,6 +571,17 @@ static void test_sdram_dual_bank_twr_merged_sdtr1(void)
   active.min_twr_plus_trcd = UINT32_MAX;
   W2_ASSERT(validate_hw_config(&b1_underflow, &active).code == OS_OK);
 
+  /* [P3-2] Defense-in-depth family guard: SDRAM requires OS_FAMILY_NONE & NULL family_config */
+  {
+    os_device_desc bad_fam = dev1;
+    uint8_t dummy_cfg = 0u;
+    bad_fam.family = OS_FAMILY_MTD;
+    W2_ASSERT(stm32h7_fmc_sdram_probe(&bad_fam, &b1).code == OS_TYPE_MISMATCH);
+    bad_fam.family = OS_FAMILY_NONE;
+    bad_fam.family_config = &dummy_cfg;
+    W2_ASSERT(stm32h7_fmc_sdram_probe(&bad_fam, &b1).code == OS_TYPE_MISMATCH);
+  }
+
   /* P3-SDRAM-1: IO compensation timeout fails probe before HAL_SDRAM_Init */
   g_w2_dev_count = 0u;
   g_w2_iocomp_rc = (os_result){ OS_TIMEOUT, OS_DOMAIN_PLATFORM, 0u, 0u };
@@ -1164,6 +1175,11 @@ static void test_xspi_qspi_and_ospi_regressions(void)
   qcfg.irqn                = QUADSPI_IRQn;
   qcfg.volatile_qe_write   = true;
 
+  /* [P3-2] Defense-in-depth family guard: XSPI/QSPI requires OS_FAMILY_MTD */
+  dev.family = OS_FAMILY_NONE;
+  W2_ASSERT(stm32h7_qspi_flash_probe(&dev, &qcfg).code == OS_TYPE_MISMATCH);
+  dev.family = OS_FAMILY_MTD;
+
   /* P2-QSPI-3: page_size > 512 and opcode<->addr_bits mismatch rejected */
   qcfg.page_size = 1024u;
   W2_ASSERT(stm32h7_qspi_flash_probe(&dev, &qcfg).code == OS_INVALID_ARGUMENT);
@@ -1360,6 +1376,11 @@ static void test_xspi_qspi_and_ospi_regressions(void)
   ocfg.irqn                = OCTOSPI1_IRQn;
   ocfg.volatile_qe_write   = true;
 
+  /* [P3-2] Defense-in-depth family guard: XSPI/OSPI requires OS_FAMILY_MTD */
+  dev.family = OS_FAMILY_BLOCK;
+  W2_ASSERT(stm32h7_ospi_flash_probe(&dev, &ocfg).code == OS_TYPE_MISMATCH);
+  dev.family = OS_FAMILY_MTD;
+
   /* P2-OSPI-5 / G2-P2-7: block_erase_cmd==0 and 24-bit opcode 0x6B rejected */
   ocfg.block_erase_cmd = 0u;
   W2_ASSERT(stm32h7_ospi_flash_probe(&dev, &ocfg).code == OS_INVALID_ARGUMENT);
@@ -1540,7 +1561,6 @@ typedef struct w2_sd_sim
   bool     wp_pin_high;
   uint32_t exti_attach_calls;
   uint32_t exti_detach_calls;
-  uint32_t irq_detach_calls;
   uint32_t work_queue_calls;
   uint32_t work_cancel_calls;
   uint32_t cd_notify_calls;
@@ -2110,12 +2130,6 @@ static void w2_sd_exti_detach(uint32_t port_index, uint32_t line)
   g_sd_sim.attached_exti = NULL;
 }
 
-static void w2_sd_irq_detach(IRQn_Type irqn)
-{
-  (void)irqn;
-  g_sd_sim.irq_detach_calls++;
-}
-
 static void w2_sd_notify_cd(os_sdmmc_slot *slot, bool inserted)
 {
   (void)slot;
@@ -2161,7 +2175,6 @@ static int w2_sd_work_cancel_sync(int qid, struct work_s *work)
 #define stm32h7_gpio_read_claimed_pin  w2_sd_gpio_read_pin
 #define stm32h7_gpio_exti_attach       w2_sd_exti_attach
 #define stm32h7_gpio_exti_detach       w2_sd_exti_detach
-#define stm32h7_irq_detach             w2_sd_irq_detach
 #define os_sdmmc_hc_notify_card_detect w2_sd_notify_cd
 #define work_queue                     w2_sd_work_queue
 #define work_cancel_sync               w2_sd_work_cancel_sync
@@ -2176,7 +2189,6 @@ OS_DRIVER_DECLARE(w2_sdmmc_driver, struct stm32h7_sdmmc_driver_config);
 #undef work_cancel_sync
 #undef work_queue
 #undef os_sdmmc_hc_notify_card_detect
-#undef stm32h7_irq_detach
 #undef stm32h7_gpio_exti_detach
 #undef stm32h7_gpio_exti_attach
 #undef stm32h7_gpio_read_claimed_pin
@@ -2248,14 +2260,25 @@ static void test_sdmmc_regressions(void)
   static _Alignas(64) stm32h7_sdmmc_priv_storage sd_priv;
   static uint8_t s_rx_buf[512];
   static uint8_t s_tx_buf[512];
-  static const stm32h7_pin_spec k_sd_pins[6] =
+  static const stm32h7_pin_spec k_sd_cd_pin =
+      (stm32h7_pin_spec)(STM32H7_PIN_SPEC(3u, 7u, STM32H7_PIN_MODE_INPUT,
+                                          1u, 0u, 0u, false, false) |
+                         STM32H7_PIN_SPEC_EXTI);
+  static const stm32h7_pin_spec k_sd_wp_pin =
+      STM32H7_PIN_SPEC(3u, 8u, STM32H7_PIN_MODE_INPUT,
+                       1u, 0u, 0u, false, false);
+  static const stm32h7_pin_spec k_sd_pins[8] =
   {
     STM32H7_PIN_SPEC(2u, 12u, STM32H7_PIN_MODE_AF_PP, 0u, 3u, 12u, false, false),
     STM32H7_PIN_SPEC(3u,  2u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
     STM32H7_PIN_SPEC(2u,  8u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
     STM32H7_PIN_SPEC(2u,  9u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
     STM32H7_PIN_SPEC(2u, 10u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
-    STM32H7_PIN_SPEC(2u, 11u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false)
+    STM32H7_PIN_SPEC(2u, 11u, STM32H7_PIN_MODE_AF_PP, 1u, 3u, 12u, false, false),
+    (stm32h7_pin_spec)(STM32H7_PIN_SPEC(3u, 7u, STM32H7_PIN_MODE_INPUT,
+                                        1u, 0u, 0u, false, false) |
+                       STM32H7_PIN_SPEC_EXTI),
+    STM32H7_PIN_SPEC(3u,  8u, STM32H7_PIN_MODE_INPUT, 1u, 0u,  0u, false, false)
   };
   struct stm32h7_rcc_config rcc_cfg;
   struct stm32h7_gpio_config pin_cfg;
@@ -2283,7 +2306,7 @@ static void test_sdmmc_regressions(void)
   rcc_cfg.hal_periph_clk = RCC_PERIPHCLK_SDMMC;
 
   pin_cfg.pins      = k_sd_pins;
-  pin_cfg.pin_count = 6u;
+  pin_cfg.pin_count = 8u;
 
   irq_cfg.irqn     = SDMMC1_IRQn;
   irq_cfg.priority = 10u;
@@ -2312,10 +2335,8 @@ static void test_sdmmc_regressions(void)
   hw_cfg.removable       = true;
   hw_cfg.cd_active_low   = true;
   hw_cfg.wp_active_low   = false;
-  hw_cfg.cd_pin          = STM32H7_PIN_SPEC(3u, 7u, STM32H7_PIN_MODE_INPUT,
-                                            1u, 0u, 0u, false, false);
-  hw_cfg.wp_pin          = STM32H7_PIN_SPEC(3u, 8u, STM32H7_PIN_MODE_INPUT,
-                                            1u, 0u, 0u, false, false);
+  hw_cfg.cd_pin          = k_sd_cd_pin;
+  hw_cfg.wp_pin          = k_sd_wp_pin;
 
   fam_cfg.max_hz           = UINT32_C(50000000);
   fam_cfg.dma.tx_mode      = OS_TRANSPORT_DMA;
@@ -2372,6 +2393,27 @@ static void test_sdmmc_regressions(void)
     W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
     fam_cfg.dma.tx_mode = OS_TRANSPORT_DMA;
     fam_cfg.dma.rx_mode = OS_TRANSPORT_DMA;
+
+    /* Overlay CD/WP pin membership & EXTI bit-22 cross-checks */
+    pin_cfg.pin_count = 6u; /* CD & WP absent from pin_cfg->pins[] -> rejected */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    pin_cfg.pin_count = 7u; /* WP absent from pin_cfg->pins[] -> rejected */
+    W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+    pin_cfg.pin_count = 8u;
+
+    /* Removable CD lacking EXTI bit (even if present in pins[]) -> rejected */
+    {
+      stm32h7_pin_spec no_exti_pins[8];
+      memcpy(no_exti_pins, k_sd_pins, sizeof(no_exti_pins));
+      no_exti_pins[6] = (stm32h7_pin_spec)(k_sd_cd_pin & ~STM32H7_PIN_SPEC_EXTI);
+      pin_cfg.pins = no_exti_pins;
+      bad_cfg = hw_cfg;
+      bad_cfg.cd_pin = no_exti_pins[6];
+      W2_ASSERT(stm32h7_sdmmc_probe(&dev, &bad_cfg).code == OS_CONFIG_CONFLICT);
+      /* Exact flag mismatch between hw_cfg.cd_pin and pin_cfg->pins[] -> rejected */
+      W2_ASSERT(stm32h7_sdmmc_probe(&dev, &hw_cfg).code == OS_CONFIG_CONFLICT);
+      pin_cfg.pins = k_sd_pins;
+    }
   }
 
   /* F-4 / F-8 / F-9 / F2: Real probe() clears bootloader-residual MASKR bits
@@ -2393,10 +2435,11 @@ static void test_sdmmc_regressions(void)
   /* Idle-slot deinit_hw() MUST still invoke os_device_irq_synchronize_all() */
   g_w2_irq_sync_calls = 0u;
   g_w2_irq_dis_calls  = 0u;
+  g_w2_irq_det_calls  = 0u;
   stm32h7_sdmmc_deinit_hw(&port->hc);
   W2_ASSERT(g_w2_irq_sync_calls >= 1u);
   W2_ASSERT(g_w2_irq_dis_calls >= 1u);
-  W2_ASSERT(g_sd_sim.irq_detach_calls == 1u);
+  W2_ASSERT(g_w2_irq_det_calls == 1u);
   W2_ASSERT(g_sd_sim.exti_detach_calls == 1u);
   W2_ASSERT(g_sd_sim.work_cancel_calls == 1u);
   W2_ASSERT(port->dev == NULL);

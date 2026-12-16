@@ -202,11 +202,68 @@ public sealed record InternalFlash : DeviceNode, IBindableDeviceNode
         ArgumentNullException.ThrowIfNull(platform);
         ArgumentNullException.ThrowIfNull(ctx);
 
-        var nodes = platform.Devices.OfType<InternalFlash>().ToArray();
+        CompilePartitionsCore(platform.Devices.OfType<InternalFlash>(), platform.Firmware?.Dtb, ctx);
+    }
+
+    internal static void CompileOverlayPartitions(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(basePlatform);
+        ArgumentNullException.ThrowIfNull(overlayDevices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        DtbPartition? fwDtb = basePlatform.Firmware?.Dtb;
+        foreach (var baseNode in basePlatform.Devices.OfType<InternalFlash>())
+        {
+            if (baseNode.Region is null)
+                continue;
+
+            uint sectorSize = baseNode.Part.LineProfile.FlashSectorSizeBytes;
+            ulong baseStart = 0UL;
+            ulong baseSize = 0UL;
+            bool hasValidRange = false;
+
+            switch (baseNode.Region)
+            {
+                case FlashRegion.DtbPartitionRegion when fwDtb is not null &&
+                    baseNode.IsRangeValidSilent(fwDtb.Address, fwDtb.Size):
+                    baseStart = fwDtb.Address;
+                    baseSize = fwDtb.Size;
+                    hasValidRange = true;
+                    break;
+
+                case FlashRegion.ExplicitRangeRegion r when baseNode.IsRangeValidSilent(r.BaseAddress, r.SizeBytes):
+                    baseStart = r.BaseAddress;
+                    baseSize = r.SizeBytes;
+                    hasValidRange = true;
+                    break;
+            }
+
+            if (!hasValidRange || sectorSize == 0u)
+                continue;
+
+            for (ulong sec = baseStart; sec < baseStart + baseSize; sec += sectorSize)
+            {
+                ctx.TrySeedClaim(
+                    new ResourceKey("internal-flash-sector", $"0x{sec:X8}"),
+                    baseNode.Source,
+                    baseNode.Name);
+            }
+        }
+
+        CompilePartitionsCore(overlayDevices.OfType<InternalFlash>(), fwDtb, ctx);
+    }
+
+    private static void CompilePartitionsCore(
+        IEnumerable<InternalFlash> rawNodes,
+        DtbPartition? fwDtb,
+        ValidationContext ctx)
+    {
+        var nodes = rawNodes.ToArray();
         if (nodes.Length == 0)
             return;
-
-        DtbPartition? fwDtb = platform.Firmware?.Dtb;
 
         foreach (var node in nodes)
         {

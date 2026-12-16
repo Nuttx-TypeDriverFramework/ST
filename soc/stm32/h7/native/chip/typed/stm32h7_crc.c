@@ -363,7 +363,16 @@ static os_result stm32h7_crc_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_crc_driver,
-                    struct stm32h7_crc_driver_config,
-                    stm32h7_crc_priv_storage,
-                    stm32h7_crc_probe);
+static uintptr_t stm32h7_crc_exclusive_mmio(
+    const struct stm32h7_crc_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_crc_driver,
+                       struct stm32h7_crc_driver_config,
+                       stm32h7_crc_priv_storage,
+                       stm32h7_crc_probe,
+                       0u,
+                       0u,
+                       stm32h7_crc_exclusive_mmio);

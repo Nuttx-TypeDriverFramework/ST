@@ -226,6 +226,7 @@ static os_result stm32h7_wwdg_probe(const os_device_desc *dev,
     }
 
   if (cfg->instance != WWDG1 ||
+      stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
       !stm32h7_probe_check_irq(dev, 0u, WWDG_IRQn))
     {
       return wwdg_res(OS_CONFIG_CONFLICT);
@@ -293,7 +294,16 @@ static os_result stm32h7_wwdg_probe(const os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_wwdg_driver,
-                    struct stm32h7_wwdg_driver_config,
-                    stm32h7_wwdg_priv_storage,
-                    stm32h7_wwdg_probe);
+static uintptr_t stm32h7_wwdg_exclusive_mmio(
+    const struct stm32h7_wwdg_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_wwdg_driver,
+                       struct stm32h7_wwdg_driver_config,
+                       stm32h7_wwdg_priv_storage,
+                       stm32h7_wwdg_probe,
+                       0u,
+                       1u,
+                       stm32h7_wwdg_exclusive_mmio);

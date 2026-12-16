@@ -211,7 +211,7 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
         }
         catch (InvalidDataException ex)
         {
-            error = Stm32H7ClockPlan.StripOscfgPrefix(ex.Message);
+            error = HardwareDiagnostics.StripOscfgPrefix(ex.Message);
             return false;
         }
 
@@ -469,7 +469,7 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
             }
             catch (InvalidDataException ex)
             {
-                ctx.Error(Source, "OSCFG_PIN_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+                ctx.Error(Source, "OSCFG_PIN_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             }
         }
 
@@ -517,7 +517,7 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", Stm32H7ClockPlan.StripOscfgPrefix(ex.Message));
+            ctx.Error(Source, "OSCFG_CLOCK_CONFLICT", HardwareDiagnostics.StripOscfgPrefix(ex.Message));
             return;
         }
 
@@ -583,6 +583,86 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
                 culprit.Source,
                 "OSCFG_MEMORY_BUDGET",
                 $"STM32H7 FDCAN shared Message RAM total ({offset} words: {breakdown}) exceeds {MaxMessageRamWords}-word limit (10 KB minus 1-word ST HAL guard).");
+        }
+    }
+
+    internal static void CompileOverlayMessageRam(
+        IPlatform basePlatform,
+        IReadOnlyList<IDeviceNode> overlayDevices,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(basePlatform);
+        ArgumentNullException.ThrowIfNull(overlayDevices);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var overlayNodes = overlayDevices
+            .OfType<Fdcan>()
+            .OrderBy(static n => n.Instance.InstanceNumber)
+            .ThenBy(static n => n.Name, StringComparer.Ordinal)
+            .ToArray();
+
+        if (overlayNodes.Length == 0)
+            return;
+
+        var baseNodes = basePlatform.Devices
+            .OfType<Fdcan>()
+            .OrderBy(static n => n.EffectiveMessageRamOffset)
+            .ThenBy(static n => n.Instance.InstanceNumber)
+            .ThenBy(static n => n.Name, StringComparer.Ordinal)
+            .ToArray();
+
+        var occupied = new List<(uint Start, uint End)>(baseNodes.Length + overlayNodes.Length);
+        ulong baseWords = 0UL;
+        foreach (var baseNode in baseNodes)
+        {
+            uint start = baseNode.EffectiveMessageRamOffset;
+            uint words = baseNode.EffectiveMessageRamWords;
+            uint end = (uint)Math.Min((ulong)start + words, uint.MaxValue);
+            occupied.Add((start, end));
+            baseWords += words;
+        }
+        occupied.Sort(static (a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.End.CompareTo(b.End));
+
+        ulong totalAllWords = baseWords + overlayNodes.Aggregate(0UL, static (acc, n) => acc + n.ComputeMessageRamWords());
+        foreach (var ovNode in overlayNodes)
+        {
+            uint words = ovNode.ComputeMessageRamWords();
+
+            uint cursor = 0u;
+            uint? placedOffset = null;
+            foreach (var (occStart, occEnd) in occupied)
+            {
+                uint gapEnd = Math.Min(occStart, MaxMessageRamWords);
+                if (gapEnd > cursor && gapEnd - cursor >= words)
+                {
+                    placedOffset = cursor;
+                    break;
+                }
+                if (occEnd > cursor)
+                    cursor = occEnd;
+            }
+
+            if (placedOffset is null && cursor <= MaxMessageRamWords && MaxMessageRamWords - cursor >= words)
+                placedOffset = cursor;
+
+            if (placedOffset is uint off)
+            {
+                ovNode.SetCompiledMessageRamLayout(off, words);
+                occupied.Add((off, off + words));
+                occupied.Sort(static (a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.End.CompareTo(b.End));
+            }
+            else
+            {
+                string breakdown = string.Join(", ",
+                    baseNodes.Select(static n =>
+                        string.Create(CultureInfo.InvariantCulture, $"{n.Name}({n.Instance.Name})={n.EffectiveMessageRamWords}W"))
+                    .Concat(overlayNodes.Select(static n =>
+                        string.Create(CultureInfo.InvariantCulture, $"{n.Name}({n.Instance.Name})={n.ComputeMessageRamWords()}W"))));
+                ctx.Error(
+                    ovNode.Source,
+                    "OSCFG_MEMORY_BUDGET",
+                    $"Overlay STM32H7 FDCAN '{ovNode.Name}' ({words}W) cannot fit in remaining shared Message RAM after base reservations ({totalAllWords}W total: {breakdown}; limit {MaxMessageRamWords}W).");
+            }
         }
     }
 

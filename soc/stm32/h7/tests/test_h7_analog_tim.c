@@ -1277,6 +1277,7 @@ static int test_w4_adc_p1_2_persistent_dma_scratch_and_bdma(void)
 
   rc = stm32h7_adc_driver_probe(&ctrl_dev, &ctrl_cfg);
   TEST_CHECK(rc.code == OS_OK);
+  ctrl_dev.state = OS_DEVICE_STATE_READY;
   /* G1-P2-6: parent probe does NOT call manual os_device_clock_disable */
   TEST_CHECK(g_h7_mock.clk_disable_calls == 0u);
 
@@ -1425,7 +1426,13 @@ static int test_w4_adc_p1_2_persistent_dma_scratch_and_bdma(void)
   fam_cfg.resolution_bits  = 12u;
   fam_cfg.full_scale_code  = 4095u;
 
+  ctrl_dev.state = OS_DEVICE_STATE_UNPROBED;
   TEST_CHECK(stm32h7_adc_driver_probe(&ctrl_dev, &ctrl_cfg).code == OS_OK);
+  /* FAILED controller (post-probe rollback with in_use=true) must be rejected */
+  ctrl_dev.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(adc_ctrl_find_by_device(&ctrl_dev) == NULL);
+  TEST_CHECK(stm32h7_adc_ch_driver_probe(&ch_dev, &ch_cfg).code == OS_DEPENDENCY_FAILED);
+  ctrl_dev.state = OS_DEVICE_STATE_READY;
   TEST_CHECK(stm32h7_adc_ch_driver_probe(&ch_dev, &ch_cfg).code == OS_OK);
   ctrl = (stm32h7_adc_ctrl *)(uintptr_t)ctrl_dev.drv_priv;
   ch   = (stm32h7_adc_ch_hw *)(uintptr_t)ch_dev.drv_priv;
@@ -1543,7 +1550,18 @@ static int test_w4_adc_teardown_floor_and_p2_checks(void)
   TEST_CHECK(stm32h7_adc_driver_probe(&ctrl_dev, &ctrl_cfg).code != OS_OK);
 
   ctrl_cfg.irq_priority = 10u;
+  /* P1-2: forged non-NONE family or non-NULL family_config rejected with OS_TYPE_MISMATCH */
+  {
+    uint32_t dummy_fam = 0xDEADBEEFu;
+    ctrl_dev.family = OS_FAMILY_UART;
+    TEST_CHECK(stm32h7_adc_driver_probe(&ctrl_dev, &ctrl_cfg).code == OS_TYPE_MISMATCH);
+    ctrl_dev.family = OS_FAMILY_NONE;
+    ctrl_dev.family_config = (uint8_t *)&dummy_fam;
+    TEST_CHECK(stm32h7_adc_driver_probe(&ctrl_dev, &ctrl_cfg).code == OS_TYPE_MISMATCH);
+    ctrl_dev.family_config = NULL;
+  }
   TEST_CHECK(stm32h7_adc_driver_probe(&ctrl_dev, &ctrl_cfg).code == OS_OK);
+  ctrl_dev.state = OS_DEVICE_STATE_READY;
   ctrl = (stm32h7_adc_ctrl *)(uintptr_t)ctrl_dev.drv_priv;
 
   /* ADC-P2-1 (TempSensor 26 us stab on ADC3) + ADC-P2-2 (POLL AUTDLY + OVR check) */
@@ -1661,6 +1679,7 @@ static int test_w4_adc_stream_p1_and_p2(void)
   tim_dev.hw_config         = (uint8_t *)&tim_cfg;
   tim_dev.drv_priv          = (uintptr_t)&tim_priv;
   TEST_CHECK(stm32h7_tim_driver_probe(&tim_dev, &tim_cfg).code == OS_OK);
+  tim_dev.state = OS_DEVICE_STATE_READY;
 
   dma_cfg.master_id    = STM32H7_DMA1_MASTER_ID;
   dma_cfg.request      = DMA_REQUEST_ADC1;
@@ -1710,6 +1729,12 @@ static int test_w4_adc_stream_p1_and_p2(void)
   fam_cfg.ring_frames = UINT32_C(0x80000020);
   TEST_CHECK(stm32h7_adc_stream_driver_probe(&s_dev, &s_cfg).code != OS_OK);
   fam_cfg.ring_frames = 32u;
+
+  /* FAILED trigger_tim (post-probe rollback with in_use=true) must be rejected */
+  tim_dev.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(stm32h7_tim_find_by_device(&tim_dev) == NULL);
+  TEST_CHECK(stm32h7_adc_stream_driver_probe(&s_dev, &s_cfg).code == OS_DEPENDENCY_FAILED);
+  tim_dev.state = OS_DEVICE_STATE_READY;
 
   /* Valid probe: session-parked -> zero DMA reserve, zero manual clk_disable */
   TEST_CHECK(stm32h7_adc_stream_driver_probe(&s_dev, &s_cfg).code == OS_OK);
@@ -1898,7 +1923,22 @@ static int test_w4_tim_and_pwm(void)
 
   /* TIM-P1-1: TIM23 & TIM24 get LL_TIM_SetCounterMode(..., UP) on open/arm! */
   cfg23.apb_bus = 1u;
+  /* P1-2: forged non-NONE family or non-NULL family_config rejected with OS_TYPE_MISMATCH */
+  {
+    uint32_t dummy_fam = 0xDEADBEEFu;
+    dev23.family = OS_FAMILY_UART;
+    TEST_CHECK(stm32h7_tim_driver_probe(&dev23, &cfg23).code == OS_TYPE_MISMATCH);
+    dev23.family = OS_FAMILY_NONE;
+    dev23.family_config = (uint8_t *)&dummy_fam;
+    TEST_CHECK(stm32h7_tim_driver_probe(&dev23, &cfg23).code == OS_TYPE_MISMATCH);
+    dev23.family_config = NULL;
+  }
   TEST_CHECK(stm32h7_tim_driver_probe(&dev23, &cfg23).code == OS_OK);
+  /* Unready/FAILED TIM host rejected even while in_use == true */
+  TEST_CHECK(stm32h7_tim_find_by_device(&dev23) == NULL);
+  dev23.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(stm32h7_tim_find_by_device(&dev23) == NULL);
+  dev23.state = OS_DEVICE_STATE_READY;
   t23 = stm32h7_tim_find_by_device(&dev23);
   TEST_CHECK(t23 != NULL);
   g_w4_tim_reg[23].counter_mode = 0xDEADBEEFu;
@@ -1915,6 +1955,7 @@ static int test_w4_tim_and_pwm(void)
   dev24.hw_config = (uint8_t *)&cfg24;
   dev24.drv_priv = (uintptr_t)&tim24_priv;
   TEST_CHECK(stm32h7_tim_driver_probe(&dev24, &cfg24).code == OS_OK);
+  dev24.state = OS_DEVICE_STATE_READY;
   TEST_CHECK(g_w4_tim_reg[24].set_counter_mode_calls >= 1u);
   g_w4_tim_reg[24].set_counter_mode_calls = 0u;
   g_w4_tim_reg[24].counter_mode = 0xCAFEBABEu;
@@ -1935,6 +1976,7 @@ static int test_w4_tim_and_pwm(void)
   dev6.hw_config         = (uint8_t *)&cfg6;
   dev6.drv_priv          = (uintptr_t)&tim6_priv;
   TEST_CHECK(stm32h7_tim_driver_probe(&dev6, &cfg6).code == OS_OK);
+  dev6.state = OS_DEVICE_STATE_READY;
   t6 = stm32h7_tim_find_by_device(&dev6);
   /* TIM-P2-1: exclusive TRGO claim + duplicate concurrent trgo_start rejected */
   TEST_CHECK(stm32h7_tim_claim_trgo(t6).code == OS_OK);
@@ -2478,6 +2520,7 @@ static int test_w4_timer_encoder_gate6_and_dac_bounds(void)
     tim7_dev.hw_config         = (uint8_t *)&tim7_cfg;
     tim7_dev.drv_priv          = (uintptr_t)&tim7_priv;
     TEST_CHECK(stm32h7_tim_driver_probe(&tim7_dev, &tim7_cfg).code == OS_OK);
+    tim7_dev.state = OS_DEVICE_STATE_READY;
 
     dac_irq_cfg.irqn           = TIM6_DAC_IRQn;
     dac_irq_cfg.priority       = 10u;

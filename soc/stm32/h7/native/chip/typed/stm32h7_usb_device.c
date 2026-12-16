@@ -2286,7 +2286,8 @@ static os_status_code validate_family_config(
       return OS_CONFIG_CONFLICT;
     }
 
-  if (!stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
+  if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+      !stm32h7_periph_expected_irqn((uintptr_t)cfg->instance,
                                     &expected_irqn, NULL) ||
       !stm32h7_probe_check_irq(dev, 0u, expected_irqn))
     {
@@ -2371,7 +2372,16 @@ fail_err:
   return usb_hw_res(err);
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_usb_device_driver,
-                    struct stm32h7_usb_device_driver_config,
-                    stm32h7_usb_device_priv_storage,
-                    stm32h7_usb_device_probe);
+static uintptr_t stm32h7_usb_device_exclusive_mmio(
+    const struct stm32h7_usb_device_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_usb_device_driver,
+                       struct stm32h7_usb_device_driver_config,
+                       stm32h7_usb_device_priv_storage,
+                       stm32h7_usb_device_probe,
+                       0u,
+                       1u,
+                       stm32h7_usb_device_exclusive_mmio);

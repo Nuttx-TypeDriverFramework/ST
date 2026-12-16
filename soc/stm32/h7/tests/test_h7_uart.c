@@ -378,6 +378,25 @@ static int uart_rejects_bogus_instance(void)
   rc = stm32h7_uart_probe(&dev, &hw_cfg);
   TEST_CHECK(rc.code == OS_OK);
 
+  /* Poll mode with spurious OS_RESOURCE_IRQ rejected with OS_CONFIG_CONFLICT */
+  {
+    struct stm32h7_irq_config extra_irq = { .irqn = USART1_IRQn, .priority = 8u };
+    os_resource poll_res[1] =
+    {
+      {
+        .kind        = OS_RESOURCE_IRQ,
+        .config      = (const uint8_t *)&extra_irq,
+        .config_size = sizeof(extra_irq)
+      }
+    };
+    dev.resources      = poll_res;
+    dev.resource_count = 1u;
+    rc = stm32h7_uart_probe(&dev, &hw_cfg);
+    TEST_CHECK(rc.code == OS_CONFIG_CONFLICT);
+    dev.resources      = NULL;
+    dev.resource_count = 0u;
+  }
+
   /* IRQ mode with wrong IRQn rejected via stm32h7_probe_check_irq */
   {
     struct stm32h7_irq_config bad_irq = { .irqn = LPUART1_IRQn, .priority = 8u };

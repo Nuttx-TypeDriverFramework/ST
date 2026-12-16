@@ -1922,7 +1922,8 @@ static os_result jpeg_validate_probe_cfg(
     }
 
   /* Verify DTB IRQ resource matches JPEG_IRQn and equal NVIC priority */
-  if (!stm32h7_probe_check_irq(dev, 0u, JPEG_IRQn))
+  if (stm32h7_count_resources(dev, OS_RESOURCE_IRQ) != 1u ||
+      !stm32h7_probe_check_irq(dev, 0u, JPEG_IRQn))
     {
       return jpeg_drv_res(OS_CONFIG_CONFLICT);
     }
@@ -2027,7 +2028,16 @@ static os_result stm32h7_jpeg_probe(
   return OS_RESULT_OK;
 }
 
-OS_DRIVER_WITH_PRIV(stm32h7_jpeg_driver,
-                    struct stm32h7_jpeg_driver_config,
-                    stm32h7_jpeg_priv_storage,
-                    stm32h7_jpeg_probe);
+static uintptr_t stm32h7_jpeg_exclusive_mmio(
+    const struct stm32h7_jpeg_driver_config *cfg)
+{
+  return (uintptr_t)cfg->instance;
+}
+
+OS_DRIVER_WITH_PRIV_EX(stm32h7_jpeg_driver,
+                       struct stm32h7_jpeg_driver_config,
+                       stm32h7_jpeg_priv_storage,
+                       stm32h7_jpeg_probe,
+                       0u,
+                       1u,
+                       stm32h7_jpeg_exclusive_mmio);
