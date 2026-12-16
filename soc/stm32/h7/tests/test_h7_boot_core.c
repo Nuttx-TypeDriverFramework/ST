@@ -2146,7 +2146,7 @@ int test_w1_rcc_irq_and_gpio_providers(void)
 
   /* P2-14 + P2-12: GPIO driver atomic in-place EXTI edge update (0 detach!) */
   {
-    stm32h7_gpio_priv_storage priv;
+    stm32h7_gpio_hw priv;
     struct stm32h7_gpio_driver_config drv_cfg;
     os_resource res_desc;
     os_device_desc dev;

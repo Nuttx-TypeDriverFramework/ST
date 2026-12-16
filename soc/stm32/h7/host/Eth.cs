@@ -33,8 +33,7 @@ public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer,
         SupportsPoll: false,
         SupportsIrq: false,
         SupportsDma: true,
-        SupportedMasterMask: 1UL << (int)PartSelection.EthDmaMasterId,
-        PrivStateType: new CType("stm32h7_eth_priv_storage", EthHeader));
+        SupportedMasterMask: 1UL << (int)PartSelection.EthDmaMasterId);
 
     public Eth(
         string name,
@@ -332,8 +331,7 @@ public sealed record Eth : EthMacNodeBase, IHasChildDevices, IDmaRegionConsumer,
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        EthFamily.Support(DriverRef, maxDevices, extraConfigSymbols: ["OS_DMA"], file: file, member: member);
+        EthFamily.Support(DriverRef, extraConfigSymbols: ["OS_DMA"], file: file, member: member);
 }

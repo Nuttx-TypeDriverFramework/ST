@@ -164,15 +164,7 @@ HAL_StatusTypeDef HAL_ETH_SetMACFilterConfig(ETH_HandleTypeDef *heth,
 
 #endif /* __H7_MOCK_ETH_TYPEDEFS */
 
-/* Expand priv_storage for 64-bit host tests while keeping real driver config. */
-#define stm32h7_eth_priv_storage stm32h7_eth_priv_storage_arm32
 #include <stm32h7_eth.h>
-#undef stm32h7_eth_priv_storage
-
-typedef struct stm32h7_eth_priv_storage
-{
-  _Alignas(32) uint8_t opaque[1024];
-} stm32h7_eth_priv_storage;
 
 #ifdef __cplusplus
 }

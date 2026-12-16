@@ -74,11 +74,6 @@ typedef struct stm32h7_spi_port
   bool                                    configured;
 } stm32h7_spi_port;
 
-_Static_assert(sizeof(stm32h7_spi_port) <= sizeof(stm32h7_spi_priv_storage),
-               "stm32h7_spi_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_spi_port) <= _Alignof(stm32h7_spi_priv_storage),
-               "stm32h7_spi_priv_storage alignment insufficient");
-
 static inline os_spi_bus *spi_owner(const stm32h7_spi_port *port)
 {
   return __atomic_load_n(&port->backend.owner, __ATOMIC_ACQUIRE);
@@ -1518,7 +1513,7 @@ static uintptr_t stm32h7_spi_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_spi_driver,
                        struct stm32h7_spi_driver_config,
-                       stm32h7_spi_priv_storage,
+                       stm32h7_spi_port,
                        stm32h7_spi_probe,
                        0u,
                        1u,

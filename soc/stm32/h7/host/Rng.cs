@@ -26,8 +26,7 @@ public sealed record Rng : RngNodeBase, IStm32H7ClockConsumer
         ConfigSchema: RngDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: false,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_rng_priv_storage", RngHeader));
+        SupportsDma: false);
 
     public Rng(
         string name,
@@ -197,8 +196,7 @@ public sealed record Rng : RngNodeBase, IStm32H7ClockConsumer
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        RngFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        RngFamily.Support(DriverRef, file: file, member: member);
 }

@@ -86,11 +86,6 @@ typedef struct stm32h7_i2c_port
 #endif
 } stm32h7_i2c_port;
 
-_Static_assert(sizeof(stm32h7_i2c_port) <= sizeof(stm32h7_i2c_priv_storage),
-               "stm32h7_i2c_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_i2c_port) <= _Alignof(stm32h7_i2c_priv_storage),
-               "stm32h7_i2c_priv_storage alignment insufficient");
-
 static inline os_i2c_bus *i2c_owner(const stm32h7_i2c_port *port)
 {
   return __atomic_load_n(&port->backend.owner, __ATOMIC_ACQUIRE);
@@ -2012,7 +2007,7 @@ static uintptr_t stm32h7_i2c_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_i2c_driver,
                        struct stm32h7_i2c_driver_config,
-                       stm32h7_i2c_priv_storage,
+                       stm32h7_i2c_port,
                        stm32h7_i2c_probe,
                        0u,
                        2u,

@@ -23,8 +23,7 @@ public sealed record Pwm : PwmChannelNodeBase
         ConfigSchema: PwmDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: false,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_pwm_priv_storage", PwmHeader));
+        SupportsDma: false);
 
     public Pwm(
         string name,
@@ -204,11 +203,10 @@ public sealed record Pwm : PwmChannelNodeBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
-        var sup = PwmFamily.Support(DriverRef, maxDevices, file, member);
+        var sup = PwmFamily.Support(DriverRef, file, member);
         return sup with
         {
             ExtraConfigSymbols = [.. (sup.ExtraConfigSymbols ?? []), "STM32H7_TIM"]

@@ -26,11 +26,6 @@ struct stm32h7_rtc_driver_config
   bool         fallback_to_lsi;        /* Fallback to LSI (127/249) on LSE timeout */
 };
 
-typedef struct stm32h7_rtc_priv_storage
-{
-  _Alignas(8) uint8_t opaque[224];     /* Guarded by _Static_assert in stm32h7_rtc.c */
-} stm32h7_rtc_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_rtc_driver, struct stm32h7_rtc_driver_config);
 
 #endif /* USE_HAL_DRIVER */

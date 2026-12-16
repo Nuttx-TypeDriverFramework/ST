@@ -55,12 +55,6 @@ typedef struct stm32h7_wwdg_state
   bool                  irq_enabled;
 } stm32h7_wwdg_state;
 
-_Static_assert(sizeof(stm32h7_wwdg_state) <= sizeof(stm32h7_wwdg_priv_storage),
-               "stm32h7_wwdg_priv_storage too small for stm32h7_wwdg_state");
-_Static_assert(_Alignof(stm32h7_wwdg_state) <=
-               _Alignof(stm32h7_wwdg_priv_storage),
-               "stm32h7_wwdg_priv_storage alignment insufficient");
-
 static const uint32_t g_wwdg_prescaler_hal[STM32H7_WWDG_PRESCALER_COUNT] =
 {
   WWDG_PRESCALER_1,
@@ -302,7 +296,7 @@ static uintptr_t stm32h7_wwdg_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_wwdg_driver,
                        struct stm32h7_wwdg_driver_config,
-                       stm32h7_wwdg_priv_storage,
+                       stm32h7_wwdg_state,
                        stm32h7_wwdg_probe,
                        0u,
                        1u,

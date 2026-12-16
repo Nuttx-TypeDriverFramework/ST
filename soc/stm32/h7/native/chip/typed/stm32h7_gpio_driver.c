@@ -37,11 +37,6 @@ typedef struct stm32h7_gpio_hw
   bool                  exti_attached;
 } stm32h7_gpio_hw;
 
-_Static_assert(sizeof(stm32h7_gpio_hw) <= sizeof(stm32h7_gpio_priv_storage),
-               "stm32h7_gpio_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_gpio_hw) <= _Alignof(stm32h7_gpio_priv_storage),
-               "stm32h7_gpio_priv_storage alignment insufficient");
-
 static void gpio_hw_detach_exti(stm32h7_gpio_hw *hw)
 {
   irqstate_t flags;
@@ -304,5 +299,5 @@ static os_result stm32h7_gpio_driver_probe(
 
 OS_DRIVER_WITH_PRIV(stm32h7_gpio_driver,
                     struct stm32h7_gpio_driver_config,
-                    stm32h7_gpio_priv_storage,
+                    stm32h7_gpio_hw,
                     stm32h7_gpio_driver_probe);

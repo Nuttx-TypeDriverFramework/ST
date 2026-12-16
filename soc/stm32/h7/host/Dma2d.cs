@@ -33,8 +33,7 @@ public sealed record Dma2d : Gfx2dNodeBase
         SupportsPoll: false,
         SupportsIrq: true,
         SupportsDma: true,
-        SupportedMasterMask: 1UL << (int)PartSelection.Dma2dMasterId,
-        PrivStateType: new CType("stm32h7_dma2d_priv_storage", Dma2dHeader));
+        SupportedMasterMask: 1UL << (int)PartSelection.Dma2dMasterId);
 
     public Dma2d(
         string name,
@@ -136,8 +135,7 @@ public sealed record Dma2d : Gfx2dNodeBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        Gfx2dFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        Gfx2dFamily.Support(DriverRef, file: file, member: member);
 }

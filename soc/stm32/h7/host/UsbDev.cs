@@ -222,8 +222,7 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
         SupportsPoll: false,
         SupportsIrq: true,
         SupportsDma: true,
-        SupportedMasterMask: 1UL << (int)PartSelection.UsbOtgDmaMasterId,
-        PrivStateType: new CType("stm32h7_usb_device_priv_storage", UsbDeviceHeader));
+        SupportedMasterMask: 1UL << (int)PartSelection.UsbOtgDmaMasterId);
 
     public UsbDev(
         string name,
@@ -680,16 +679,12 @@ public sealed record UsbDev : UsbDevNodeBase, IHasChildDevices, IStm32H7ClockCon
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
-        uint? storageBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         UsbDevFamily.Support(
             DriverRef,
-            maxDevices,
             transport,
-            storageBytes,
             extraConfigSymbols: null,
             file: file,
             member: member);

@@ -130,8 +130,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
         SupportsPoll: false,
         SupportsIrq: true,
         SupportsDma: true,
-        SupportedMasterMask: 1UL << (int)PartSelection.LtdcMasterId,
-        PrivStateType: new CType("stm32h7_ltdc_priv_storage", LtdcHeader));
+        SupportedMasterMask: 1UL << (int)PartSelection.LtdcMasterId);
 
     // Self-tagged reference type ensures pointer-atomic updates and automatic invalidation on record 'with' clones.
     private sealed record SolvedPll3(Ltdc Owner, RgbPanel Panel, uint Pll3R, uint ActualPclkHz);
@@ -582,8 +581,7 @@ public sealed record Ltdc : DisplayNodeBase, IStm32H7Pll3PixelClockConsumer, ISt
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        DisplayFamily.Support(DriverRef, maxDevices, extraConfigSymbols: null, file: file, member: member);
+        DisplayFamily.Support(DriverRef, extraConfigSymbols: null, file: file, member: member);
 }

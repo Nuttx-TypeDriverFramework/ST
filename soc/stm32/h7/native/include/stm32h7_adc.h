@@ -57,21 +57,6 @@ struct stm32h7_adc_stream_driver_config
   bool                          is_adc3_v90;
 };
 
-typedef struct stm32h7_adc_priv_storage
-{
-  _Alignas(32) uint8_t opaque[352];
-} stm32h7_adc_priv_storage;
-
-typedef struct stm32h7_adc_ch_priv_storage
-{
-  _Alignas(8) uint8_t opaque[32];
-} stm32h7_adc_ch_priv_storage;
-
-typedef struct stm32h7_adc_stream_priv_storage
-{
-  _Alignas(8) uint8_t opaque[192];
-} stm32h7_adc_stream_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_adc_driver, struct stm32h7_adc_driver_config);
 OS_DRIVER_DECLARE(stm32h7_adc_ch_driver, struct stm32h7_adc_ch_driver_config);
 OS_DRIVER_DECLARE(stm32h7_adc_stream_driver,

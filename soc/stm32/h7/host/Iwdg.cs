@@ -25,8 +25,7 @@ public sealed record Iwdg : WdtNodeBase
         ConfigSchema: IwdgDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: false,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_iwdg_priv_storage", IwdgHeader));
+        SupportsDma: false);
 
     public Iwdg(
         string name,
@@ -89,8 +88,7 @@ public sealed record Iwdg : WdtNodeBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        WdtFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        WdtFamily.Support(DriverRef, file: file, member: member);
 }

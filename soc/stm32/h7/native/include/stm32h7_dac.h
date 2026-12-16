@@ -29,16 +29,11 @@ struct stm32h7_dac_driver_config
 {
   DAC_TypeDef                  *instance;      /* DAC1_BASE (0x40007400) */
   const struct os_device_desc  *trigger_tim;   /* Optional Stage-20 stm32h7_tim host */
-  const stm32h7_dac_hw_channel *channels;      /* DTB ARRAY pointer (1..2 entries in config_arena) */
+  const stm32h7_dac_hw_channel *channels;      /* DTB ARRAY pointer (1..2 entries in DTB bundle arena) */
   uint32_t                      channel_count; /* Companion count for channels (1 or 2; Gate 6 checked) */
   uint32_t                      tim_trigger;   /* DAC_TRIGGER_T6_TRGO etc. (0 if no DMA) */
   bool                          has_dma;       /* True iff Trigger + Dma configured */
 };
-
-typedef struct stm32h7_dac_priv_storage
-{
-  _Alignas(8) uint8_t opaque[256]; /* Guarded by _Static_assert in stm32h7_dac.c */
-} stm32h7_dac_priv_storage;
 
 OS_DRIVER_DECLARE(stm32h7_dac_driver, struct stm32h7_dac_driver_config);
 

@@ -28,11 +28,6 @@ struct stm32h7_sdmmc_driver_config
   stm32h7_pin_spec wp_pin;              /* STM32H7_PIN_SPEC_NONE when absent */
 };
 
-typedef struct stm32h7_sdmmc_priv_storage
-{
-  _Alignas(64) uint8_t opaque[960];
-} stm32h7_sdmmc_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_sdmmc_driver, struct stm32h7_sdmmc_driver_config);
 
 #endif /* USE_HAL_DRIVER */

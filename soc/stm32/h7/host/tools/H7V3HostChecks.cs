@@ -129,11 +129,11 @@ h743Clock.Validate();
 }
 
 // ============================================================================
-// 2. Negative LPUART1 RX BDMA -> OSCFG_DMA_DOMAIN (AXI_SRAM vs D3_SRAM4)
-//    + negative TX non-BDMA + negative LPUART1 Pclk1/Pclk2 clock source
+// 2. Positive LPUART1 RX BDMA -> routes RX ring to D3_SRAM4 (dynamic heap)
+//    + negative RX/TX non-BDMA + negative LPUART1 Pclk1/Pclk2 clock source
 // ============================================================================
 {
-    var badRxBdma = new Uart("lpuart_rx_bdma", h723.LPUART1)
+    var okRxBdma = new Uart("lpuart_rx_bdma", h723.LPUART1)
     {
         Tx = h723.PA9,
         Rx = h723.PA10,
@@ -144,14 +144,28 @@ h743Clock.Validate();
     }.Bind(h723, h723Clock);
 
     var ctx = new ValidationContext();
-    badRxBdma.Validate(ctx);
-    Check(ctx.HasErrors &&
-          ctx.Diagnostics.Any(d =>
-              d.Category == "OSCFG_DMA_DOMAIN" &&
-              d.Description.Contains("AXI_SRAM", StringComparison.Ordinal) &&
-              d.Description.Contains("D3_SRAM4", StringComparison.Ordinal)),
-        "LPUART1 RX BDMA must fail OSCFG_DMA_DOMAIN citing AXI_SRAM vs D3_SRAM4, got: " +
+    okRxBdma.Validate(ctx);
+    Check(!ctx.HasErrors,
+        "LPUART1 RX BDMA with D3_SRAM4 ring domain must validate cleanly, got: " +
         string.Join("; ", ctx.Diagnostics));
+    var rxStorage = okRxBdma.Storage.Single();
+    Check(rxStorage.MemoryDomain == "D3_SRAM4" && rxStorage.Bytes == 256u,
+        $"LPUART1 RX BDMA ring storage must target D3_SRAM4 (256 B), got domain='{rxStorage.MemoryDomain}', bytes={rxStorage.Bytes}.");
+
+    // Negative: LPUART1 RX assigned to DMA1 (D2 domain) instead of BDMA (D3 domain)
+    var badRxDma1 = new Uart("lpuart_rx_dma1", h723.LPUART1)
+    {
+        Tx = h723.PA9,
+        Rx = h723.PA10,
+        TxIo = Io.Irq,
+        RxIo = Io.Dma(h723.DMA1.Stream0),
+        Line = UartFamily.Line(115200),
+        RxMode = UartRx.Raw(ringBytes: 256),
+    }.Bind(h723, h723Clock);
+    var rxDma1Ctx = new ValidationContext();
+    badRxDma1.Validate(rxDma1Ctx);
+    Check(rxDma1Ctx.HasErrors && rxDma1Ctx.Diagnostics.Any(d => d.Category == "OSCFG_DMA_DOMAIN"),
+        "LPUART1 RX on DMA1 must fail OSCFG_DMA_DOMAIN.");
 
     // Negative: LPUART1 TX assigned to DMA1 (D2 domain) instead of BDMA (D3 domain)
     var badTxDma1 = new Uart("lpuart_tx_dma1", h723.LPUART1)
@@ -200,7 +214,7 @@ h743Clock.Validate();
         Check(srcCtx.HasErrors && srcCtx.Diagnostics.Any(d => d.Category == "OSCFG_CLOCK_CONFLICT"),
             $"LPUART1 KernelSource={badSrc} must fail OSCFG_CLOCK_CONFLICT.");
     }
-    Console.WriteLine("PASS [2] Negative LPUART1 RX BDMA (OSCFG_DMA_DOMAIN) + D2 TX + Pclk1/Pclk2 rejection");
+    Console.WriteLine("PASS [2] Positive LPUART1 RX BDMA (D3_SRAM4) + negative D2 RX/TX + Pclk1/Pclk2 rejection");
 }
 
 // ============================================================================
@@ -1519,7 +1533,7 @@ sealed class H743UnsupportedOspiSupportBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(address: 0x081E0000, size: 16 * 1024),
-        AlsoSupport = [OspiFlash.Support(maxDevices: 1)],
+        AlsoSupport = [OspiFlash.Support()],
     };
 }
 
@@ -1551,7 +1565,7 @@ sealed class H723UnsupportedJpegSupportBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(address: 0x080E0000, size: 16 * 1024),
-        AlsoSupport = [Jpeg.Support(maxDevices: 1)],
+        AlsoSupport = [Jpeg.Support()],
     };
 }
 
@@ -1763,7 +1777,7 @@ class H743HeadlessVco3MainBoard(uint pll3P = 0u, uint pll3Q = 0u) : BoardDefinit
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(address: 0x081E0000, size: 16 * 1024),
-        AlsoSupport = [Ltdc.Support(maxDevices: 1)],
+        AlsoSupport = [Ltdc.Support()],
         OptionalAliases = [("display", DisplayFamily.Ref)],
     };
 }
@@ -1940,7 +1954,7 @@ sealed class H743HeadlessLtdcSupportBoard(
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(address: 0x081E0000, size: 16 * 1024),
-        AlsoSupport = [Ltdc.Support(maxDevices: 1)],
+        AlsoSupport = [Ltdc.Support()],
     };
 }
 
@@ -1973,7 +1987,7 @@ class H723HeadlessEthSupportBoard(uint cpuDivider) : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(address: 0x080E0000, size: 16 * 1024),
-        AlsoSupport = [Eth.Support(maxDevices: 1)],
+        AlsoSupport = [Eth.Support()],
         OptionalAliases = [("eth", EthFamily.Ref)],
     };
 }

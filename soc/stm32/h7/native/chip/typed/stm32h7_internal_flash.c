@@ -137,13 +137,6 @@ typedef struct iflash_ram_timing
   bool     dwt_used;
 } iflash_ram_timing;
 
-_Static_assert(sizeof(stm32h7_internal_flash_state) <=
-               sizeof(stm32h7_internal_flash_priv_storage),
-               "stm32h7_internal_flash_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_internal_flash_state) <=
-               _Alignof(stm32h7_internal_flash_priv_storage),
-               "stm32h7_internal_flash_priv_storage alignment insufficient");
-
 /* Module-level cross-partition Flash hardware mutex (SEM_PRIO_INHERIT) &
  * Per-Bank XIP lease counters.
  * Lock hierarchy: g_iflash_hw_sem -> g_iflash_xip_lock (strict leaf spinlock).
@@ -1676,5 +1669,5 @@ static os_result stm32h7_internal_flash_probe(
 
 OS_DRIVER_WITH_PRIV(stm32h7_internal_flash_driver,
                     struct stm32h7_internal_flash_driver_config,
-                    stm32h7_internal_flash_priv_storage,
+                    stm32h7_internal_flash_state,
                     stm32h7_internal_flash_probe);

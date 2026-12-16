@@ -29,16 +29,6 @@ struct stm32h7_timer_driver_config
   bool         has_split_cc_irq; /* true for TIM1/TIM8 in Capture OR Encoder mode (CC_IRQn at index 1) */
 };
 
-typedef struct stm32h7_timer_priv_storage
-{
-  _Alignas(8) uint8_t opaque[384];
-} stm32h7_timer_priv_storage;
-
-_Static_assert(sizeof(stm32h7_timer_priv_storage) == 384u,
-               "stm32h7_timer_priv_storage must be 384 bytes");
-_Static_assert(_Alignof(stm32h7_timer_priv_storage) == 8u,
-               "stm32h7_timer_priv_storage must be 8-byte aligned");
-
 OS_DRIVER_DECLARE(stm32h7_timer_driver, struct stm32h7_timer_driver_config);
 
 #endif /* USE_HAL_DRIVER */

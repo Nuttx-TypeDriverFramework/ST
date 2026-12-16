@@ -104,13 +104,6 @@ typedef struct stm32h7_usb_device_port
   bool                                           zlp_leaked;
 } stm32h7_usb_device_port;
 
-_Static_assert(sizeof(stm32h7_usb_device_port) <=
-               sizeof(stm32h7_usb_device_priv_storage),
-               "stm32h7_usb_device_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_usb_device_port) <=
-               _Alignof(stm32h7_usb_device_priv_storage),
-               "stm32h7_usb_device_priv_storage alignment insufficient");
-
 #define STM32H7_USB_ZLP_TX_DUMMY_BYTES 32u
 #define STM32H7_USB_ZLP_RX_DUMMY_BYTES 1024u
 
@@ -2380,7 +2373,7 @@ static uintptr_t stm32h7_usb_device_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_usb_device_driver,
                        struct stm32h7_usb_device_driver_config,
-                       stm32h7_usb_device_priv_storage,
+                       stm32h7_usb_device_port,
                        stm32h7_usb_device_probe,
                        0u,
                        1u,

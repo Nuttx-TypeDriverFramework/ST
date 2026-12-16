@@ -765,21 +765,10 @@ public sealed record FmcSdram : FmcSdramBase, IHasChildDevices
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         new(
             Driver: DriverRef,
-            MaxDevices: maxDevices,
-            Source: new SourceRef(file, member));
-
-    public static DriverCapacity Max(
-        int devices,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "") =>
-        new(
-            Driver: DriverRef,
-            MaxDevices: devices,
             Source: new SourceRef(file, member));
 }
 

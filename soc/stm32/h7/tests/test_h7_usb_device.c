@@ -1437,7 +1437,7 @@ static os_result usb_mock_dma_sync(uintptr_t addr, size_t len, os_dma_sync_op op
 
 typedef struct usb_fixture_t
 {
-  stm32h7_usb_device_priv_storage        priv_store;
+  stm32h7_usb_device_port                priv_store;
   stm32h7_usb_device_port               *priv;
   struct stm32h7_usb_device_driver_config cfg;
   os_usb_dev_family_config_t             fam;
@@ -1456,7 +1456,7 @@ static void usb_fixture_init(usb_fixture_t *fx,
                              bool vbus_sense)
 {
   memset(fx, 0, sizeof(*fx));
-  fx->priv = (stm32h7_usb_device_port *)(uintptr_t)&fx->priv_store;
+  fx->priv = &fx->priv_store;
   fx->inst = inst;
 
   fx->cfg.instance            = inst;

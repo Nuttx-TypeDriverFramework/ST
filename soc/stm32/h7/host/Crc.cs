@@ -26,8 +26,7 @@ public sealed record Crc : CrcNodeBase
         ConfigSchema: CrcDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: false,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_crc_priv_storage", CrcHeader));
+        SupportsDma: false);
 
     public Crc(
         string name,
@@ -110,8 +109,7 @@ public sealed record Crc : CrcNodeBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        CrcFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        CrcFamily.Support(DriverRef, file: file, member: member);
 }

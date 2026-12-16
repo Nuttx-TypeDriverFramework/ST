@@ -49,8 +49,7 @@ public sealed record Tim : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
         ConfigSchema: TimDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: false,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_tim_priv_storage", TimHeader));
+        SupportsDma: false);
 
     public Tim(
         string name,
@@ -368,26 +367,10 @@ public sealed record Tim : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
             callerFile: callerFile,
             callerMember: callerMember);
 
-    public static DriverCapacity Max(
-        int devices,
+    public static DriverSupport Support(
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         new(
             Driver: DriverRef,
-            MaxDevices: devices,
             Source: new SourceRef(file, member));
-
-    public static DriverSupport Support(
-        uint maxDevices = 1,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        if (maxDevices == 0u)
-            throw new ArgumentOutOfRangeException(nameof(maxDevices), "Tim Support maxDevices must be greater than 0.");
-
-        return new DriverSupport(
-            Driver: DriverRef,
-            MaxDevices: maxDevices,
-            Source: new SourceRef(file, member));
-    }
 }

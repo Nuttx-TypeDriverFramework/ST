@@ -34,11 +34,6 @@ struct stm32h7_ltdc_driver_config
   uint8_t       max_layers;
 };
 
-typedef struct stm32h7_ltdc_priv_storage
-{
-  _Alignas(8) uint8_t opaque[288];
-} stm32h7_ltdc_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_ltdc_driver, struct stm32h7_ltdc_driver_config);
 
 #endif /* USE_HAL_DRIVER */

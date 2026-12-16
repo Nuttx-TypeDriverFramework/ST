@@ -115,11 +115,6 @@ typedef struct stm32h7_eth_state
   bool                                    slab_leaked;
 } stm32h7_eth_state;
 
-_Static_assert(sizeof(stm32h7_eth_state) <= sizeof(stm32h7_eth_priv_storage),
-               "stm32h7_eth_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_eth_state) <= _Alignof(stm32h7_eth_priv_storage),
-               "stm32h7_eth_priv_storage alignment insufficient");
-
 static inline os_eth_dev *eth_owner(const stm32h7_eth_state *st)
 {
   return __atomic_load_n(&st->backend.owner, __ATOMIC_ACQUIRE);
@@ -1214,7 +1209,7 @@ static uintptr_t stm32h7_eth_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_eth_driver,
                        struct stm32h7_eth_driver_config,
-                       stm32h7_eth_priv_storage,
+                       stm32h7_eth_state,
                        stm32h7_eth_probe,
                        0u,
                        1u,

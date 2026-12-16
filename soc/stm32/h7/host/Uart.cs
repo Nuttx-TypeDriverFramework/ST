@@ -41,8 +41,7 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
         ConfigSchema: UartDriverConfigSchema,
         SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
                              (1UL << (int)PartSelection.Dma2MasterId) |
-                             (1UL << (int)PartSelection.BdmaMasterId),
-        PrivStateType: new CType("stm32h7_uart_priv_storage", UartHeader));
+                             (1UL << (int)PartSelection.BdmaMasterId));
 
     public Uart(
         string name,
@@ -84,6 +83,8 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
     public override TransportMode TxTransport => TxIo.Mode;
     public override TransportMode RxTransport => RxIo.Mode;
     protected override IChip Chip => Part;
+    protected override string? RxRingMemoryDomain =>
+        Instance.UsesBdma && IsRxEnabled && RxTransport == TransportMode.Dma ? "D3_SRAM4" : null;
     protected override uint? TxDmaMasterId => TxTransport == TransportMode.Dma ? TxDma?.Controller.MasterId : null;
     protected override uint? RxDmaMasterId =>
         RxTransport == TransportMode.Dma && IsRxEnabled
@@ -385,17 +386,13 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
                 ? s.Controller == Part.BDMA
                 : (s.Controller == Part.DMA1 || s.Controller == Part.DMA2));
 
-        if (Instance.UsesBdma && IsRxEnabled && RxTransport == TransportMode.Dma)
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"UART '{Name}' ({Instance.Name}) resides in D3 domain (BDMA) and cannot use RX DMA because static .bss RX rings live in AXI_SRAM, which is unreachable from D3 BDMA (only D3_SRAM4 is accessible; use RX Poll/IRQ/Disabled or TX-only BDMA).");
-        }
-        else if (IsRxEnabled && RxTransport == TransportMode.Dma && RxDma is not null)
+        if (IsRxEnabled && RxTransport == TransportMode.Dma && RxDma is not null)
         {
             if (!ValidStream(RxDma))
             {
+                string expectedCtrl = Instance.UsesBdma ? "BDMA" : "DMA1 or DMA2";
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"UART '{Name}' ({Instance.Name}) RX DMA stream must belong to DMA1 or DMA2, got '{RxDma.Controller.Name}'.");
+                    $"UART '{Name}' ({Instance.Name}) RX DMA stream must belong to {expectedCtrl}, got '{RxDma.Controller.Name}'.");
             }
             else
             {
@@ -547,11 +544,9 @@ public sealed record Uart : UartNodeBase, IStm32H7ClockConsumer
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         TransportMode txTransport = TransportMode.Irq,
         TransportMode rxTransport = TransportMode.Irq,
-        uint? rxBytes = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "") =>
-        UartFamily.Support(DriverRef, maxDevices, txTransport, rxTransport, rxBytes, callerFile, callerMember);
+        UartFamily.Support(DriverRef, txTransport, rxTransport, callerFile, callerMember);
 }

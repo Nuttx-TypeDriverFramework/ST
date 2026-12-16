@@ -58,11 +58,6 @@ typedef struct sdmmc_validated_hw
   bool         has_wp;
 } sdmmc_validated_hw;
 
-_Static_assert(sizeof(stm32h7_sdmmc_port) <= sizeof(stm32h7_sdmmc_priv_storage),
-               "stm32h7_sdmmc_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_sdmmc_port) <= _Alignof(stm32h7_sdmmc_priv_storage),
-               "stm32h7_sdmmc_priv_storage alignment insufficient");
-
 static void sdmmc_port_clear_fields(stm32h7_sdmmc_port *port)
 {
   /* Preserve port->slot (owned by caller os_sdmmc_reset_all during iteration) */
@@ -503,7 +498,7 @@ static void stm32h7_sdmmc_cd_exti_isr(stm32h7_exti_listener *self,
 }
 #endif /* CONFIG_SCHED_LPWORK */
 
-/* Tear down controller port before config_arena is wiped on cross-DTB reboot
+/* Tear down controller port before the DTB bundle arena is freed on reset/reboot
  * (or on probe failure rollback). Never dereferences hw_cfg.
  */
 static void stm32h7_sdmmc_deinit_hw(os_sdmmc_hc_backend *hc)
@@ -974,7 +969,7 @@ static uintptr_t stm32h7_sdmmc_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_sdmmc_driver,
                        struct stm32h7_sdmmc_driver_config,
-                       stm32h7_sdmmc_priv_storage,
+                       stm32h7_sdmmc_port,
                        stm32h7_sdmmc_probe,
                        0u,
                        1u,

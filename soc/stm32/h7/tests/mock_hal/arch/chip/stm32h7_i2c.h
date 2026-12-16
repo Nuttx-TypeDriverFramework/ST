@@ -90,15 +90,7 @@ HAL_StatusTypeDef HAL_I2CEx_ConfigDigitalFilter(I2C_HandleTypeDef *hi2c,
 
 #endif /* __H7_MOCK_I2C_TYPEDEFS */
 
-/* Expand priv_storage for 64-bit host tests while keeping real driver config. */
-#define stm32h7_i2c_priv_storage stm32h7_i2c_priv_storage_arm32
 #include <stm32h7_i2c.h>
-#undef stm32h7_i2c_priv_storage
-
-typedef struct stm32h7_i2c_priv_storage
-{
-  _Alignas(8) uint8_t opaque[384];
-} stm32h7_i2c_priv_storage;
 
 #ifdef __cplusplus
 }

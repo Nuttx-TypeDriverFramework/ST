@@ -38,13 +38,6 @@ typedef struct stm32h7_ospi_flash_state
   OSPI_HandleTypeDef hospi;
 } stm32h7_ospi_flash_state;
 
-_Static_assert(sizeof(stm32h7_ospi_flash_state) <=
-               sizeof(stm32h7_ospi_flash_priv_storage),
-               "stm32h7_ospi_flash_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_ospi_flash_state) <=
-               _Alignof(stm32h7_ospi_flash_priv_storage),
-               "stm32h7_ospi_flash_priv_storage alignment insufficient");
-
 static inline stm32h7_ospi_flash_state *ospi_from_nor(stm32h7_xspi_nor *nor)
 {
   return OS_CONTAINER_OF(nor, stm32h7_ospi_flash_state, nor);
@@ -626,7 +619,7 @@ static uintptr_t stm32h7_ospi_flash_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_ospi_flash_driver,
                        struct stm32h7_ospi_flash_driver_config,
-                       stm32h7_ospi_flash_priv_storage,
+                       stm32h7_ospi_flash_state,
                        stm32h7_ospi_flash_probe,
                        OS_DRIVER_FLAG_NO_OVERLAY,
                        1u,

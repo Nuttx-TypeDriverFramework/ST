@@ -344,7 +344,7 @@ int test_s3_bug5_uart_rx_write_index_vs_stop_race(void)
 
 static int uart_rejects_bogus_instance(void)
 {
-  static stm32h7_uart_priv_storage priv;
+  static stm32h7_uart_port priv;
   static USART_TypeDef bogus;
   static os_uart_family_config_t fam;
   struct stm32h7_uart_driver_config hw_cfg;

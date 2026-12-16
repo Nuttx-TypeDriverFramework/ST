@@ -132,7 +132,7 @@ static bool rtc_test_is_rtcclksource(uint32_t src)
 
 int test_s4_bug7_rtc_probe_balanced_clock_gating(void)
 {
-  static stm32h7_rtc_priv_storage priv_buf;
+  static stm32h7_rtc_state priv_buf;
   static os_rtc_family_config_t fam_cfg;
   static struct stm32h7_rtc_driver_config hw_cfg;
   static struct stm32h7_irq_config irq_cfg;

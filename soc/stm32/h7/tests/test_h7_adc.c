@@ -270,8 +270,8 @@ int test_s4_bug4_adc_irq_unregister_ecanceled_contended(void)
 
 int test_s4_bug5_adc_ch_close_ecanceled_contended(void)
 {
-  static _Alignas(32) stm32h7_adc_priv_storage ctrl_priv;
-  static stm32h7_adc_ch_priv_storage ch_priv;
+  static _Alignas(32) stm32h7_adc_ctrl ctrl_priv;
+  static stm32h7_adc_ch_hw ch_priv;
   static struct stm32h7_adc_driver_config ctrl_cfg;
   static struct stm32h7_adc_ch_driver_config ch_cfg;
   static stm32h7_adc_hw_channel hw_ch;

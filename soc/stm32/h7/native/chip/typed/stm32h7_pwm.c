@@ -40,11 +40,6 @@ typedef struct stm32h7_pwm_hw
   stm32h7_pwm_state             state;
 } stm32h7_pwm_hw;
 
-_Static_assert(sizeof(stm32h7_pwm_hw) <= sizeof(stm32h7_pwm_priv_storage),
-               "stm32h7_pwm_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_pwm_hw) <= _Alignof(stm32h7_pwm_priv_storage),
-               "stm32h7_pwm_priv_storage alignment insufficient");
-
 static inline bool pwm_is_active_low(const stm32h7_pwm_hw *hw)
 {
   return hw->cfg->polarity == OS_PWM_POLARITY_ACTIVE_LOW;
@@ -404,5 +399,5 @@ err_release:
 
 OS_DRIVER_WITH_PRIV(stm32h7_pwm_driver,
                     struct stm32h7_pwm_driver_config,
-                    stm32h7_pwm_priv_storage,
+                    stm32h7_pwm_hw,
                     stm32h7_pwm_driver_probe);

@@ -53,8 +53,7 @@ public sealed record Jpeg : JpegNodeBase
         SupportsPoll: false,
         SupportsIrq: true,
         SupportsDma: true,
-        SupportedMasterMask: 1UL << (int)PartSelection.MdmaMasterId,
-        PrivStateType: new CType("stm32h7_jpeg_priv_storage", JpegHeader));
+        SupportedMasterMask: 1UL << (int)PartSelection.MdmaMasterId);
 
     private StorageRequest? mcuBuf0Storage;
     private StorageRequest? mcuBuf1Storage;
@@ -265,9 +264,7 @@ public sealed record Jpeg : JpegNodeBase
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
-        uint? storageBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        JpegFamily.Support(DriverRef, maxDevices, storageBytes, file: file, member: member);
+        JpegFamily.Support(DriverRef, file: file, member: member);
 }

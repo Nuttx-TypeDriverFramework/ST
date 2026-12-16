@@ -61,11 +61,6 @@ typedef struct stm32h7_rng_state
   bool                  needs_recovery;
 } stm32h7_rng_state;
 
-_Static_assert(sizeof(stm32h7_rng_state) <= sizeof(stm32h7_rng_priv_storage),
-               "stm32h7_rng_priv_storage too small for stm32h7_rng_state");
-_Static_assert(_Alignof(stm32h7_rng_state) <= _Alignof(stm32h7_rng_priv_storage),
-               "stm32h7_rng_priv_storage alignment insufficient");
-
 static inline os_result rng_res(uint16_t code)
 {
   return (os_result){ code, OS_DOMAIN_RNG, 0u, 0u };
@@ -342,7 +337,7 @@ static void stm32h7_rng_session_close(os_rng_backend *backend)
       st->clock_enabled = false;
     }
 
-  /* H8: wipe cached entropy from .bss */
+  /* H8: wipe cached entropy from drv_priv / HAL handle state */
   stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
   stm32h7_rng_zeroize_u32(&st->prev_word);
   st->has_prev_word  = false;
@@ -439,7 +434,7 @@ static os_result stm32h7_rng_generate(os_rng_backend *backend,
                                                : (len - off);
       memcpy(buf + off, &clean_word, take);
 
-      /* H8: immediately zeroize local entropy words and HAL .bss cache */
+      /* H8: immediately zeroize local entropy words and HAL handle state */
       stm32h7_rng_zeroize_u32(&word);
       stm32h7_rng_zeroize_u32(&clean_word);
       stm32h7_rng_zeroize_u32(&st->hrng.RandomNumber);
@@ -573,7 +568,7 @@ static uintptr_t stm32h7_rng_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_rng_driver,
                        struct stm32h7_rng_driver_config,
-                       stm32h7_rng_priv_storage,
+                       stm32h7_rng_state,
                        stm32h7_rng_probe,
                        0u,
                        0u,

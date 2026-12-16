@@ -591,83 +591,6 @@ internal static class Stm32H7AdcHelpers
                 $"{nodeLabel} external Vref ({vref.Microvolts} uV) must be within {part.LineProfile.LineName} operating range {MinVrefUv}..{MaxVrefUv} uV.");
         }
     }
-
-    internal static void ValidateDeviceName(
-        ValidationContext ctx,
-        SourceRef source,
-        string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            ctx.Error(source, "OSCFG_CONFIG_MISSING", "Device node name must not be empty.");
-            return;
-        }
-
-        if (!char.IsLetter(name[0]) && name[0] != '_')
-        {
-            ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                $"Device node name '{name}' must start with a letter or underscore.");
-            return;
-        }
-
-        for (int i = 1; i < name.Length; i++)
-        {
-            char c = name[i];
-            if (!char.IsLetterOrDigit(c) && c != '_' && c != '-')
-            {
-                ctx.Error(source, "OSCFG_CONFIG_MISSING",
-                    $"Device node name '{name}' contains unsupported character '{c}'.");
-                return;
-            }
-        }
-    }
-
-    internal static void ValidateStreamDmaReachability(
-        ValidationContext ctx,
-        SourceRef source,
-        string nodeLabel,
-        DriverRef driver,
-        PartSelection part,
-        uint masterId,
-        string? memoryDomain,
-        uint ringBytes)
-    {
-        if (masterId >= 64u)
-        {
-            ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                $"{nodeLabel} DMA master ID {masterId} exceeds 64-bit master mask range.");
-            return;
-        }
-
-        ulong masterBit = 1UL << (int)masterId;
-        if (driver.SupportedMasterMask != 0UL && (driver.SupportedMasterMask & masterBit) == 0UL)
-        {
-            ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                $"{nodeLabel} DMA master ID {masterId} is not supported by driver '{driver.Symbol}'.");
-            return;
-        }
-
-        bool hasReachableTarget = false;
-        foreach (var w in part.MemoryWindows)
-        {
-            if (w.Size == 0UL || (w.MasterMask & masterBit) == 0UL || (w.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
-                continue;
-            if (!string.IsNullOrWhiteSpace(memoryDomain) &&
-                !string.Equals(w.Name, memoryDomain, StringComparison.OrdinalIgnoreCase))
-                continue;
-            hasReachableTarget = true;
-            break;
-        }
-
-        if (!hasReachableTarget)
-        {
-            string domainDesc = string.IsNullOrWhiteSpace(memoryDomain)
-                ? "any RW SRAM window"
-                : $"memory domain '{memoryDomain}'";
-            ctx.Error(source, "OSCFG_DMA_DOMAIN",
-                $"{nodeLabel} ring buffer ({ringBytes} B) has no DMA-reachable {domainDesc} for master ID {masterId}.");
-        }
-    }
 }
 
 public sealed record Adc : DeviceNode, IHasChildDevices, IBindableDeviceNode, IStm32H7ClockConsumer, IDmaTransportNode
@@ -697,8 +620,7 @@ public sealed record Adc : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
         SupportsDma: true,
         SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
                              (1UL << (int)PartSelection.Dma2MasterId) |
-                             (1UL << (int)PartSelection.BdmaMasterId),
-        PrivStateType: new CType("stm32h7_adc_priv_storage", Stm32H7AdcHelpers.AdcHeader));
+                             (1UL << (int)PartSelection.BdmaMasterId));
 
     public Adc(
         string name,
@@ -797,7 +719,7 @@ public sealed record Adc : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
         ArgumentNullException.ThrowIfNull(ctx);
         var clockPlan = Stm32H7BindHelpers.RequireClock(BoundClock, Name);
 
-        Stm32H7AdcHelpers.ValidateDeviceName(ctx, Source, Name);
+        FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
         if (!ReferenceEquals(Instance.Part, Part))
         {
@@ -868,32 +790,15 @@ public sealed record Adc : DeviceNode, IHasChildDevices, IBindableDeviceNode, IS
         Stm32H7AdcHelpers.ValidateCommonAdcClock($"ADC '{Name}'", Instance, clockPlan, Source, ctx, out _);
     }
 
-    public static DriverCapacity Max(
-        int devices,
+    public static DriverSupport Support(
+        TransportMode transport = TransportMode.Poll,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         new(
             Driver: DriverRef,
-            MaxDevices: devices,
-            Source: new SourceRef(file, member));
-
-    public static DriverSupport Support(
-        uint maxDevices = 1,
-        TransportMode transport = TransportMode.Poll,
-        [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        if (maxDevices == 0u)
-            throw new ArgumentOutOfRangeException(nameof(maxDevices), "Adc Support maxDevices must be greater than 0.");
-
-        return new DriverSupport(
-            Driver: DriverRef,
-            MaxDevices: maxDevices,
-            Budgets: null,
             ExtraConfigSymbols: transport == TransportMode.Dma ? ["OS_DMA"] : null,
             Source: new SourceRef(file, member),
             RequestedTransports: [transport]);
-    }
 }
 
 public sealed record AdcChannel : AdcChannelNodeBase
@@ -915,8 +820,7 @@ public sealed record AdcChannel : AdcChannelNodeBase
         ConfigSchema: AdcChDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: true,
-        SupportsDma: true,
-        PrivStateType: new CType("stm32h7_adc_ch_priv_storage", Stm32H7AdcHelpers.AdcHeader));
+        SupportsDma: true);
 
     public AdcChannel(
         string name,
@@ -1128,10 +1032,9 @@ public sealed record AdcChannel : AdcChannelNodeBase
         new(name, channels, callerFile, callerMember);
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        AdcFamily.Support(DriverRef, maxDevices, file, member);
+        AdcFamily.Support(DriverRef, file, member);
 }
 
 public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H7ClockConsumer, IDmaRegionConsumer
@@ -1165,8 +1068,7 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
         SupportsDma: true,
         SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
                              (1UL << (int)PartSelection.Dma2MasterId) |
-                             (1UL << (int)PartSelection.BdmaMasterId),
-        PrivStateType: new CType("stm32h7_adc_stream_priv_storage", Stm32H7AdcHelpers.AdcHeader));
+                             (1UL << (int)PartSelection.BdmaMasterId));
 
     public AdcStream(
         string name,
@@ -1353,23 +1255,11 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
                     ctx.Error(Source, "OSCFG_DMA_DOMAIN",
                         $"ADC stream '{Name}' ({Instance.Name}) resides in D3 domain and requires a BDMA channel, got '{Dma.Controller.Name}'.");
                 }
-                else
-                {
-                    uint masterId = Dma.Controller.MasterId;
-                    Stm32H7AdcHelpers.ValidateStreamDmaReachability(
-                        ctx, Source, $"ADC stream '{Name}'", Driver, Part, masterId, RingMemoryDomain, EffectiveRingBytes);
-                }
             }
             else if (Dma.IsBdma || Dma.Controller.Name is not ("DMA1" or "DMA2"))
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
                     $"ADC stream '{Name}' ({Instance.Name}) resides in D2 domain and requires a DMA1 or DMA2 stream, got '{Dma.Controller.Name}'.");
-            }
-            else
-            {
-                uint masterId = Dma.Controller.MasterId;
-                Stm32H7AdcHelpers.ValidateStreamDmaReachability(
-                    ctx, Source, $"ADC stream '{Name}'", Driver, Part, masterId, RingMemoryDomain, EffectiveRingBytes);
             }
         }
 
@@ -1494,12 +1384,10 @@ public sealed record AdcStream : AdcStreamNodeBase, IBindableDeviceNode, IStm32H
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
-        uint? ringBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
-        var sup = AdcStreamFamily.Support(DriverRef, maxDevices, ringBytes, file, member);
+        var sup = AdcStreamFamily.Support(DriverRef, file, member);
         return sup with
         {
             ExtraConfigSymbols = [.. (sup.ExtraConfigSymbols ?? []), "STM32H7_TIM"]

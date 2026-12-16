@@ -26,8 +26,7 @@ public sealed record Gpio : GpioNodeBase
         ConfigSchema: GpioDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: true,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_gpio_priv_storage", GpioDriverHeader));
+        SupportsDma: false);
 
     public Gpio(
         string name,
@@ -237,8 +236,7 @@ public sealed record Gpio : GpioNodeBase
         };
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        GpioFamily.Support(DriverRef, maxDevices, file, member);
+        GpioFamily.Support(DriverRef, file, member);
 }

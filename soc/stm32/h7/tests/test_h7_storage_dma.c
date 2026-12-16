@@ -1104,8 +1104,8 @@ static HAL_StatusTypeDef HAL_OSPI_MemoryMapped(OSPI_HandleTypeDef *h,
 
 static void test_xspi_qspi_and_ospi_regressions(void)
 {
-  static stm32h7_qspi_flash_priv_storage q_priv;
-  static stm32h7_ospi_flash_priv_storage o_priv;
+  static stm32h7_qspi_flash_state q_priv;
+  static stm32h7_ospi_flash_state o_priv;
   struct stm32h7_rcc_config rcc_cfg;
   struct stm32h7_irq_config irq_cfg;
   os_resource res_list[2];
@@ -2257,7 +2257,7 @@ static void w2_sd_busy_helper_thread(void *arg)
 
 static void test_sdmmc_regressions(void)
 {
-  static _Alignas(64) stm32h7_sdmmc_priv_storage sd_priv;
+  static stm32h7_sdmmc_port sd_priv;
   static uint8_t s_rx_buf[512];
   static uint8_t s_tx_buf[512];
   static const stm32h7_pin_spec k_sd_cd_pin =

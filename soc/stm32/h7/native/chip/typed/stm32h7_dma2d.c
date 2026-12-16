@@ -88,11 +88,6 @@ typedef struct stm32h7_dma2d_state
   bool                                      faulted;
 } stm32h7_dma2d_state;
 
-_Static_assert(sizeof(stm32h7_dma2d_state) <= sizeof(stm32h7_dma2d_priv_storage),
-               "stm32h7_dma2d_priv_storage too small for stm32h7_dma2d_state");
-_Static_assert(_Alignof(stm32h7_dma2d_state) <= _Alignof(stm32h7_dma2d_priv_storage),
-               "stm32h7_dma2d_priv_storage alignment insufficient");
-
 typedef struct dma2d_fmt_entry
 {
   os_pixel_format fmt;
@@ -946,7 +941,7 @@ static uintptr_t stm32h7_dma2d_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_dma2d_driver,
                        struct stm32h7_dma2d_driver_config,
-                       stm32h7_dma2d_priv_storage,
+                       stm32h7_dma2d_state,
                        stm32h7_dma2d_probe,
                        0u,
                        1u,

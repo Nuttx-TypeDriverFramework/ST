@@ -15,7 +15,6 @@
 #define MOCK_IFLASH_BANK_BYTES    UINT32_C(8192)
 
 static _Alignas(4096) uint8_t g_mock_iflash_mem[2u * MOCK_IFLASH_BANK_BYTES];
-static _Alignas(32) stm32h7_internal_flash_priv_storage g_mock_iflash_priv;
 
 const uint8_t __os_flash_base[1]           = { 0u };
 const uint8_t __os_flash_end[1]            = { 0u };
@@ -171,6 +170,8 @@ static void test_iflash_tick_advance_cycles(uint32_t start_cyccnt,
 #undef stm32h7_variant_core_clock_hz
 #undef stm32h7_iflash_validate_region
 #undef stm32h7_iflash_addr_is_same_bank_as_fw
+
+static stm32h7_internal_flash_state g_mock_iflash_priv;
 
 static HAL_StatusTypeDef mock_iflash_erase(FLASH_EraseInitTypeDef *init,
                                            uint32_t *sec_err)

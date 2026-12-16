@@ -552,7 +552,7 @@ static void test_w5_jpeg_regressions(void)
   static _Alignas(32) uint8_t bs0[1024];
   static _Alignas(32) uint8_t bs1[1024];
   static _Alignas(32) uint8_t big_pool[8192];
-  static stm32h7_jpeg_priv_storage priv_buf;
+  static stm32h7_jpeg_state priv_buf;
   static os_jpeg_family_config_t fam_cfg;
   static struct stm32h7_jpeg_driver_config hw_cfg;
   static struct stm32h7_irq_config irq_cfg;
@@ -1054,7 +1054,7 @@ static void w5_dma2d_check_clk_off(const void *dev)
 
 static void test_w5_dma2d_regressions(void)
 {
-  static stm32h7_dma2d_priv_storage priv_buf;
+  static stm32h7_dma2d_state priv_buf;
   static os_gfx2d_family_config_t fam_cfg;
   static struct stm32h7_dma2d_driver_config hw_cfg;
   static struct stm32h7_irq_config irq_cfg;
@@ -1216,7 +1216,7 @@ static os_result w5_crc_register(const os_device_desc *d, os_crc_backend *b)
 
 static void test_w5_crc_regressions(void)
 {
-  static stm32h7_crc_priv_storage priv_buf;
+  static stm32h7_crc_state priv_buf;
   static os_crc_family_config_t fam_cfg;
   static struct stm32h7_crc_driver_config hw_cfg;
   static os_device_desc dev;
@@ -1340,8 +1340,8 @@ static uint32_t w5_ll_wwdg_ewkup(const WWDG_TypeDef *inst)
 
 static void test_w5_wdt_regressions(void)
 {
-  static stm32h7_iwdg_priv_storage ipriv;
-  static stm32h7_wwdg_priv_storage wpriv;
+  static stm32h7_iwdg_state ipriv;
+  static stm32h7_wwdg_state wpriv;
   static os_wdt_family_config_t fam_cfg;
   static struct stm32h7_iwdg_driver_config icfg;
   static struct stm32h7_wwdg_driver_config wcfg;

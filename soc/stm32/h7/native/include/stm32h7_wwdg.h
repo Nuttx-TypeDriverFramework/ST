@@ -93,11 +93,6 @@ struct stm32h7_wwdg_driver_config
   bool          freeze_on_debug; /* Freeze counter on core debug halt */
 };
 
-typedef struct stm32h7_wwdg_priv_storage
-{
-  _Alignas(8) uint8_t opaque[112]; /* Guarded by _Static_assert in stm32h7_wwdg.c */
-} stm32h7_wwdg_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_wwdg_driver, struct stm32h7_wwdg_driver_config);
 
 #endif /* USE_HAL_DRIVER */

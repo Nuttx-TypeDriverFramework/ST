@@ -821,14 +821,6 @@ _Static_assert(sizeof(((stm32h7_adc_ctrl *)0)->dma_scratch) ==
                STM32H7_DCACHE_LINE_BYTES,
                "ADC DMA scratch must equal one DCache line");
 #endif
-_Static_assert(sizeof(stm32h7_adc_ctrl) <= sizeof(stm32h7_adc_priv_storage),
-               "stm32h7_adc_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_adc_ctrl) <= _Alignof(stm32h7_adc_priv_storage),
-               "stm32h7_adc_priv_storage alignment insufficient");
-_Static_assert(sizeof(stm32h7_adc_ch_hw) <= sizeof(stm32h7_adc_ch_priv_storage),
-               "stm32h7_adc_ch_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_adc_ch_hw) <= _Alignof(stm32h7_adc_ch_priv_storage),
-               "stm32h7_adc_ch_priv_storage alignment insufficient");
 
 #ifdef CONFIG_STM32H7_ADC_CH
 static stm32h7_adc_ctrl *adc_ctrl_find_by_device(const os_device_desc *dev)
@@ -1316,7 +1308,7 @@ static uintptr_t stm32h7_adc_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_adc_driver,
                        struct stm32h7_adc_driver_config,
-                       stm32h7_adc_priv_storage,
+                       stm32h7_adc_ctrl,
                        stm32h7_adc_driver_probe,
                        0u,
                        0u,
@@ -2107,7 +2099,7 @@ static os_result stm32h7_adc_ch_driver_probe(
 
 OS_DRIVER_WITH_PRIV(stm32h7_adc_ch_driver,
                     struct stm32h7_adc_ch_driver_config,
-                    stm32h7_adc_ch_priv_storage,
+                    stm32h7_adc_ch_hw,
                     stm32h7_adc_ch_driver_probe);
 
 #endif /* CONFIG_STM32H7_ADC_CH */

@@ -15,11 +15,6 @@ struct stm32h7_gpio_driver_config
   bool    irq_enabled;
 };
 
-typedef struct stm32h7_gpio_priv_storage
-{
-  _Alignas(8) uint8_t opaque[24];
-} stm32h7_gpio_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_gpio_driver, struct stm32h7_gpio_driver_config);
 
 #ifdef __cplusplus

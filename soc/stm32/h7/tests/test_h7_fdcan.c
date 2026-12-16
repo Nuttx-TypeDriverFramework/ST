@@ -245,7 +245,7 @@ static int fdcan_set_filters_and_mode_regressions(void)
   static os_can_family_config_t fam_cfg;
   static os_can_frame rx_ring[4];
   static uint32_t std_shadow[2];
-  static stm32h7_fdcan_priv_storage priv;
+  static stm32h7_fdcan_port priv;
   os_device_desc dev;
   os_can_filter filt;
   os_result rc;

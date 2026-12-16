@@ -77,11 +77,6 @@ typedef struct stm32h7_dac_hw
   bool                                    trigger_dirty_dual;
 } stm32h7_dac_hw;
 
-_Static_assert(sizeof(stm32h7_dac_hw) <= sizeof(stm32h7_dac_priv_storage),
-               "stm32h7_dac_priv_storage too small for stm32h7_dac_hw");
-_Static_assert(_Alignof(stm32h7_dac_hw) <= _Alignof(stm32h7_dac_priv_storage),
-               "stm32h7_dac_priv_storage alignment insufficient");
-
 static inline os_result dac_res(uint16_t code)
 {
   return (os_result){ code, OS_DOMAIN_DAC, 0u, 0u };
@@ -1461,7 +1456,7 @@ static uintptr_t stm32h7_dac_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_dac_driver,
                        struct stm32h7_dac_driver_config,
-                       stm32h7_dac_priv_storage,
+                       stm32h7_dac_hw,
                        stm32h7_dac_probe,
                        0u,
                        1u,

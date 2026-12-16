@@ -83,15 +83,7 @@ typedef struct
 
 #endif /* __H7_MOCK_USB_TYPEDEFS */
 
-/* Expand priv_storage for 64-bit host tests while keeping real driver config. */
-#define stm32h7_usb_device_priv_storage stm32h7_usb_device_priv_storage_arm32
 #include <stm32h7_usb_device.h>
-#undef stm32h7_usb_device_priv_storage
-
-typedef struct stm32h7_usb_device_priv_storage
-{
-  _Alignas(32) uint8_t opaque[1408];
-} stm32h7_usb_device_priv_storage;
 
 #ifdef __cplusplus
 }

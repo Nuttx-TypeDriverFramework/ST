@@ -17,11 +17,6 @@ struct stm32h7_rng_driver_config
   RNG_TypeDef *instance; /* RNG_BASE (0x48021800, CIntKind.UIntPtr) */
 };
 
-typedef struct stm32h7_rng_priv_storage
-{
-  _Alignas(8) uint8_t opaque[96]; /* ~68 B (guarded by _Static_assert in stm32h7_rng.c) */
-} stm32h7_rng_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_rng_driver, struct stm32h7_rng_driver_config);
 
 #endif /* USE_HAL_DRIVER */

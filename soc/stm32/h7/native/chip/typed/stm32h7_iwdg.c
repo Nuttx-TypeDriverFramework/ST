@@ -38,12 +38,6 @@ typedef struct stm32h7_iwdg_state
   IWDG_HandleTypeDef hiwdg;
 } stm32h7_iwdg_state;
 
-_Static_assert(sizeof(stm32h7_iwdg_state) <= sizeof(stm32h7_iwdg_priv_storage),
-               "stm32h7_iwdg_priv_storage too small for stm32h7_iwdg_state");
-_Static_assert(_Alignof(stm32h7_iwdg_state) <=
-               _Alignof(stm32h7_iwdg_priv_storage),
-               "stm32h7_iwdg_priv_storage alignment insufficient");
-
 static const uint32_t g_iwdg_prescaler_hal[STM32H7_IWDG_PRESCALER_COUNT] =
 {
   IWDG_PRESCALER_4,
@@ -190,7 +184,7 @@ static uintptr_t stm32h7_iwdg_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_iwdg_driver,
                        struct stm32h7_iwdg_driver_config,
-                       stm32h7_iwdg_priv_storage,
+                       stm32h7_iwdg_state,
                        stm32h7_iwdg_probe,
                        0u,
                        0u,

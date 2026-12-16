@@ -66,8 +66,7 @@ public sealed record Rtc : RtcNodeBase, IStm32H7ClockConsumer
         ConfigSchema: RtcDriverConfigSchema,
         SupportsPoll: false,
         SupportsIrq: true,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_rtc_priv_storage", RtcHeader));
+        SupportsDma: false);
 
     public Rtc(
         string name,
@@ -427,8 +426,7 @@ public sealed record Rtc : RtcNodeBase, IStm32H7ClockConsumer
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        RtcFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        RtcFamily.Support(DriverRef, file: file, member: member);
 }

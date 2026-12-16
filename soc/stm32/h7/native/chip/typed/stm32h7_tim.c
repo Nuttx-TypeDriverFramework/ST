@@ -50,11 +50,6 @@ struct stm32h7_tim_host
   bool                  in_use;
 };
 
-_Static_assert(sizeof(stm32h7_tim_host) <= sizeof(stm32h7_tim_priv_storage),
-               "stm32h7_tim_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_tim_host) <= _Alignof(stm32h7_tim_priv_storage),
-               "stm32h7_tim_priv_storage alignment insufficient");
-
 static void tim_write_ccr_locked(TIM_TypeDef *inst, uint8_t channel, uint32_t ccr)
 {
   switch (channel)
@@ -875,7 +870,7 @@ static uintptr_t stm32h7_tim_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_tim_driver,
                        struct stm32h7_tim_driver_config,
-                       stm32h7_tim_priv_storage,
+                       stm32h7_tim_host,
                        stm32h7_tim_driver_probe,
                        0u,
                        0u,

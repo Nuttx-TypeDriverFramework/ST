@@ -36,8 +36,7 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
         ConfigSchema: I2cDriverConfigSchema,
         SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
                              (1UL << (int)PartSelection.Dma2MasterId) |
-                             (1UL << (int)PartSelection.BdmaMasterId),
-        PrivStateType: new CType("stm32h7_i2c_priv_storage", I2cHeader));
+                             (1UL << (int)PartSelection.BdmaMasterId));
 
     public I2c(
         string name,
@@ -460,9 +459,8 @@ public sealed record I2c : I2cBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        I2cFamily.Support(DriverRef, maxDevices, transport, file, member);
+        I2cFamily.Support(DriverRef, transport, file, member);
 }

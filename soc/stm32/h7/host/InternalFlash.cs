@@ -51,8 +51,7 @@ public sealed record InternalFlash : DeviceNode, IBindableDeviceNode
         ConfigSchema: InternalFlashDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: false,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_internal_flash_priv_storage", InternalFlashHeader));
+        SupportsDma: false);
 
     // Self-tagged atomic reference (DSL v3 T3) — zero copy ctor, immune to 'with' cloning.
     private sealed record CompiledPartition(InternalFlash Owner, uint BaseAddress, uint SizeBytes);
@@ -488,8 +487,7 @@ public sealed record InternalFlash : DeviceNode, IBindableDeviceNode
         new(name, instance, callerFile, callerMember) { Region = FlashRegion.DtbPartition };
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        MtdFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        MtdFamily.Support(DriverRef, file: file, member: member);
 }

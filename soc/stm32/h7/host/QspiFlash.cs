@@ -98,8 +98,7 @@ public sealed record QspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         ConfigSchema: QspiFlashDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: true,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_qspi_flash_priv_storage", QspiFlashHeader));
+        SupportsDma: false);
 
     public QspiFlash(
         string name,
@@ -762,8 +761,7 @@ public sealed record QspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     };
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        MtdFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        MtdFamily.Support(DriverRef, file: file, member: member);
 }

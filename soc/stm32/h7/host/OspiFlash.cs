@@ -59,8 +59,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
         ConfigSchema: OspiFlashDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: true,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_ospi_flash_priv_storage", OspiFlashHeader));
+        SupportsDma: false);
 
     public OspiFlash(
         string name,
@@ -599,8 +598,7 @@ public sealed record OspiFlash : DeviceNode, IBindableDeviceNode, IMemoryWindowC
     };
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        MtdFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        MtdFamily.Support(DriverRef, file: file, member: member);
 }

@@ -403,7 +403,7 @@ int test_s3_bug6_spi_16b_fifo_txpie_throttle(void)
 
 static int spi_rejects_bogus_instance(void)
 {
-  static stm32h7_spi_priv_storage priv;
+  static stm32h7_spi_port priv;
   static SPI_TypeDef bogus;
   static os_spi_family_config_t fam;
   struct stm32h7_spi_driver_config cfg;

@@ -257,11 +257,6 @@ typedef struct stm32h7_jpeg_state
   bool                                     faulted;
 } stm32h7_jpeg_state;
 
-_Static_assert(sizeof(stm32h7_jpeg_state) <= sizeof(stm32h7_jpeg_priv_storage),
-               "stm32h7_jpeg_priv_storage too small for stm32h7_jpeg_state");
-_Static_assert(_Alignof(stm32h7_jpeg_state) <= _Alignof(stm32h7_jpeg_priv_storage),
-               "stm32h7_jpeg_priv_storage alignment insufficient");
-
 typedef struct jpeg_job_ctx jpeg_job_ctx;
 
 typedef struct jpeg_job_ops
@@ -2036,7 +2031,7 @@ static uintptr_t stm32h7_jpeg_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_jpeg_driver,
                        struct stm32h7_jpeg_driver_config,
-                       stm32h7_jpeg_priv_storage,
+                       stm32h7_jpeg_state,
                        stm32h7_jpeg_probe,
                        0u,
                        1u,

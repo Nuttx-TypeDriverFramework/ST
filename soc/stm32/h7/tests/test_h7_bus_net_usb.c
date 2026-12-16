@@ -341,7 +341,7 @@ static void w3_i2c_abort_during_dma_stop(void)
 
 static int test_w3_i2c_gate6_and_h743_i2c5(void)
 {
-  stm32h7_i2c_priv_storage priv;
+  static stm32h7_i2c_port priv;
   stm32h7_pin_spec pins[2] =
   {
     STM32H7_PIN_SPEC(1u, 6u, STM32H7_PIN_MODE_AF_OD, 1u, 2u, 4u, true, false),
@@ -457,8 +457,8 @@ static int test_w3_i2c_gate6_and_h743_i2c5(void)
 
 static int test_w3_i2c_nack_stopf_race(void)
 {
-  stm32h7_i2c_priv_storage priv;
-  stm32h7_i2c_port *port = (stm32h7_i2c_port *)(void *)&priv;
+  static stm32h7_i2c_port priv;
+  stm32h7_i2c_port *port = &priv;
   struct stm32h7_i2c_driver_config hw;
   os_i2c_step_desc step;
   uint8_t tx_data[2] = { 0xAAu, 0x55u };
@@ -536,8 +536,8 @@ static int test_w3_i2c_nack_stopf_race(void)
 
 static int test_w3_i2c_ev_isr_rechecks_active(void)
 {
-  stm32h7_i2c_priv_storage priv;
-  stm32h7_i2c_port *port = (stm32h7_i2c_port *)(void *)&priv;
+  static stm32h7_i2c_port priv;
+  stm32h7_i2c_port *port = &priv;
   struct stm32h7_i2c_driver_config hw;
 
   w3_i2c_mock_reset();
@@ -576,8 +576,8 @@ static int test_w3_i2c_ev_isr_rechecks_active(void)
 
 static int test_w3_i2c_recover_bus_preserves_gpio_err(void)
 {
-  stm32h7_i2c_priv_storage priv;
-  stm32h7_i2c_port *port = (stm32h7_i2c_port *)(void *)&priv;
+  static stm32h7_i2c_port priv;
+  stm32h7_i2c_port *port = &priv;
   struct stm32h7_i2c_driver_config hw;
   os_device_desc dev;
   os_result rc;
@@ -642,8 +642,8 @@ static int test_w3_i2c_recover_bus_preserves_gpio_err(void)
 
 static int test_w3_i2c_v3_stopping_and_shutdown(void)
 {
-  stm32h7_i2c_priv_storage priv;
-  stm32h7_i2c_port *port = (stm32h7_i2c_port *)(void *)&priv;
+  static stm32h7_i2c_port priv;
+  stm32h7_i2c_port *port = &priv;
   struct stm32h7_i2c_driver_config hw;
   os_device_desc dev;
   uint8_t dummy_prov = 1u;
@@ -997,7 +997,7 @@ static bool w3_is_all_zero(const uint8_t *buf, size_t len)
 
 static int test_w3_eth_probe_gate6(void)
 {
-  stm32h7_eth_priv_storage priv;
+  static stm32h7_eth_state priv;
   struct stm32h7_irq_config ok_irq  = { ETH_IRQn, 10u };
   struct stm32h7_irq_config bad_irq = { (IRQn_Type)12, 10u };
   os_resource res_ok[1] =
@@ -1067,7 +1067,7 @@ static int test_w3_eth_probe_gate6(void)
   memset(&priv, 0xA5, sizeof(priv));
   rc = stm32h7_eth_probe(&dev, &cfg);
   TEST_CHECK(rc.code == OS_TIMEOUT);
-  TEST_CHECK(w3_is_all_zero(priv.opaque, sizeof(stm32h7_eth_state)));
+  TEST_CHECK(w3_is_all_zero((const uint8_t *)&priv, sizeof(priv)));
 
   /* Registration failure after IRQ enable rolls back disable + detach cleanly */
   w3_eth_mock_reset();
@@ -1079,7 +1079,7 @@ static int test_w3_eth_probe_gate6(void)
   TEST_CHECK(g_h7_mock.irq_enable_calls == 1u);
   TEST_CHECK(g_h7_mock.irq_disable_calls == 1u);
   TEST_CHECK(g_h7_mock.irq_detach_calls == 1u);
-  TEST_CHECK(w3_is_all_zero(priv.opaque, sizeof(stm32h7_eth_state)));
+  TEST_CHECK(w3_is_all_zero((const uint8_t *)&priv, sizeof(priv)));
 
   /* Valid probe succeeds cleanly and silences pre-existing DMACIER/DMACSR */
   w3_eth_mock_reset();
@@ -1098,7 +1098,7 @@ static int test_w3_eth_probe_gate6(void)
 
   /* H2-B: Non-running ETH ISR silences latched DMACIER/DMACSR without notifying */
   {
-    stm32h7_eth_state *st = (stm32h7_eth_state *)(void *)&priv;
+    stm32h7_eth_state *st = &priv;
     g_w3_eth_regs.DMACIER = ETH_DMACIER_NIE | ETH_DMACIER_RIE | ETH_DMACIER_FBEE;
     g_w3_eth_regs.DMACSR  = ETH_DMACSR_NIS | ETH_DMACSR_RI | ETH_DMACSR_FBE;
     stm32h7_eth_isr(&st->irq_listener);
@@ -1115,8 +1115,8 @@ static int test_w3_eth_probe_gate6(void)
 
 static int test_w3_eth_v3_faulted_and_slab_leaked(void)
 {
-  stm32h7_eth_priv_storage priv;
-  stm32h7_eth_state *st = (stm32h7_eth_state *)(void *)&priv;
+  static stm32h7_eth_state priv;
+  stm32h7_eth_state *st = &priv;
   struct stm32h7_irq_config ok_irq = { ETH_IRQn, 10u };
   os_resource res_ok[1] =
   {
@@ -1133,6 +1133,7 @@ static int test_w3_eth_v3_faulted_and_slab_leaked(void)
   os_result rc;
 
   w3_eth_mock_reset();
+  memset(&priv, 0, sizeof(priv));
   memset(&fcfg, 0, sizeof(fcfg));
   fcfg.rmii          = true;
   fcfg.tx_desc_count = 2u;

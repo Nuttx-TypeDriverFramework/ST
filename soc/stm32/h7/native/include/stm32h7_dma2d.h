@@ -19,11 +19,6 @@ struct stm32h7_dma2d_driver_config
   uint8_t        dead_time_cycles; /* 0 = disabled, 1..255 HCLK3 cycles */
 };
 
-typedef struct stm32h7_dma2d_priv_storage
-{
-  _Alignas(8) uint8_t opaque[224]; /* ~192 B (guarded by _Static_assert in stm32h7_dma2d.c) */
-} stm32h7_dma2d_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_dma2d_driver, struct stm32h7_dma2d_driver_config);
 
 #endif /* USE_HAL_DRIVER */

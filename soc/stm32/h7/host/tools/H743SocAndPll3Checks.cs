@@ -237,10 +237,10 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         byte[] derivedDtb = File.ReadAllBytes(Path.Combine(genDir, "h743ltdcderived480board.dtb"));
 
         Check(fwC.Contains("stm32h7_ltdc_driver", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_drv_priv_stm32h7_ltdc_driver[1u]", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_DISPLAY", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_display_devs[1u]", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_display_devs", StringComparison.Ordinal) &&
               fwC.Contains("g_stm32h7_clock_config", StringComparison.Ordinal),
             "typed_firmware.c missing expected LTDC / OS_FAMILY_DISPLAY / PLL3 emission");
 
@@ -744,9 +744,9 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
         byte[] derivedDtb = File.ReadAllBytes(Path.Combine(genDir, "h743dma2dderivedomitboard.dtb"));
 
         Check(fwC.Contains("stm32h7_dma2d_driver", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_drv_priv_stm32h7_dma2d_driver[1u]", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_GFX2D", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_gfx2d_devs[1u]", StringComparison.Ordinal),
+              !fwC.Contains("g_os_gfx2d_devs", StringComparison.Ordinal),
             "typed_firmware.c missing expected DMA2D / OS_FAMILY_GFX2D emission");
         Check(devH.Contains("OS_ALIAS_GFX2D", StringComparison.Ordinal) &&
               devH.Contains("<nuttx/typed/gfx2d.h>", StringComparison.Ordinal),
@@ -819,7 +819,7 @@ Check(!okImpossible && !string.IsNullOrWhiteSpace(errImp), "Impossible joint VCO
     gfxMaxDt.Validate(maxCtx);
     Check(!maxCtx.HasErrors, "DMA2D deadTimeCycles=255 and nvicPriority=15 must validate cleanly");
     var support = Dma2d.Support();
-    Check(support.Driver == Dma2d.DriverRef && support.MaxDevices == 1u &&
+    Check(support.Driver == Dma2d.DriverRef &&
           support.ExtraConfigSymbols is not null && support.ExtraConfigSymbols.Contains("OS_DMA"),
         "Dma2d.Support() must require OS_DMA");
 
@@ -1085,7 +1085,7 @@ sealed class H743LtdcMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
-        AlsoSupport = [Gpio.Support(maxDevices: 1)]
+        AlsoSupport = [Gpio.Support()]
     };
 }
 

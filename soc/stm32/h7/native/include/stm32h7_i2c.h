@@ -22,11 +22,6 @@ struct stm32h7_i2c_driver_config
   bool         fm_plus;
 };
 
-typedef struct stm32h7_i2c_priv_storage
-{
-  _Alignas(8) uint8_t opaque[224];
-} stm32h7_i2c_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_i2c_driver, struct stm32h7_i2c_driver_config);
 
 #endif /* USE_HAL_DRIVER */

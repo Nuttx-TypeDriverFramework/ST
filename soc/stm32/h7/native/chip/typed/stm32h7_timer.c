@@ -96,12 +96,6 @@ typedef struct h7tim_cap_raw
   bool     has_pulse;
 } h7tim_cap_raw;
 
-_Static_assert(sizeof(stm32h7_timer_hw) <= sizeof(stm32h7_timer_priv_storage),
-               "stm32h7_timer_priv_storage too small for stm32h7_timer_hw");
-_Static_assert(_Alignof(stm32h7_timer_hw) <=
-               _Alignof(stm32h7_timer_priv_storage),
-               "stm32h7_timer_priv_storage alignment insufficient");
-
 static inline os_result h7tim_res(uint16_t code)
 {
   return (os_result){ code, OS_DOMAIN_TIMER, 0u, 0u };
@@ -1790,7 +1784,7 @@ static uintptr_t stm32h7_timer_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_timer_driver,
                        struct stm32h7_timer_driver_config,
-                       stm32h7_timer_priv_storage,
+                       stm32h7_timer_hw,
                        stm32h7_timer_probe,
                        0u,
                        2u,

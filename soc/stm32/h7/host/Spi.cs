@@ -31,8 +31,7 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
         ConfigSchema: SpiDriverConfigSchema,
         SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
                              (1UL << (int)PartSelection.Dma2MasterId) |
-                             (1UL << (int)PartSelection.BdmaMasterId),
-        PrivStateType: new CType("stm32h7_spi_priv_storage", SpiHeader));
+                             (1UL << (int)PartSelection.BdmaMasterId));
 
     public Spi(
         string name,
@@ -443,9 +442,8 @@ public sealed record Spi : SpiBusNodeBase, IHasChildDevices, IStm32H7ClockConsum
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        SpiFamily.Support(DriverRef, maxDevices, transport, file, member);
+        SpiFamily.Support(DriverRef, transport, file, member);
 }

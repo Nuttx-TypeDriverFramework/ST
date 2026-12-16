@@ -136,19 +136,19 @@ var h723 = STM32H723ZGT6.Chip;
         byte[] customMdmaDtb = File.ReadAllBytes(Path.Combine(genDir, "h743jpegderivedcustommdmaboard.dtb"));
 
         Check(fwC.Contains("stm32h7_jpeg_driver", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_drv_priv_stm32h7_jpeg_driver[1u]", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_drv_priv_", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_JPEG", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
               fwC.Contains("os_jpeg_family_reset", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_jpeg_devs[1u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_jpeg_storage[32768u]", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_jpeg_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_jpeg_storage", StringComparison.Ordinal) &&
               fwC.Contains("JPGDEC_BASE", StringComparison.Ordinal) &&
               fwC.Contains("JPEG_IRQn", StringComparison.Ordinal) &&
               fwC.Contains("LL_AHB3_GRP1_PERIPH_JPGDEC", StringComparison.Ordinal) &&
               fwC.Contains("OS_FIELD(stm32h7_jpeg_driver_config_t, in_mdma_channel, U8)", StringComparison.Ordinal) &&
               fwC.Contains("OS_FIELD(stm32h7_jpeg_driver_config_t, out_mdma_channel, U8)", StringComparison.Ordinal) &&
               fwC.Contains("OS_FIELD(stm32h7_jpeg_driver_config_t, nvic_priority, U8)", StringComparison.Ordinal),
-            "typed_firmware.c missing expected STM32H7 JPEG driver/pool/constant assertions.");
+            "typed_firmware.c missing expected STM32H7 JPEG driver/dynamic-metadata/constant assertions.");
 
         Check(devH.Contains("OS_ALIAS_JPEG", StringComparison.Ordinal) &&
               devH.Contains("os_jpeg_alias", StringComparison.Ordinal) &&
@@ -206,11 +206,12 @@ var h723 = STM32H723ZGT6.Chip;
         PlatformArtifacts.Write(temp.FullName, profile);
         string fwC = File.ReadAllText(Path.Combine(temp.FullName, "generated", "typed", "typed_firmware.c"));
         Check(fwC.Contains("stm32h7_jpeg_driver", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_jpeg_devs[1u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_jpeg_storage[32768u]", StringComparison.Ordinal) &&
+              fwC.Contains("OS_FAMILY_JPEG", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_jpeg_devs", StringComparison.Ordinal) &&
+              !fwC.Contains("g_os_jpeg_storage", StringComparison.Ordinal) &&
               !fwC.Contains("JPGDEC_BASE", StringComparison.Ordinal) &&
               !fwC.Contains("MDMA_Channel0_BASE", StringComparison.Ordinal),
-            "AlsoSupport without main-board Jpeg node must emit zero dummy peripheral CIdent assertions while reserving driver and 32 KB pool.");
+            "AlsoSupport without main-board Jpeg node must emit zero dummy peripheral CIdent assertions and zero static pools while including driver metadata.");
     }
     finally
     {
@@ -448,7 +449,7 @@ sealed class H743AlsoSupportJpegMainBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
-        AlsoSupport = [Jpeg.Support(maxDevices: 1)],
+        AlsoSupport = [Jpeg.Support()],
         OptionalAliases = [("jpeg", JpegFamily.Ref)]
     };
 }

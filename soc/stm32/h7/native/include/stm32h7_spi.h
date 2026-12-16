@@ -34,11 +34,6 @@ struct stm32h7_spi_driver_config
   SPI_TypeDef *instance;
 };
 
-typedef struct stm32h7_spi_priv_storage
-{
-  _Alignas(8) uint8_t opaque[248];
-} stm32h7_spi_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_spi_driver, struct stm32h7_spi_driver_config);
 
 #endif /* USE_HAL_DRIVER */

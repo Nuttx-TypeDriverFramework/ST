@@ -89,11 +89,6 @@ typedef struct stm32h7_ltdc_state
   uint8_t                                  pending_layer_mask;
 } stm32h7_ltdc_state;
 
-_Static_assert(sizeof(stm32h7_ltdc_state) <= sizeof(stm32h7_ltdc_priv_storage),
-               "stm32h7_ltdc_priv_storage too small for stm32h7_ltdc_state");
-_Static_assert(_Alignof(stm32h7_ltdc_state) <= _Alignof(stm32h7_ltdc_priv_storage),
-               "stm32h7_ltdc_priv_storage alignment insufficient");
-
 typedef struct ltdc_layer_resolved
 {
   uint32_t bpp;
@@ -1185,7 +1180,7 @@ static uintptr_t stm32h7_ltdc_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_ltdc_driver,
                        struct stm32h7_ltdc_driver_config,
-                       stm32h7_ltdc_priv_storage,
+                       stm32h7_ltdc_state,
                        stm32h7_ltdc_probe,
                        OS_DRIVER_FLAG_NO_OVERLAY,
                        2u,

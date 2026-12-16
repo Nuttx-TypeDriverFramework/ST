@@ -42,11 +42,6 @@ struct stm32h7_internal_flash_driver_config
   bool      allow_xip_execute; /* os_mtd_xip_view.executable policy (false for DTB/data) */
 };
 
-typedef struct stm32h7_internal_flash_priv_storage
-{
-  _Alignas(32) uint8_t opaque[160];
-} stm32h7_internal_flash_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_internal_flash_driver,
                   struct stm32h7_internal_flash_driver_config);
 

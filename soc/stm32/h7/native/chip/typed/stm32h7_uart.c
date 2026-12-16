@@ -85,11 +85,6 @@ typedef struct stm32h7_uart_port
   bool                                     configured;
 } stm32h7_uart_port;
 
-_Static_assert(sizeof(stm32h7_uart_port) <= sizeof(stm32h7_uart_priv_storage),
-               "stm32h7_uart_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_uart_port) <= _Alignof(stm32h7_uart_priv_storage),
-               "stm32h7_uart_priv_storage alignment insufficient");
-
 static inline os_uart_port *uart_owner(const stm32h7_uart_port *port)
 {
   return __atomic_load_n(&port->backend.owner, __ATOMIC_ACQUIRE);
@@ -1726,7 +1721,7 @@ static uintptr_t stm32h7_uart_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_uart_driver,
                        struct stm32h7_uart_driver_config,
-                       stm32h7_uart_priv_storage,
+                       stm32h7_uart_port,
                        stm32h7_uart_probe,
                        0u,
                        1u,

@@ -41,8 +41,7 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
         SupportsPoll: true,
         SupportsIrq: true,
         SupportsDma: true,
-        SupportedMasterMask: (1UL << (int)PartSelection.Sdmmc1IdmaMasterId) | (1UL << (int)PartSelection.Sdmmc2IdmaMasterId),
-        PrivStateType: new CType("stm32h7_sdmmc_priv_storage", SdmmcHeader));
+        SupportedMasterMask: (1UL << (int)PartSelection.Sdmmc1IdmaMasterId) | (1UL << (int)PartSelection.Sdmmc2IdmaMasterId));
 
     public Sdmmc(
         string name,
@@ -469,16 +468,12 @@ public sealed record Sdmmc : SdmmcSlotNodeBase, IStm32H7ClockConsumer
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         SdmmcSlotNodeBase.Support(
             DriverRef,
-            maxDevices,
             transport,
-            bounceSectors,
             file,
             member);
 }

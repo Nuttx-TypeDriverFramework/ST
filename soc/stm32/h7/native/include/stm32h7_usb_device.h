@@ -25,11 +25,6 @@ struct stm32h7_usb_device_driver_config
   bool                   dma_enable;
 };
 
-typedef struct stm32h7_usb_device_priv_storage
-{
-  _Alignas(32) uint8_t opaque[736];
-} stm32h7_usb_device_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_usb_device_driver, struct stm32h7_usb_device_driver_config);
 
 #endif /* USE_HAL_DRIVER */

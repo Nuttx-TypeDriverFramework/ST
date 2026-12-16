@@ -133,8 +133,7 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
         SupportsIrq: false,
         SupportsDma: true,
         SupportedMasterMask: (1UL << (int)PartSelection.Dma1MasterId) |
-                             (1UL << (int)PartSelection.Dma2MasterId),
-        PrivStateType: new CType("stm32h7_dac_priv_storage", DacHeader));
+                             (1UL << (int)PartSelection.Dma2MasterId));
 
     public Dac(
         string name,
@@ -547,13 +546,11 @@ public sealed record Dac : DacNodeBase, IBindableDeviceNode, IStm32H7ClockConsum
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         bool withDma = false,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         DacFamily.Support(
             DriverRef,
-            maxDevices,
             withDma,
             extraConfigSymbols: withDma ? ["STM32H7_TIM"] : null,
             file: file,

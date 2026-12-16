@@ -39,11 +39,6 @@ struct stm32h7_ospi_flash_driver_config
   bool      volatile_qe_write;     /* true = prefer 0x50+0x31 volatile QE write */
 };
 
-typedef struct stm32h7_ospi_flash_priv_storage
-{
-  _Alignas(8) uint8_t opaque[832];
-} stm32h7_ospi_flash_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_ospi_flash_driver,
                   struct stm32h7_ospi_flash_driver_config);
 

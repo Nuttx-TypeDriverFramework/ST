@@ -84,7 +84,7 @@
    FDCAN_IT_BUS_OFF)
 
 _Static_assert(sizeof(os_can_frame) == 88u, "os_can_frame must be 88 bytes");
-_Static_assert(_Alignof(os_can_frame) <= 8u, "os_can_frame alignment exceeds pool");
+_Static_assert(_Alignof(os_can_frame) <= 8u, "os_can_frame alignment exceeds 8-byte RX ring alignment");
 
 typedef struct stm32h7_fdcan_port
 {
@@ -113,11 +113,6 @@ typedef struct stm32h7_fdcan_port
   bool                                      irq_attached;
   bool                                      in_use;
 } stm32h7_fdcan_port;
-
-_Static_assert(sizeof(stm32h7_fdcan_port) <= sizeof(stm32h7_fdcan_priv_storage),
-               "stm32h7_fdcan_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_fdcan_port) <= _Alignof(stm32h7_fdcan_priv_storage),
-               "stm32h7_fdcan_priv_storage alignment insufficient");
 
 static spinlock_t g_fdcan_list_lock = SP_UNLOCKED;
 static stm32h7_fdcan_port *g_fdcan_port_head = NULL;
@@ -1865,7 +1860,7 @@ static uintptr_t stm32h7_fdcan_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_fdcan_driver,
                        struct stm32h7_fdcan_driver_config,
-                       stm32h7_fdcan_priv_storage,
+                       stm32h7_fdcan_port,
                        stm32h7_fdcan_probe,
                        0u,
                        1u,

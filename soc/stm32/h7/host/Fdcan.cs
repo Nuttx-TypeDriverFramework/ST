@@ -65,8 +65,7 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
         ConfigSchema: FdcanDriverConfigSchema,
         SupportsPoll: true,
         SupportsIrq: true,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_fdcan_priv_storage", FdcanHeader));
+        SupportsDma: false);
 
     // Self-tagged tuple prevents stale layout carryover across record 'with' clones without hand-written copy ctors.
     private (Fdcan Owner, ushort Offset, ushort Words)? compiledMessageRam;
@@ -699,39 +698,8 @@ public sealed record Fdcan : CanBusNodeBase, IStm32H7ClockConsumer
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
-        uint? swRxRingFrames = null,
         TransportMode transport = TransportMode.Irq,
-        uint? stdFilters = null,
-        uint? extFilters = null,
         [CallerFilePath] string file = "",
-        [CallerMemberName] string member = "")
-    {
-        if (maxDevices == 0u)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxDevices),
-                "FDCAN DriverSupport maxDevices must be greater than 0.");
-        }
-
-        uint baseFrames = swRxRingFrames ?? checked(maxDevices * CanFamily.DefaultSwRxRingFrames);
-        uint effStd = stdFilters ?? checked(maxDevices * DefaultStdFilters);
-        uint effExt = extFilters ?? checked(maxDevices * DefaultExtFilters);
-        uint maxOdd = Math.Min(effStd, maxDevices);
-        if (((maxOdd ^ effStd) & 1u) != 0u)
-            maxOdd--;
-        uint shadowBytes = checked(
-            (effStd + maxOdd) * StdFilterWordBytes +
-            effExt * ExtFilterWordBytes);
-        uint extraFrames = shadowBytes == 0u
-            ? 0u
-            : checked((shadowBytes + CanFamily.FrameBytes - 1u) / CanFamily.FrameBytes);
-        return CanFamily.Support(
-            DriverRef,
-            maxDevices,
-            checked(baseFrames + extraFrames),
-            transport,
-            file,
-            member);
-    }
+        [CallerMemberName] string member = "") =>
+        CanFamily.Support(DriverRef, transport, file, member);
 }

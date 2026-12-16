@@ -108,8 +108,7 @@ public sealed record Timer : TimerNodeBase, IStm32H7ClockConsumer
         ConfigSchema: TimerDriverConfigSchema,
         SupportsPoll: false,
         SupportsIrq: true,
-        SupportsDma: false,
-        PrivStateType: new CType("stm32h7_timer_priv_storage", TimerHeader));
+        SupportsDma: false);
 
     public Timer(
         string name,
@@ -641,8 +640,7 @@ public sealed record Timer : TimerNodeBase, IStm32H7ClockConsumer
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        TimerFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        TimerFamily.Support(DriverRef, file: file, member: member);
 }

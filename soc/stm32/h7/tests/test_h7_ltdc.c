@@ -33,7 +33,7 @@ static os_result ltdc_test_enable_io_comp(void)
 #undef stm32h7_pll3r_reconfigure
 #undef nxsem_set_protocol
 
-static void ltdc_init_valid_fixture(stm32h7_ltdc_priv_storage *priv_buf,
+static void ltdc_init_valid_fixture(stm32h7_ltdc_state *priv_buf,
                                     os_display_family_config_t *fam_cfg,
                                     struct stm32h7_ltdc_driver_config *hw_cfg,
                                     struct stm32h7_irq_config irq_cfgs[2],
@@ -92,7 +92,7 @@ static void ltdc_init_valid_fixture(stm32h7_ltdc_priv_storage *priv_buf,
 
 int test_s4_bug2_ltdc_stop_scanout_ecanceled_no_spin(void)
 {
-  static stm32h7_ltdc_priv_storage priv_buf;
+  static stm32h7_ltdc_state priv_buf;
   static os_display_family_config_t fam_cfg;
   static struct stm32h7_ltdc_driver_config hw_cfg;
   static struct stm32h7_irq_config irq_cfgs[2];

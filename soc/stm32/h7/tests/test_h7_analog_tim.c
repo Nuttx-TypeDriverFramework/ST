@@ -1094,14 +1094,7 @@ static os_result w4_pwm_reg(const os_device_desc *d, os_pwm_backend *b)
 #define os_timer_hw_notify_overcapture          w4_timer_notify_overcapture
 #define os_pwm_register_device                  w4_pwm_reg
 
-/* Host64 priv_storage expansion for stm32h7_adc_stream_hw (mock_hal/arch/chip/stm32h7_adc.h frozen) */
-#define stm32h7_adc_stream_priv_storage w4_adc_stream_priv_storage_arm32
 #include <arch/chip/stm32h7_adc.h>
-#undef stm32h7_adc_stream_priv_storage
-typedef struct stm32h7_adc_stream_priv_storage
-{
-  _Alignas(8) uint8_t opaque[384];
-} stm32h7_adc_stream_priv_storage;
 
 /* Include all 6 real Wave 4 driver C translation units */
 #include <stm32h7_tim.c>
@@ -1222,8 +1215,8 @@ static int test_w4_adc_p1_1_wait_xfer_done_absorbs_spurious_post(void)
 /* ==================== 2. ADC-P1-2 + G1-P1-6: Persistent 32 B Scratch & BDMA ==================== */
 static int test_w4_adc_p1_2_persistent_dma_scratch_and_bdma(void)
 {
-  static _Alignas(32) stm32h7_adc_priv_storage ctrl_priv;
-  static stm32h7_adc_ch_priv_storage ch_priv;
+  static _Alignas(32) stm32h7_adc_ctrl ctrl_priv;
+  static stm32h7_adc_ch_hw ch_priv;
   static struct stm32h7_adc_driver_config ctrl_cfg;
   static struct stm32h7_adc_ch_driver_config ch_cfg;
   static stm32h7_adc_hw_channel hw_chs[4];
@@ -1474,8 +1467,8 @@ static int test_w4_adc_p1_2_persistent_dma_scratch_and_bdma(void)
 /* ==================== 3. ADC-P1-3 + ADC-P2-1/2/3 + ADC-P3-3 ==================== */
 static int test_w4_adc_teardown_floor_and_p2_checks(void)
 {
-  static _Alignas(32) stm32h7_adc_priv_storage ctrl_priv;
-  static stm32h7_adc_ch_priv_storage ch_priv;
+  static _Alignas(32) stm32h7_adc_ctrl ctrl_priv;
+  static stm32h7_adc_ch_hw ch_priv;
   static struct stm32h7_adc_driver_config ctrl_cfg;
   static struct stm32h7_adc_ch_driver_config ch_cfg;
   static stm32h7_adc_hw_channel hw_ch;
@@ -1638,10 +1631,10 @@ static int test_w4_adc_teardown_floor_and_p2_checks(void)
 /* ==================== 4. ADCS-P1-1 / ADCS-P1-2 / ADCS-P2-1..4 ==================== */
 static int test_w4_adc_stream_p1_and_p2(void)
 {
-  static stm32h7_tim_priv_storage tim_priv;
+  static stm32h7_tim_host tim_priv;
   static struct stm32h7_tim_driver_config tim_cfg;
   static os_device_desc tim_dev;
-  static stm32h7_adc_stream_priv_storage s_priv;
+  static stm32h7_adc_stream_hw s_priv;
   static struct stm32h7_adc_stream_driver_config s_cfg;
   static stm32h7_adc_hw_channel hw_chs[2];
   static struct stm32h7_dma_route_hw_config dma_cfg;
@@ -1872,17 +1865,17 @@ static int test_w4_adc_stream_p1_and_p2(void)
 /* ==================== 5. TIM-P1-1 (H723 TIM23/24) + TIM-P2-1/2 + PWM-P3-2 ==================== */
 static int test_w4_tim_and_pwm(void)
 {
-  static stm32h7_tim_priv_storage tim23_priv;
-  static stm32h7_tim_priv_storage tim24_priv;
-  static stm32h7_tim_priv_storage tim6_priv;
+  static stm32h7_tim_host tim23_priv;
+  static stm32h7_tim_host tim24_priv;
+  static stm32h7_tim_host tim6_priv;
   static struct stm32h7_tim_driver_config cfg23;
   static struct stm32h7_tim_driver_config cfg24;
   static struct stm32h7_tim_driver_config cfg6;
   static os_device_desc dev23;
   static os_device_desc dev24;
   static os_device_desc dev6;
-  static stm32h7_pwm_priv_storage pwm_priv1;
-  static stm32h7_pwm_priv_storage pwm_priv2;
+  static stm32h7_pwm_hw pwm_priv1;
+  static stm32h7_pwm_hw pwm_priv2;
   static struct stm32h7_pwm_driver_config pcfg1;
   static struct stm32h7_pwm_driver_config pcfg2;
   static os_pwm_family_config_t pfam;
@@ -2064,7 +2057,7 @@ static int test_w4_tim_and_pwm(void)
 /* ==================== 6. TIMER-P1-1 (G1-P2-4): PWM_INPUT Simultaneous UIF+CCxIF ==================== */
 static int test_w4_timer_p1_1_pwm_input_uif_race(void)
 {
-  static stm32h7_timer_priv_storage priv;
+  static stm32h7_timer_hw priv;
   static struct stm32h7_timer_driver_config cfg;
   static os_timer_family_config_t fam;
   static struct stm32h7_irq_config irq_cfg;
@@ -2168,7 +2161,7 @@ static int test_w4_timer_p1_1_pwm_input_uif_race(void)
 /* ==================== 7. TIMER-P1-2 (G1-P1-5 + R2-P2-3): pending_psc FSM & Double-Bracket ==================== */
 static int test_w4_timer_p1_2_pending_psc_fsm_and_get_counter(void)
 {
-  static stm32h7_timer_priv_storage priv;
+  static stm32h7_timer_hw priv;
   static struct stm32h7_timer_driver_config cfg;
   static os_timer_family_config_t fam;
   static struct stm32h7_irq_config irq_cfg;
@@ -2344,7 +2337,7 @@ static int test_w4_timer_p1_2_pending_psc_fsm_and_get_counter(void)
 /* ==================== 8. TIMER-P2-1/2 (Encoder zero_offset & Gate-6) + DAC-P2-2 ==================== */
 static int test_w4_timer_encoder_gate6_and_dac_bounds(void)
 {
-  static stm32h7_timer_priv_storage priv;
+  static stm32h7_timer_hw priv;
   static struct stm32h7_timer_driver_config cfg;
   static os_timer_family_config_t fam;
   static struct stm32h7_irq_config irq_cfg[2];
@@ -2353,7 +2346,7 @@ static int test_w4_timer_encoder_gate6_and_dac_bounds(void)
   stm32h7_timer_hw *st;
   os_timer_encoder_sample es;
 
-  static stm32h7_dac_priv_storage dac_priv;
+  static stm32h7_dac_hw dac_priv;
   static struct stm32h7_dac_driver_config dac_cfg;
   static stm32h7_dac_hw_channel dac_ch;
   static os_dac_family_config_t dac_fam;
@@ -2491,7 +2484,7 @@ static int test_w4_timer_encoder_gate6_and_dac_bounds(void)
 
   /* H-8: DAC TRGO shutdown retains TIM claim on teardown failure, releases on clean shutdown */
   {
-    static stm32h7_tim_priv_storage tim7_priv;
+    static stm32h7_tim_host tim7_priv;
     static struct stm32h7_tim_driver_config tim7_cfg;
     static os_device_desc tim7_dev;
     static struct stm32h7_irq_config dac_irq_cfg;

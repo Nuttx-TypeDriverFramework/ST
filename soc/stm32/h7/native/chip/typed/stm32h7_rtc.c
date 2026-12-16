@@ -73,11 +73,6 @@ typedef struct stm32h7_rtc_state
   int64_t           alarm_target_sec[STM32H7_RTC_ALARM_COUNT];
 } stm32h7_rtc_state;
 
-_Static_assert(sizeof(stm32h7_rtc_state) <= sizeof(stm32h7_rtc_priv_storage),
-               "stm32h7_rtc_priv_storage too small for stm32h7_rtc_state");
-_Static_assert(_Alignof(stm32h7_rtc_state) <= _Alignof(stm32h7_rtc_priv_storage),
-               "stm32h7_rtc_priv_storage alignment insufficient");
-
 typedef struct rtc_clock_plan
 {
   uint32_t hal_src;
@@ -1109,7 +1104,7 @@ static uintptr_t stm32h7_rtc_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_rtc_driver,
                        struct stm32h7_rtc_driver_config,
-                       stm32h7_rtc_priv_storage,
+                       stm32h7_rtc_state,
                        stm32h7_rtc_probe,
                        0u,
                        1u,

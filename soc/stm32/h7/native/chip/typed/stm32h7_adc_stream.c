@@ -59,13 +59,6 @@ typedef struct stm32h7_adc_stream_hw
   bool                                           hw_faulted;
 } stm32h7_adc_stream_hw;
 
-_Static_assert(sizeof(stm32h7_adc_stream_hw) <=
-               sizeof(stm32h7_adc_stream_priv_storage),
-               "stm32h7_adc_stream_priv_storage too small");
-_Static_assert(_Alignof(stm32h7_adc_stream_hw) <=
-               _Alignof(stm32h7_adc_stream_priv_storage),
-               "stm32h7_adc_stream_priv_storage alignment insufficient");
-
 static void adc_stream_release_ring(stm32h7_adc_stream_hw *stream)
 {
   if (stream->ring_heap_owned && stream->active_ring_buf != NULL)
@@ -706,7 +699,7 @@ static uintptr_t stm32h7_adc_stream_exclusive_mmio(
 
 OS_DRIVER_WITH_PRIV_EX(stm32h7_adc_stream_driver,
                        struct stm32h7_adc_stream_driver_config,
-                       stm32h7_adc_stream_priv_storage,
+                       stm32h7_adc_stream_hw,
                        stm32h7_adc_stream_driver_probe,
                        0u,
                        0u,

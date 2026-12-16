@@ -28,11 +28,6 @@ struct stm32h7_tim_driver_config
   bool         trgo_update;     /* true when used as TRGO Update trigger (e.g. TIM6 for ADC) */
 };
 
-typedef struct stm32h7_tim_priv_storage
-{
-  _Alignas(8) uint8_t opaque[64];
-} stm32h7_tim_priv_storage;
-
 OS_DRIVER_DECLARE(stm32h7_tim_driver, struct stm32h7_tim_driver_config);
 
 typedef struct stm32h7_tim_host stm32h7_tim_host;
