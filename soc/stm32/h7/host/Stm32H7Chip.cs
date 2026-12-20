@@ -10,6 +10,7 @@ public sealed partial class ChipPin : IPin
 {
 }
 
+[CSConfigModule("ST.stm32h7")]
 public sealed partial class PartSelection : IChip, INuttXChipSymbols
 {
     public const uint CpuMasterId = 1u;

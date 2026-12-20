@@ -1,4 +1,7 @@
 {
   "id": "ST.stm32h7",
-  "kind": "soc"
+  "kind": "soc",
+  "version": "1.0.0",
+  "displayName": "STM32H7 SoC Family",
+  "description": "STMicroelectronics STM32H7 series chip models, clock solvers, and typed peripheral drivers."
 }

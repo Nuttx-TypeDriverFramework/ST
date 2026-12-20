@@ -1,7 +1,4 @@
 {
-  "id": "ST",
-  "kind": "modules",
-  "version": "1.0.0",
   "displayName": "STMicroelectronics",
   "modules": [
     "soc/stm32/h7"

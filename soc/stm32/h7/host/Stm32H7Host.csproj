@@ -3,14 +3,12 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <CSConfigHardwareProject Condition="'$(CSConfigHardwareProject)' == ''">../../../../../../nuttx/tools/CSConfig/Hardware/CSConfig.Hardware.csproj</CSConfigHardwareProject>
-    <CSConfigNuttXProject Condition="'$(CSConfigNuttXProject)' == ''">../../../../../../nuttx/tools/CSConfig/Hosts/NuttX/CSConfig.NuttX.csproj</CSConfigNuttXProject>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tools/**/*.cs" />
     <Compile Include="../devicetree/**/*.cs" />
     <EmbeddedResource Include="../devicetree/vendor/**/*.xml" LogicalName="%(Filename)%(Extension)" />
-    <ProjectReference Include="$(CSConfigHardwareProject)" />
-    <ProjectReference Include="$(CSConfigNuttXProject)" />
+    <PackageReference Include="Nuttx.Sdk" Version="1.0.0" />
+    <PackageReference Include="NuttX.kernel" Version="1.0.0" />
   </ItemGroup>
 </Project>
