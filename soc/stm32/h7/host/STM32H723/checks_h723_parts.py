@@ -171,14 +171,10 @@ class SelectedParts(unittest.TestCase):
 <ItemGroup><ProjectReference Include="../h7/host/Stm32H7Host.csproj" /></ItemGroup></Project>""")
             program = app / "Program.cs"
 
-            hardware_project = HOST.parents[5] / "nuttx/tools/CSConfig/Hardware/CSConfig.Hardware.csproj"
-            nuttx_project = HOST.parents[5] / "nuttx/tools/CSConfig/Hosts/NuttX/CSConfig.NuttX.csproj"
             artifacts = root / "artifacts"
             def run(expect_error=None):
                 cmd = ["dotnet", "run", "--project", str(project),
-                       "--artifacts-path", str(artifacts),
-                       f"-p:CSConfigHardwareProject={hardware_project}",
-                       f"-p:CSConfigNuttXProject={nuttx_project}"]
+                       "--artifacts-path", str(artifacts)]
                 result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 output = result.stdout.decode(errors="replace").replace("\r\n", "\n")
                 if expect_error:
