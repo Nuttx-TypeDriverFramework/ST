@@ -18,10 +18,32 @@ public static class VendorBondout
             throw new InvalidDataException($"OSCFG_TOPOLOGY: {file}: invalid SHA-256 hex digest '{sha256}'");
         using var stream = typeof(VendorBondout).Assembly.GetManifestResourceStream(file)
             ?? throw new InvalidDataException($"OSCFG_TOPOLOGY: missing embedded ST bondout {file}");
-        if (!string.Equals(Convert.ToHexString(SHA256.HashData(stream)), sha256, StringComparison.OrdinalIgnoreCase))
+        if (!MatchesSha256(stream, sha256))
             throw new InvalidDataException($"OSCFG_TOPOLOGY: {file}: source hash mismatch");
         stream.Position = 0;
         return ParseXml(stream, file, package, flashBytes);
+    }
+
+    private static bool MatchesSha256(Stream stream, string expectedSha256)
+    {
+        if (string.Equals(Convert.ToHexString(SHA256.HashData(stream)), expectedSha256, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // Tolerate Git autocrlf=true checkout converting LF -> CRLF on Windows.
+        stream.Position = 0;
+        using var ms = new MemoryStream();
+        stream.CopyTo(ms);
+        var raw = ms.ToArray();
+        var lf = new MemoryStream(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] == (byte)'\r' && i + 1 < raw.Length && raw[i + 1] == (byte)'\n')
+                continue;
+            lf.WriteByte(raw[i]);
+        }
+
+        lf.Position = 0;
+        return string.Equals(Convert.ToHexString(SHA256.HashData(lf)), expectedSha256, StringComparison.OrdinalIgnoreCase);
     }
 
     public static ChipPinData[] ParseXml(Stream stream, string file, string package, int flashBytes)

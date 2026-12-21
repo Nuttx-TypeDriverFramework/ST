@@ -1,0 +1,2 @@
+# Preserve exact byte content for vendor XML bondout files (SHA-256 verified at compile time).
+*.xml -text
