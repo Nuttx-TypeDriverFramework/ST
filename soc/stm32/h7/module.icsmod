@@ -1,0 +1,37 @@
+{
+  "id": "ST.stm32h7",
+  "kind": "soc",
+  "version": "1.0.0",
+  "displayName": "STM32H7 SoC Family",
+  "description": "STMicroelectronics STM32H7 series chip models, clock solvers, and typed peripheral drivers.",
+  "debug": {
+    "flm": [
+      { "path": "flash/STM32H72x-73x_1024.FLM", "parts": ["STM32H723*", "STM32H725*", "STM32H733*", "STM32H735*"] },
+      { "path": "flash/STM32H730xx_128.FLM", "parts": ["STM32H730*"] },
+      { "path": "flash/STM32H7x_2048.FLM", "parts": ["STM32H742*", "STM32H743*", "STM32H753*"] },
+      { "path": "flash/STM32H7x_128k.FLM", "parts": ["STM32H750*"] },
+      { "path": "flash/STM32H7xx_CM7.FLM", "parts": ["STM32H745*", "STM32H747*", "STM32H755*", "STM32H757*"] },
+      { "path": "flash/STM32H7A-B3_Flash_2M.FLM", "parts": ["STM32H7A3*", "STM32H7B3*"] },
+      { "path": "flash/STM32H7A-B3_Flash_1M.FLM", "parts": ["STM32H7A3*G*", "STM32H7B3*G*"] },
+      { "path": "flash/STM32H7B0_Flash.FLM", "parts": ["STM32H7B0*"] }
+    ],
+    "svd": [
+      { "path": "svd/STM32H723.svd", "parts": ["STM32H723*"] },
+      { "path": "svd/STM32H725.svd", "parts": ["STM32H725*"] },
+      { "path": "svd/STM32H730.svd", "parts": ["STM32H730*"] },
+      { "path": "svd/STM32H733.svd", "parts": ["STM32H733*"] },
+      { "path": "svd/STM32H735.svd", "parts": ["STM32H735*"] },
+      { "path": "svd/STM32H742.svd", "parts": ["STM32H742*"] },
+      { "path": "svd/STM32H743.svd", "parts": ["STM32H743*"] },
+      { "path": "svd/STM32H745_CM7.svd", "parts": ["STM32H745*"] },
+      { "path": "svd/STM32H747_CM7.svd", "parts": ["STM32H747*"] },
+      { "path": "svd/STM32H750.svd", "parts": ["STM32H750*"] },
+      { "path": "svd/STM32H753.svd", "parts": ["STM32H753*"] },
+      { "path": "svd/STM32H755_CM7.svd", "parts": ["STM32H755*"] },
+      { "path": "svd/STM32H757_CM7.svd", "parts": ["STM32H757*"] },
+      { "path": "svd/STM32H7A3.svd", "parts": ["STM32H7A3*"] },
+      { "path": "svd/STM32H7B0.svd", "parts": ["STM32H7B0*"] },
+      { "path": "svd/STM32H7B3.svd", "parts": ["STM32H7B3*"] }
+    ]
+  }
+}
