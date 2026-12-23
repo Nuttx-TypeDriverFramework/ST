@@ -39,6 +39,8 @@ extern uint8_t _eramfuncs[];
 
 __attribute__((weak)) extern uint8_t _sdtcm_bss[];
 __attribute__((weak)) extern uint8_t _edtcm_bss[];
+__attribute__((weak)) extern uint8_t __ics_abi_bss_vars_start[];
+__attribute__((weak)) extern uint8_t __ics_abi_bss_vars_end[];
 
 #ifdef CONFIG_ARCH_FPU
 extern void arm_fpuconfig(void);
@@ -189,6 +191,7 @@ static noinstrument_function void boot_init_memory(void)
 
   clear_range(_sbss, _ebss);
   clear_range(_sdtcm_bss, _edtcm_bss);
+  clear_range(__ics_abi_bss_vars_start, __ics_abi_bss_vars_end);
 
 #if defined(CONFIG_STACK_COLORATION) && \
     defined(CONFIG_ARCH_INTERRUPTSTACK) && CONFIG_ARCH_INTERRUPTSTACK > 3
